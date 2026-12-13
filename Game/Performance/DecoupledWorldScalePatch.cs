@@ -63,6 +63,9 @@ internal static class DecoupledWorldScalePatch
     private static readonly RenderTargetBinding[] SingleWorldTargetBinding = new RenderTargetBinding[1];
     private static int _worldW;
     private static int _worldH;
+    private static int _explicitWorldW;
+    private static int _explicitWorldH;
+    private static bool _loggedExplicitTarget;
     private static int _nativeW;
     private static int _nativeH;
     private static bool _capturingScaledWorld;
@@ -116,13 +119,20 @@ internal static class DecoupledWorldScalePatch
             percent = Math.Clamp(parsed, 25, 100);
         }
 
-        bool hasExplicitRes =
-            string.Equals(Environment.GetEnvironmentVariable("TML_FIXED_2400_1080"), "1", StringComparison.Ordinal) ||
-            (int.TryParse(Environment.GetEnvironmentVariable("TML_CUSTOM_RESOLUTION_WIDTH"), out int cw) && cw > 0 &&
-             int.TryParse(Environment.GetEnvironmentVariable("TML_CUSTOM_RESOLUTION_HEIGHT"), out int ch) && ch > 0);
+        bool fixed1080 = string.Equals(Environment.GetEnvironmentVariable("TML_FIXED_2400_1080"), "1", StringComparison.Ordinal);
+        _ = int.TryParse(Environment.GetEnvironmentVariable("TML_CUSTOM_RESOLUTION_WIDTH"), out int customW);
+        _ = int.TryParse(Environment.GetEnvironmentVariable("TML_CUSTOM_RESOLUTION_HEIGHT"), out int customH);
+        bool hasCustomRes = customW > 0 && customH > 0;
+        bool hasExplicitRes = hasCustomRes || fixed1080;
+
+        // With an explicit resolution the BackBuffer stays at native size (ImportedGameCompatibility
+        // only shrinks it when decoupling is off), so the requested (W x H) becomes the absolute size
+        // of the world render target instead of a fraction of the BackBuffer.
+        _explicitWorldW = hasCustomRes ? customW : fixed1080 ? 2400 : 0;
+        _explicitWorldH = hasCustomRes ? customH : fixed1080 ? 1080 : 0;
 
         float baseScale = ComputeBaseWorldScale(decoupledEnv, hasExplicitRes, percent);
-        if (baseScale >= 0.995f && !drsEnv)
+        if (_explicitWorldW <= 0 && baseScale >= 0.995f && !drsEnv)
         {
             return 0;
         }
@@ -315,7 +325,7 @@ internal static class DecoupledWorldScalePatch
             UpdateDynamicScale();
         }
 
-        return _activeScale < 0.995f;
+        return _explicitWorldW > 0 || _activeScale < 0.995f;
     }
 
     private static void UpdateDynamicScale()
@@ -378,8 +388,27 @@ internal static class DecoupledWorldScalePatch
             return;
         }
 
-        int desiredW = Math.Max(320, ((int)Math.Round(bbW * _activeScale)) & ~1);
-        int desiredH = Math.Max(200, ((int)Math.Round(bbH * _activeScale)) & ~1);
+        int desiredW;
+        int desiredH;
+        if (_explicitWorldW > 0 && _explicitWorldH > 0)
+        {
+            // Absolute target (custom resolution / fixed 1080p). DRS, when also enabled, scales
+            // relative to it. The floor is low enough to honour values like 240x160.
+            float scale = _drsEnabled ? Math.Clamp(_activeScale, 0.25f, 1f) : 1f;
+            desiredW = Math.Max(128, ((int)Math.Round(_explicitWorldW * scale)) & ~1);
+            desiredH = Math.Max(96, ((int)Math.Round(_explicitWorldH * scale)) & ~1);
+        }
+        else
+        {
+            desiredW = Math.Max(320, ((int)Math.Round(bbW * _activeScale)) & ~1);
+            desiredH = Math.Max(200, ((int)Math.Round(bbH * _activeScale)) & ~1);
+        }
+
+        if (!_loggedExplicitTarget && _explicitWorldW > 0)
+        {
+            _loggedExplicitTarget = true;
+            Console.WriteLine($"[MobilePerfWorldScale] explicit world target {desiredW}x{desiredH} inside {bbW}x{bbH} UI backbuffer.");
+        }
         SurfaceFormat targetFmt = screenTarget1?.Format ?? device.PresentationParameters.BackBufferFormat;
         DepthFormat targetDepth = screenTarget1?.DepthStencilFormat ?? device.PresentationParameters.DepthStencilFormat;
         EnsureTargets(device, desiredW, desiredH, bbW, bbH, targetFmt, targetDepth);
