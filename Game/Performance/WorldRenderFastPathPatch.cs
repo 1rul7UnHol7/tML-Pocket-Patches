@@ -933,7 +933,7 @@ internal static class WorldRenderFastPathPatch
                 null,
                 new[] { typeof(bool), typeof(bool), typeof(bool) },
                 null);
-            if (postDraw is null || HasExternalHooks(postDraw) ||
+            if (postDraw is null ||
                 td.GetField("_specialsCount", AnyFlags) is null ||
                 td.GetField("_hatRackTileEntityPositions", AnyFlags) is null ||
                 td.GetField("_displayDollTileEntityPositions", AnyFlags) is null)
@@ -941,8 +941,17 @@ internal static class WorldRenderFastPathPatch
                 return false;
             }
 
-            created.Add(new Hook(postDraw, (PostDrawTilesHook)OnPostDrawTiles, order));
-            return true;
+            MethodInfo skipHelper = typeof(WorldRenderFastPathPatch).GetMethod(
+                nameof(ShouldSkipPostDrawTiles), BindingFlags.Static | BindingFlags.NonPublic)!;
+            GuardedHookResult res = IlConflictGuard.TryInstallFastPathILHook(
+                "TileDrawing.PostDrawTilesEmptySkip", postDraw, skipHelper, order);
+            if (res.Hook is not null)
+            {
+                created.Add(res.Hook);
+                return true;
+            }
+
+            return false;
         }
         catch (Exception ex)
         {
@@ -951,12 +960,12 @@ internal static class WorldRenderFastPathPatch
         }
     }
 
-    private static void OnPostDrawTiles(
-        PostDrawTilesOrig orig, TileDrawing self, bool solidLayer, bool forRenderTargets, bool intoRenderTargets)
+    private static bool ShouldSkipPostDrawTiles(
+        TileDrawing self, bool solidLayer, bool forRenderTargets, bool intoRenderTargets)
     {
         if (intoRenderTargets)
         {
-            return;
+            return true;
         }
 
         int[]? counts = TileDrawingSpecialsCountRef(self);
@@ -971,7 +980,7 @@ internal static class WorldRenderFastPathPatch
                     counts[12] + counts[13];
                 if (total == 0)
                 {
-                    return;
+                    return true;
                 }
             }
             else
@@ -982,12 +991,12 @@ internal static class WorldRenderFastPathPatch
                     (hats is null || hats.Count == 0) &&
                     (dolls is null || dolls.Count == 0))
                 {
-                    return;
+                    return true;
                 }
             }
         }
 
-        orig(self, solidLayer, forRenderTargets, intoRenderTargets);
+        return false;
     }
 
     private static bool HasExternalHooks(MethodInfo method)

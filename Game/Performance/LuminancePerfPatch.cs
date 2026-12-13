@@ -315,6 +315,56 @@ internal static class LuminancePerfPatch
     private static Func<object, bool>? _getBlockUi;
     private static Func<object, Func<bool>?>? _getBlockIsInEffect;
 
+    // ---- ScreenModifierManager inspector (for Luminance-aware FilterManager bypass) ----
+    private static Func<ICollection?>? _getScreenModifiersList;
+    private static Func<bool>? _getCutsceneAnyActive;
+    private static bool _screenModifierInspectorReady;
+
+    internal static bool CanInspectScreenModifiers => _screenModifierInspectorReady;
+
+    internal static bool HasActiveScreenModifiers()
+    {
+        if (!_screenModifierInspectorReady)
+        {
+            return true;
+        }
+
+        ICollection? mods = _getScreenModifiersList?.Invoke();
+        // Vanilla Luminance registers exactly 2 modifiers (CutsceneManager.DrawWorld + ShaderManager.ApplyScreenFilters).
+        // If any other mod registers a custom ScreenModifier, never bypass FilterManager.
+        if (mods is null || mods.Count != 2)
+        {
+            return true;
+        }
+
+        if (_getCutsceneAnyActive?.Invoke() == true)
+        {
+            return true;
+        }
+
+        IDictionary? filters = _getFiltersDict?.Invoke();
+        Func<object, float>? getOpacity = _getScreenFilterOpacity;
+        if (filters is null || getOpacity is null)
+        {
+            return true;
+        }
+
+        if (filters.Count > 0)
+        {
+            IDictionaryEnumerator e = filters.GetEnumerator();
+            while (e.MoveNext())
+            {
+                object? f = e.Value;
+                if (f is not null && getOpacity(f) > 0f)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
@@ -352,8 +402,9 @@ internal static class LuminancePerfPatch
         bool shakeOk = TryInstallScreenShakeFix(luminanceAsm, created, order);
         bool balanceOk = TryInstallBalancingFastExit(luminanceAsm, created, order);
         bool blockerOk = TryInstallBlockerSystemFix(luminanceAsm, created, order);
+        TryBindScreenModifierInspector(luminanceAsm);
 
-        if (created.Count > 0 || rasterOk)
+        if (created.Count > 0 || rasterOk || _screenModifierInspectorReady)
         {
             created.Insert(0, new StateResetDisposable());
             Console.WriteLine(
@@ -411,6 +462,40 @@ internal static class LuminancePerfPatch
         {
             Console.WriteLine($"[MobilePerfLuminance] rasterIsolate skipped: {ex.Message}");
             return false;
+        }
+    }
+
+    private static void TryBindScreenModifierInspector(Assembly asm)
+    {
+        try
+        {
+            Type? smType = asm.GetType("Luminance.Core.Graphics.ScreenModifierManager");
+            Type? csType = asm.GetType("Luminance.Core.Cutscenes.CutsceneManager");
+            Type? shaderMgrType = asm.GetType("Luminance.Core.Graphics.ShaderManager");
+            Type? filterType = asm.GetType("Luminance.Core.Graphics.ManagedScreenFilter");
+            if (smType is null || csType is null || shaderMgrType is null || filterType is null)
+            {
+                return;
+            }
+
+            FieldInfo? modsField = smType.GetField("screenModifiers", AnyFlags);
+            MethodInfo? anyActiveGet = csType.GetProperty("AnyActive", AnyFlags)?.GetGetMethod(true);
+            FieldInfo? filtersField = shaderMgrType.GetField("filters", AnyFlags);
+            MethodInfo? opacityGet = filterType.GetProperty("Opacity", AnyFlags)?.GetGetMethod(true);
+            if (modsField is null || anyActiveGet is null || filtersField is null || opacityGet is null)
+            {
+                return;
+            }
+
+            _getScreenModifiersList = EmitStaticFieldGetter<ICollection?>(modsField);
+            _getCutsceneAnyActive = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), anyActiveGet);
+            _getFiltersDict ??= EmitStaticFieldGetter<IDictionary?>(filtersField);
+            _getScreenFilterOpacity ??= EmitInstanceMethodFunc<float>(filterType, opacityGet);
+            _screenModifierInspectorReady = true;
+        }
+        catch
+        {
+            _screenModifierInspectorReady = false;
         }
     }
 
@@ -3209,6 +3294,10 @@ internal static class LuminancePerfPatch
         _getBlockInputs = null;
         _getBlockUi = null;
         _getBlockIsInEffect = null;
+
+        _getScreenModifiersList = null;
+        _getCutsceneAnyActive = null;
+        _screenModifierInspectorReady = false;
     }
 
     private sealed class StateResetDisposable : IDisposable

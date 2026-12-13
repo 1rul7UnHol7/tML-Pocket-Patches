@@ -62,6 +62,8 @@ internal static class GpuBandwidthFastPathPatch
     private static Action<Main>? _callDrawToMap;
 
     // ---- #20 FilterManager accessors ----
+    private static bool _checkLuminanceScreenModifiers;
+
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_activeFilters")]
     private static extern ref LinkedList<Filter> FilterActiveListRef(FilterManager self);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_activeFilterCount")]
@@ -280,11 +282,33 @@ internal static class GpuBandwidthFastPathPatch
                 new[] { typeof(RenderTarget2D), typeof(RenderTarget2D), typeof(RenderTarget2D), typeof(Color) },
                 null);
             if (canCapture is null || beginCapture is null || endCapture is null ||
-                HasExternalHooks(canCapture) || HasExternalHooks(beginCapture) || HasExternalHooks(endCapture))
+                HasExternalHooks(canCapture) || HasExternalHooks(beginCapture))
             {
                 return false;
             }
 
+            IlInspectionResult endInfo = IlConflictGuard.Inspect(endCapture);
+            if (endInfo.HasExternalILHooks)
+            {
+                return false;
+            }
+
+            bool checkLuminance = false;
+            if (endInfo.HasExternalDetours)
+            {
+                if (endInfo.ExternalDetourSources.Count == 1 &&
+                    endInfo.ExternalDetourSources[0] == "Luminance:Luminance.Core.Graphics.ScreenModifierManager.EndCaptureDetour" &&
+                    LuminancePerfPatch.CanInspectScreenModifiers)
+                {
+                    checkLuminance = true;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+
+            _checkLuminanceScreenModifiers = checkLuminance;
             created.Add(new Hook(canCapture, (FilterCanCaptureHook)OnFilterCanCapture, order));
             created.Add(new Hook(beginCapture, (FilterBeginCaptureHook)OnFilterBeginCapture, order));
             return true;
@@ -299,6 +323,11 @@ internal static class GpuBandwidthFastPathPatch
     private static bool HasVisibleActiveFilter(FilterManager self)
     {
         if (FilterOnPostDrawRef(self) is not null)
+        {
+            return true;
+        }
+
+        if (_checkLuminanceScreenModifiers && LuminancePerfPatch.HasActiveScreenModifiers())
         {
             return true;
         }
@@ -816,6 +845,7 @@ internal static class GpuBandwidthFastPathPatch
 
     private static void ResetState()
     {
+        _checkLuminanceScreenModifiers = false;
         _hasPendingMapBounds = false;
         _mapThrottleCounter = 0;
         _lastRasterDevice = null;

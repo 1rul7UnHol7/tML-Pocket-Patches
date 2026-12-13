@@ -332,6 +332,21 @@ public static class PerfPatchManager
             RegisterModHook(hook);
         }
 
+        foreach (IDisposable hook in LuminancePerfPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in CalamityPerfPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in NoxusBossPerfPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
         foreach (IDisposable hook in GpuBandwidthFastPathPatch.Install(config))
         {
             RegisterModHook(hook);
@@ -363,11 +378,6 @@ public static class PerfPatchManager
         }
 
         foreach (IDisposable hook in ShaderWarmupPatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
-        foreach (IDisposable hook in LuminancePerfPatch.Install(config))
         {
             RegisterModHook(hook);
         }

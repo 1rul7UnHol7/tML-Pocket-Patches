@@ -1170,18 +1170,32 @@ internal static class RenderHotPathPatch
             _plantStyleLimits = typeof(PlantLoader).GetField("plantIdToStyleLimit", AnyFlags)?.GetValue(null) as Dictionary<int, int>;
             MethodInfo? wallGetTex = typeof(WallDrawing).GetMethod(
                 "GetTileDrawTexture", AnyFlags, null, new[] { typeof(Tile), typeof(int), typeof(int) }, null);
-            if (wallGetTex is not null && !HasExternalHooks(wallGetTex))
+            if (wallGetTex is not null)
             {
-                created.Add(new Hook(wallGetTex, (WallGetTexHook)OnWallGetTileDrawTexture, order));
-                count++;
+                MethodInfo fastWall = typeof(RenderHotPathPatch).GetMethod(
+                    nameof(TryFastWallDrawTexture), BindingFlags.Static | BindingFlags.NonPublic)!;
+                GuardedHookResult wallRes = TryInstallTextureFastPathILHook(
+                    "WallDrawing.GetTileDrawTextureFast", wallGetTex, fastWall, order);
+                if (wallRes.Hook is not null)
+                {
+                    created.Add(wallRes.Hook);
+                    count++;
+                }
             }
 
             MethodInfo? tileGetTex = typeof(TileDrawing).GetMethod(
                 nameof(TileDrawing.GetTileDrawTexture), AnyFlags, null, new[] { typeof(Tile), typeof(int), typeof(int) }, null);
-            if (tileGetTex is not null && !HasExternalHooks(tileGetTex))
+            if (tileGetTex is not null)
             {
-                created.Add(new Hook(tileGetTex, (TileGetTexHook)OnTileGetTileDrawTexture, order));
-                count++;
+                MethodInfo fastTile = typeof(RenderHotPathPatch).GetMethod(
+                    nameof(TryFastTileDrawTexture), BindingFlags.Static | BindingFlags.NonPublic)!;
+                GuardedHookResult tileRes = TryInstallTextureFastPathILHook(
+                    "TileDrawing.GetTileDrawTextureFast", tileGetTex, fastTile, order);
+                if (tileRes.Hook is not null)
+                {
+                    created.Add(tileRes.Hook);
+                    count++;
+                }
             }
         }
         catch (Exception ex)
@@ -1192,7 +1206,34 @@ internal static class RenderHotPathPatch
         return count;
     }
 
-    private static Texture2D OnWallGetTileDrawTexture(WallGetTexOrig orig, WallDrawing self, Tile tile, int tileX, int tileY)
+    private static GuardedHookResult TryInstallTextureFastPathILHook(
+        string patchName, MethodInfo target, MethodInfo fastHelper, DetourConfig order)
+    {
+        return IlConflictGuard.TryInstallILHook(
+            patchName,
+            target,
+            il =>
+            {
+                if (il.Instrs.Count == 0)
+                {
+                    return false;
+                }
+
+                Mono.Cecil.Cil.Instruction originalFirst = il.Instrs[0];
+                var c = new ILCursor(il);
+                c.Emit(CecilOpCodes.Ldarg_1);
+                c.Emit(CecilOpCodes.Call, il.Import(fastHelper));
+                c.Emit(CecilOpCodes.Dup);
+                Mono.Cecil.Cil.Instruction popFallback = c.Emit(CecilOpCodes.Brfalse_S, originalFirst).Prev!;
+                c.Emit(CecilOpCodes.Ret);
+                Mono.Cecil.Cil.Instruction popInstr = c.Emit(CecilOpCodes.Pop).Prev!;
+                popFallback.Operand = popInstr;
+                return true;
+            },
+            config: order);
+    }
+
+    private static Texture2D? TryFastWallDrawTexture(Tile tile)
     {
         if (tile.WallColor == 0)
         {
@@ -1207,10 +1248,10 @@ internal static class RenderHotPathPatch
             }
         }
 
-        return orig(self, tile, tileX, tileY);
+        return null;
     }
 
-    private static Texture2D OnTileGetTileDrawTexture(TileGetTexOrig orig, TileDrawing self, Tile tile, int tileX, int tileY)
+    private static Texture2D? TryFastTileDrawTexture(Tile tile)
     {
         if (tile.TileColor == 0)
         {
@@ -1227,7 +1268,7 @@ internal static class RenderHotPathPatch
             }
         }
 
-        return orig(self, tile, tileX, tileY);
+        return null;
     }
 
     private static bool HasExternalHooks(MethodBase method)
