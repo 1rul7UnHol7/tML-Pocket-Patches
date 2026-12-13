@@ -38,6 +38,7 @@ internal static class GcTuningPatch
     private static long _lastCollectTickMs;
     private static long _lastCompactCollectTickMs;
     private static long _lastPressureCheckTickMs;
+    private static int _pressureCheckTicks;
 
     internal static bool IsInitialized
     {
@@ -181,7 +182,7 @@ internal static class GcTuningPatch
                 }
             }
 
-            if (activeGameplay)
+            if (activeGameplay && ((++_pressureCheckTicks & 0xFF) == 0))
             {
                 CheckActiveGameplayMemoryPressure();
             }

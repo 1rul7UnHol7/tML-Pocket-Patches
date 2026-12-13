@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Threading;
+using System.Threading.Tasks;
 using MobileLauncher.Bootstrap.Platform;
 using MonoMod.RuntimeDetour;
 using Terraria;
@@ -160,9 +161,12 @@ public static class PerfPatchManager
 
     private static void OnModContentLoad(LoadOrig orig, CancellationToken token)
     {
-        PerfFixes.AssetMemoryPatch.BeforeModUnload();
-        ClearModHooks();
-        ClearPreLoadHooks();
+        OnGameThread(() =>
+        {
+            PerfFixes.AssetMemoryPatch.BeforeModUnload();
+            ClearModHooks();
+            ClearPreLoadHooks();
+        });
 
         if (!Main.dedServ)
         {
@@ -181,7 +185,7 @@ public static class PerfPatchManager
                 string preConfigPath = preOverridePath ?? PerfConfig.ResolveConfigPath(preBridge, Main.SavePath);
                 PerfConfig preConfig = PerfConfig.LoadOrCreate(preConfigPath, useRecommendedPreset: true);
                 ParallelAndLockPatch.SyncAssetRepositoryHooks(preConfig);
-                InstallPreLoadPatches(preConfig);
+                OnGameThread(() => InstallPreLoadPatches(preConfig));
             }
         }
 
@@ -213,11 +217,14 @@ public static class PerfPatchManager
         }
 
         SyncGcTuning(config);
-        InstallModLifecyclePatches(config);
-        if (!HasStandalonePerformanceFixesMod())
+        OnGameThread(() =>
         {
-            PerfFixes.AssetMemoryPatch.ApplyPostLoad(config);
-        }
+            InstallModLifecyclePatches(config);
+            if (!HasStandalonePerformanceFixesMod())
+            {
+                PerfFixes.AssetMemoryPatch.ApplyPostLoad(config);
+            }
+        });
         Console.WriteLine($"[MobilePerfSuite] ModContent.Load synced: {config.ToSummary()}.");
     }
 
@@ -248,9 +255,12 @@ public static class PerfPatchManager
 
     private static bool OnModLoaderUnload(UnloadOrig orig)
     {
-        PerfFixes.AssetMemoryPatch.BeforeModUnload();
-        ClearModHooks();
-        ClearPreLoadHooks();
+        OnGameThread(() =>
+        {
+            PerfFixes.AssetMemoryPatch.BeforeModUnload();
+            ClearModHooks();
+            ClearPreLoadHooks();
+        });
         bool result = orig();
         PerfFixes.AssetMemoryPatch.AfterModUnload(CurrentConfig);
         return result;
@@ -332,6 +342,33 @@ public static class PerfPatchManager
                 RegisterPreLoadHook(pixelHooks[i]);
             }
         }
+    }
+
+    // ModContent.Load and ModLoader.Unload run on a worker thread while the main thread still
+    // calls Main.DoDraw/DoUpdate/NPC methods; marshal detour installs/disposals onto the main
+    // thread so MonoMod trampolines cannot race with active calls.
+    private static void OnGameThread(Action action)
+    {
+        if (Main.dedServ || Program.IsMainThread || Main.instance == null)
+        {
+            action();
+            return;
+        }
+
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Main.QueueMainThreadAction(() =>
+        {
+            try
+            {
+                action();
+                completed.SetResult();
+            }
+            catch (Exception error)
+            {
+                completed.SetException(error);
+            }
+        });
+        completed.Task.GetAwaiter().GetResult();
     }
 
     private static void SyncGcTuning(PerfConfig config)
@@ -428,6 +465,11 @@ public static class PerfPatchManager
         }
 
         foreach (IDisposable hook in AsyncAudioDecodePatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in ShaderWarmupPatch.Install(config))
         {
             RegisterModHook(hook);
         }
