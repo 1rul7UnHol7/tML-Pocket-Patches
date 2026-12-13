@@ -61,7 +61,7 @@ public sealed partial class MobileExternalUiSystem
 	private static Rectangle SilkyScreenBounds(Vector4 box, LegacyUiTransform transform)
 	{
 		var position = transform.Place(new Vector2(box.X, box.Y));
-		return ScreenBounds(position.X, position.Y, box.Z * transform.Scale, box.W * transform.Scale, Main.UIScale);
+		return ScreenBounds(position.X, position.Y, box.Z * transform.Scale, box.W * transform.Scale, MobileUiScale.EffectiveModScale);
 	}
 
 	private static SilkyPlacement ObserveSilkyLayout(object ui, object root, string owner, string layer, Rectangle screen)
@@ -74,14 +74,14 @@ public sealed partial class MobileExternalUiSystem
 		var native = SilkyScreenBounds(silkyBoundsRect(root), LegacyUiTransform.Identity);
 		if (CoversViewport(native, screen)) {
 			silkyMeasurement.Clear();
-			CollectSilkyChildren(silkyMeasurement, root, layer, Main.UIScale, screen, owner, LegacyUiTransform.Identity);
+			CollectSilkyChildren(silkyMeasurement, root, layer, MobileUiScale.EffectiveModScale, screen, owner, LegacyUiTransform.Identity);
 			native = Rectangle.Empty;
 			foreach (var child in silkyMeasurement) native = native.IsEmpty ? child.Bounds : Rectangle.Union(native, child.Bounds);
 		}
 		if (native.Width <= 1 || native.Height <= 1) return null;
 		string id = owner + ".Silky/" + type.FullName;
 		if (!silkyPlacements.TryGetValue(id, out var panel)) {
-			panel = new SilkyPlacement(id) { Native = native, DrawScale = Main.UIScale };
+			panel = new SilkyPlacement(id) { Native = native, DrawScale = MobileUiScale.EffectiveModScale };
 			if (!ExternalUiLayoutRegistry.RegisterProfile(id, "ModUI", () => panel.Seen == observedFrame,
 				panel.Bounds, () => { }, true, layer)) return null;
 			silkyPlacements.Add(id, panel);
@@ -92,8 +92,8 @@ public sealed partial class MobileExternalUiSystem
 			panel.Ui = ui;
 		}
 		panel.Native = native;
-		// Hit testing runs outside the draw scope, where Main.UIScale can be the HUD scale.
-		panel.DrawScale = Main.UIScale;
+		// Preserve the mod layer's coordinate scale when drawing has finished.
+		panel.DrawScale = MobileUiScale.EffectiveModScale;
 		panel.Seen = observedFrame;
 		return panel;
 	}
@@ -126,10 +126,10 @@ public sealed partial class MobileExternalUiSystem
 		coords.Inverse = Matrix.Invert(matrix);
 	}
 
-	private static Vector2 SilkyScreenPoint(object ui, Vector2 screen, float fallbackScale)
+	private static Vector2 SilkyScreenPoint(object ui, Vector2 screen)
 	{
 		var point = silkyCoordinates.TryGetValue(ui, out var coords)
-			? Vector2.Transform(screen, coords.Inverse) : screen / fallbackScale;
+			? Vector2.Transform(screen, coords.Inverse) : screen / MobileUiScale.EffectiveModScale;
 		return SilkyLocalPoint(ui, point);
 	}
 
@@ -137,7 +137,7 @@ public sealed partial class MobileExternalUiSystem
 	{
 		if (source == null || silkyViewUi(source) is not { } ui) return position;
 		return dispatchingSilkyPointer && silkyCoordinates.TryGetValue(ui, out _)
-			? SilkyScreenPoint(ui, SilkyScreenPointer(ui), 1f)
+			? SilkyScreenPoint(ui, SilkyScreenPointer(ui))
 			: SilkyLocalPoint(ui, position);
 	}
 
@@ -146,7 +146,7 @@ public sealed partial class MobileExternalUiSystem
 		var owner = MobileModPopupTouch.Current?.SilkyUi;
 		if (owner != null && !ReferenceEquals(owner, ui)) return new Vector2(-10000f);
 		if (dispatchingSilkyPointer && silkyCoordinates.TryGetValue(ui, out _))
-			return SilkyScreenPoint(ui, SilkyScreenPointer(ui), 1f);
+			return SilkyScreenPoint(ui, SilkyScreenPointer(ui));
 		// HitTest has applied this layer's draw matrix. The manager's argument
 		// still uses the zoom at which it sampled the mouse before visiting layers.
 		if (owner != null || dispatchingSilkyPointer)
@@ -219,7 +219,7 @@ public sealed partial class MobileExternalUiSystem
 				c.EmitDelegate<Func<Matrix, object, Matrix>>((matrix, body) => {
 					var t = SilkyTransform(silkyViewUi(body));
 					return matrix * Matrix.CreateScale(t.Scale, t.Scale, 1f)
-						* Matrix.CreateTranslation(t.Offset.X * Main.UIScale, t.Offset.Y * Main.UIScale, 0f);
+						* Matrix.CreateTranslation(t.Offset.X * MobileUiScale.EffectiveModScale, t.Offset.Y * MobileUiScale.EffectiveModScale, 0f);
 				});
 			}));
 			// HitTest's argument and UIMouseEvent's captured point are independent of Main.mouseX/Y.
@@ -286,8 +286,8 @@ public sealed partial class MobileExternalUiSystem
 				previous = sample.Phase is MobileModPopupTouch.Phase.Hold or MobileModPopupTouch.Phase.Up
 					&& MobileModPopupTouch.Previous is { } prior && ReferenceEquals(prior.SilkyUi, ui) ? prior.Point : screen;
 			}
-			var point = SilkyScreenPoint(ui, screen, Main.UIScale);
-			var last = SilkyScreenPoint(ui, previous, Main.UIScale);
+			var point = SilkyScreenPoint(ui, screen);
+			var last = SilkyScreenPoint(ui, previous);
 			Main.mouseX = (int)point.X; Main.mouseY = (int)point.Y;
 			Main.lastMouseX = (int)last.X; Main.lastMouseY = (int)last.Y;
 			return;
@@ -309,7 +309,7 @@ public sealed partial class MobileExternalUiSystem
 		var sample = MobileModPopupTouch.Current;
 		// CreateWand already received its native events in the touch update. Keep hover and dragging coordinates.
 		if (sample is { } tap && IsCreateWandUi(tap.SilkyUi)) sample = tap with { Phase = MobileModPopupTouch.Phase.Hover };
-		using var pointer = new MobileModPopupTouch.PointerScope(sample, Main.UIScale, null, customPanel: true, silky: true);
+		using var pointer = new MobileModPopupTouch.PointerScope(sample, MobileUiScale.EffectiveModScale, null, customPanel: true, silky: true);
 		bool previous = dispatchingSilkyPointer;
 		dispatchingSilkyPointer = mobileUi;
 		try { next(manager, time); }
@@ -320,7 +320,7 @@ public sealed partial class MobileExternalUiSystem
 	{
 		RememberSilkyMatrix(ui, MobileItemDrawing.Transform(batch));
 		bool owner = ReferenceEquals(MobileModPopupTouch.Current?.SilkyUi, ui);
-		using var pointer = new MobileModPopupTouch.PointerScope(true, Main.UIScale, customPanel: owner, silky: true);
+		using var pointer = new MobileModPopupTouch.PointerScope(true, MobileUiScale.EffectiveModScale, customPanel: owner, silky: true);
 		int x = Main.mouseX, y = Main.mouseY, lastX = Main.lastMouseX, lastY = Main.lastMouseY;
 		try { next(ui, time, batch); }
 		finally {

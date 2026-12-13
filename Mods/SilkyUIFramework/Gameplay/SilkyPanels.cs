@@ -13,7 +13,7 @@ namespace MobileJoystick;
 
 public sealed partial class MobileExternalUiSystem
 {
-	private static List<(object Ui, float Scale, string Name)> visibleSilkyPanels = new(), drawingSilkyPanels = new();
+	private static List<(object Ui, string Name)> visibleSilkyPanels = new(), drawingSilkyPanels = new();
 	private static readonly Dictionary<object, int> silkyLayerOrder = new(ReferenceEqualityComparer.Instance);
 	private static readonly HashSet<object> finishedSilkyUis = new(ReferenceEqualityComparer.Instance);
 	private static int silkyPickTraceCount;
@@ -21,11 +21,11 @@ public sealed partial class MobileExternalUiSystem
 	internal static void TraceSilkyPress(Vector2 screen, int finger)
 	{
 		if (silkyPickTraceCount >= 48) return;
-		foreach (var (ui, scale, _) in drawingSilkyPanels) {
+		foreach (var (ui, _) in drawingSilkyPanels) {
 			var root = silkyRoot?.Invoke(ui);
 			if (root?.GetType().FullName != "ImproveGame.Modules.InfiniteBuff.UserInterface.InfiniteBuffController"
 				|| silkyEnabled?.Invoke(root) != true) continue;
-			var local = SilkyScreenPoint(ui, screen, scale);
+			var local = SilkyScreenPoint(ui, screen);
 			var hit = silkyGetElement?.Invoke(root, local);
 			silkyPickTraceCount++;
 			Console.WriteLine($"[SilkyTouch] pick screen={screen} local={local} hit={hit?.GetType().Name ?? "-"} front={ReferenceEquals(FrontmostSilkyUi(screen), ui)} inventoryOwner={MobileInventorySystem.OwnsContact(finger)} buttonOwner={MobileJoystickInput.ButtonOwnsContact(finger)} stickOwner={MobileJoystickInput.IsStickFinger(finger)}");
@@ -148,7 +148,7 @@ public sealed partial class MobileExternalUiSystem
 		if (drawingUiLayer == null || silkyLayerType?.IsInstanceOfType(layer) != true || silkyUi?.Invoke(layer) is not { } ui) return;
 		finishedSilkyUis.Add(ui);
 		if (drawingSilkyPanels.Count == 0) drawnSilkyBounds.Clear();
-		drawingSilkyPanels.Add((ui, Main.UIScale, layer.Name));
+		drawingSilkyPanels.Add((ui, layer.Name));
 		object root = silkyRoot?.Invoke(ui);
 		if (root == null || silkyEnabled?.Invoke(root) != true) return;
 		var screen = new Rectangle(0, 0, Terraria.GameInput.PlayerInput.RealScreenWidth, Terraria.GameInput.PlayerInput.RealScreenHeight);
@@ -158,10 +158,10 @@ public sealed partial class MobileExternalUiSystem
 		if (silkyInteractable?.Invoke(root) != true || silkyDisablesMouse?.Invoke(root) == true) return;
 		var transform = panel?.Transform() ?? LegacyUiTransform.Identity;
 		var box = silkyBoundsRect?.Invoke(root) ?? default;
-		var native = ScreenBounds(box.X, box.Y, box.Z, box.W, Main.UIScale);
+		var native = ScreenBounds(box.X, box.Y, box.Z, box.W, MobileUiScale.EffectiveModScale);
 		if (!CoversViewport(native, screen) && silkyIgnoresMouse?.Invoke(root) != true)
 			AddBounds(drawnSilkyBounds, layer.Name, SilkyScreenBounds(box, transform), screen, modName: owner);
-		CollectSilkyChildren(drawnSilkyBounds, root, layer.Name, Main.UIScale, screen, owner, transform);
+		CollectSilkyChildren(drawnSilkyBounds, root, layer.Name, MobileUiScale.EffectiveModScale, screen, owner, transform);
 	}
 
 	private static void CollectSilkyBounds(List<ExternalUiBounds> result, Rectangle screen)
@@ -186,7 +186,7 @@ public sealed partial class MobileExternalUiSystem
 		}
 	}
 
-	private static bool HitsSilkyPanel(List<(object Ui, float Scale, string Name)> panels, Vector2 point, int minLayer = -1)
+	private static bool HitsSilkyPanel(List<(object Ui, string Name)> panels, Vector2 point, int minLayer = -1)
 		=> HitSilkyUi(panels, point, ref minLayer) != null;
 
 	internal static object FrontmostSilkyUi(Vector2 point)
@@ -198,18 +198,18 @@ public sealed partial class MobileExternalUiSystem
 		return top != null && !HitsLegacyView(point, order) && FrontmostModRoot(point) == null ? top : null;
 	}
 
-	private static object HitSilkyUi(List<(object Ui, float Scale, string Name)> panels, Vector2 point, ref int minLayer)
+	private static object HitSilkyUi(List<(object Ui, string Name)> panels, Vector2 point, ref int minLayer)
 	{
 		object top = null;
-		foreach (var (ui, scale, name) in panels) {
+		foreach (var (ui, name) in panels) {
 			if (!silkyLayerOrder.TryGetValue(ui, out int order) || order < minLayer || panels == visibleSilkyPanels && finishedSilkyUis.Contains(ui)) continue;
 			object root = silkyRoot?.Invoke(ui);
 			if (root != null && silkyEnabled?.Invoke(root) == true && silkyInteractable?.Invoke(root) == true
-				&& silkyGetElement?.Invoke(root, SilkyScreenPoint(ui, point, scale)) is object hit) {
+				&& silkyGetElement?.Invoke(root, SilkyScreenPoint(ui, point)) is object hit) {
 				if (silkyIgnoresMouse?.Invoke(hit) == true || silkyDisablesMouse?.Invoke(hit) == true) continue;
 				if (silkyBoundsRect != null && silkyBoundsOwnerType?.IsInstanceOfType(hit) == true) {
 					Vector4 box = silkyBoundsRect(hit);
-					if (CoversViewport(ScreenBounds(box.X, box.Y, box.Z, box.W, scale), new Rectangle(0, 0,
+					if (CoversViewport(ScreenBounds(box.X, box.Y, box.Z, box.W, MobileUiScale.EffectiveModScale), new Rectangle(0, 0,
 						Terraria.GameInput.PlayerInput.RealScreenWidth, Terraria.GameInput.PlayerInput.RealScreenHeight))) continue;
 				}
 				top = ui;
