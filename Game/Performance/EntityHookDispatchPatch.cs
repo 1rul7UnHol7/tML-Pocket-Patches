@@ -262,16 +262,9 @@ internal static class EntityHookDispatchPatch
         }
 
         GlobalNPC[]? entityGlobals = NpcGlobalsRef(npc);
-        if (entityGlobals is null)
-        {
-            return;
-        }
-
         for (int i = 0; i < entries.Length; i++)
         {
-            ref readonly HookEntry<GlobalNPC> e = ref entries[i];
-            GlobalNPC? g = e.PerEntityIndex < 0 ? e.BaseGlobal : entityGlobals[e.PerEntityIndex];
-            g?.ResetEffects(npc);
+            ResolveGlobal(in entries[i], entityGlobals)?.ResetEffects(npc);
         }
     }
 
@@ -288,16 +281,12 @@ internal static class EntityHookDispatchPatch
         if (entries is not null)
         {
             GlobalNPC[]? entityGlobals = NpcGlobalsRef(npc);
-            if (entityGlobals is not null)
+            for (int i = 0; i < entries.Length; i++)
             {
-                for (int i = 0; i < entries.Length; i++)
+                GlobalNPC? g = ResolveGlobal(in entries[i], entityGlobals);
+                if (g is not null)
                 {
-                    ref readonly HookEntry<GlobalNPC> e = ref entries[i];
-                    GlobalNPC? g = e.PerEntityIndex < 0 ? e.BaseGlobal : entityGlobals[e.PerEntityIndex];
-                    if (g is not null)
-                    {
-                        flag &= g.PreAI(npc);
-                    }
+                    flag &= g.PreAI(npc);
                 }
             }
         }
@@ -327,16 +316,9 @@ internal static class EntityHookDispatchPatch
         }
 
         GlobalNPC[]? entityGlobals = NpcGlobalsRef(npc);
-        if (entityGlobals is null)
-        {
-            return;
-        }
-
         for (int i = 0; i < entries.Length; i++)
         {
-            ref readonly HookEntry<GlobalNPC> e = ref entries[i];
-            GlobalNPC? g = e.PerEntityIndex < 0 ? e.BaseGlobal : entityGlobals[e.PerEntityIndex];
-            g?.AI(npc);
+            ResolveGlobal(in entries[i], entityGlobals)?.AI(npc);
         }
     }
 
@@ -357,16 +339,9 @@ internal static class EntityHookDispatchPatch
         }
 
         GlobalNPC[]? entityGlobals = NpcGlobalsRef(npc);
-        if (entityGlobals is null)
-        {
-            return;
-        }
-
         for (int i = 0; i < entries.Length; i++)
         {
-            ref readonly HookEntry<GlobalNPC> e = ref entries[i];
-            GlobalNPC? g = e.PerEntityIndex < 0 ? e.BaseGlobal : entityGlobals[e.PerEntityIndex];
-            g?.PostAI(npc);
+            ResolveGlobal(in entries[i], entityGlobals)?.PostAI(npc);
         }
     }
 
@@ -387,16 +362,9 @@ internal static class EntityHookDispatchPatch
         }
 
         GlobalNPC[]? entityGlobals = NpcGlobalsRef(npc);
-        if (entityGlobals is null)
-        {
-            return;
-        }
-
         for (int i = 0; i < entries.Length; i++)
         {
-            ref readonly HookEntry<GlobalNPC> e = ref entries[i];
-            GlobalNPC? g = e.PerEntityIndex < 0 ? e.BaseGlobal : entityGlobals[e.PerEntityIndex];
-            g?.UpdateLifeRegen(npc, ref damage);
+            ResolveGlobal(in entries[i], entityGlobals)?.UpdateLifeRegen(npc, ref damage);
         }
     }
 
@@ -422,16 +390,9 @@ internal static class EntityHookDispatchPatch
         }
 
         GlobalNPC[]? entityGlobals = NpcGlobalsRef(npc);
-        if (entityGlobals is null)
-        {
-            return;
-        }
-
         for (int i = 0; i < entries.Length; i++)
         {
-            ref readonly HookEntry<GlobalNPC> e = ref entries[i];
-            GlobalNPC? g = e.PerEntityIndex < 0 ? e.BaseGlobal : entityGlobals[e.PerEntityIndex];
-            g?.FindFrame(npc, frameHeight);
+            ResolveGlobal(in entries[i], entityGlobals)?.FindFrame(npc, frameHeight);
         }
     }
 
@@ -462,16 +423,9 @@ internal static class EntityHookDispatchPatch
         }
 
         GlobalNPC[]? entityGlobals = NpcGlobalsRef(npc);
-        if (entityGlobals is null)
-        {
-            return;
-        }
-
         for (int i = 0; i < entries.Length; i++)
         {
-            ref readonly HookEntry<GlobalNPC> e = ref entries[i];
-            GlobalNPC? g = e.PerEntityIndex < 0 ? e.BaseGlobal : entityGlobals[e.PerEntityIndex];
-            g?.DrawEffects(npc, ref drawColor);
+            ResolveGlobal(in entries[i], entityGlobals)?.DrawEffects(npc, ref drawColor);
         }
     }
 
@@ -488,16 +442,12 @@ internal static class EntityHookDispatchPatch
         if (entries is not null)
         {
             GlobalNPC[]? entityGlobals = NpcGlobalsRef(npc);
-            if (entityGlobals is not null)
+            for (int i = 0; i < entries.Length; i++)
             {
-                for (int i = 0; i < entries.Length; i++)
+                GlobalNPC? g = ResolveGlobal(in entries[i], entityGlobals);
+                if (g is not null)
                 {
-                    ref readonly HookEntry<GlobalNPC> e = ref entries[i];
-                    GlobalNPC? g = e.PerEntityIndex < 0 ? e.BaseGlobal : entityGlobals[e.PerEntityIndex];
-                    if (g is not null)
-                    {
-                        flag &= g.PreDraw(npc, spriteBatch, screenPos, drawColor);
-                    }
+                    flag &= g.PreDraw(npc, spriteBatch, screenPos, drawColor);
                 }
             }
         }
@@ -527,16 +477,9 @@ internal static class EntityHookDispatchPatch
         }
 
         GlobalNPC[]? entityGlobals = NpcGlobalsRef(npc);
-        if (entityGlobals is null)
-        {
-            return;
-        }
-
         for (int i = 0; i < entries.Length; i++)
         {
-            ref readonly HookEntry<GlobalNPC> e = ref entries[i];
-            GlobalNPC? g = e.PerEntityIndex < 0 ? e.BaseGlobal : entityGlobals[e.PerEntityIndex];
-            g?.PostDraw(npc, spriteBatch, screenPos, drawColor);
+            ResolveGlobal(in entries[i], entityGlobals)?.PostDraw(npc, spriteBatch, screenPos, drawColor);
         }
     }
 
@@ -555,16 +498,12 @@ internal static class EntityHookDispatchPatch
         if (entries is not null)
         {
             GlobalProjectile[]? entityGlobals = ProjGlobalsRef(projectile);
-            if (entityGlobals is not null)
+            for (int i = 0; i < entries.Length; i++)
             {
-                for (int i = 0; i < entries.Length; i++)
+                GlobalProjectile? g = ResolveGlobal(in entries[i], entityGlobals);
+                if (g is not null)
                 {
-                    ref readonly HookEntry<GlobalProjectile> e = ref entries[i];
-                    GlobalProjectile? g = e.PerEntityIndex < 0 ? e.BaseGlobal : entityGlobals[e.PerEntityIndex];
-                    if (g is not null)
-                    {
-                        flag &= g.PreAI(projectile);
-                    }
+                    flag &= g.PreAI(projectile);
                 }
             }
         }
@@ -594,16 +533,9 @@ internal static class EntityHookDispatchPatch
         }
 
         GlobalProjectile[]? entityGlobals = ProjGlobalsRef(projectile);
-        if (entityGlobals is null)
-        {
-            return;
-        }
-
         for (int i = 0; i < entries.Length; i++)
         {
-            ref readonly HookEntry<GlobalProjectile> e = ref entries[i];
-            GlobalProjectile? g = e.PerEntityIndex < 0 ? e.BaseGlobal : entityGlobals[e.PerEntityIndex];
-            g?.AI(projectile);
+            ResolveGlobal(in entries[i], entityGlobals)?.AI(projectile);
         }
     }
 
@@ -624,16 +556,9 @@ internal static class EntityHookDispatchPatch
         }
 
         GlobalProjectile[]? entityGlobals = ProjGlobalsRef(projectile);
-        if (entityGlobals is null)
-        {
-            return;
-        }
-
         for (int i = 0; i < entries.Length; i++)
         {
-            ref readonly HookEntry<GlobalProjectile> e = ref entries[i];
-            GlobalProjectile? g = e.PerEntityIndex < 0 ? e.BaseGlobal : entityGlobals[e.PerEntityIndex];
-            g?.PostAI(projectile);
+            ResolveGlobal(in entries[i], entityGlobals)?.PostAI(projectile);
         }
     }
 
@@ -659,15 +584,9 @@ internal static class EntityHookDispatchPatch
         }
 
         GlobalProjectile[]? entityGlobals = ProjGlobalsRef(projectile);
-        if (entityGlobals is null)
-        {
-            return true;
-        }
-
         for (int i = 0; i < entries.Length; i++)
         {
-            ref readonly HookEntry<GlobalProjectile> e = ref entries[i];
-            GlobalProjectile? g = e.PerEntityIndex < 0 ? e.BaseGlobal : entityGlobals[e.PerEntityIndex];
+            GlobalProjectile? g = ResolveGlobal(in entries[i], entityGlobals);
             if (g is not null && !g.ShouldUpdatePosition(projectile))
             {
                 return false;
@@ -690,16 +609,12 @@ internal static class EntityHookDispatchPatch
         if (entries is not null)
         {
             GlobalProjectile[]? entityGlobals = ProjGlobalsRef(projectile);
-            if (entityGlobals is not null)
+            for (int i = 0; i < entries.Length; i++)
             {
-                for (int i = 0; i < entries.Length; i++)
+                GlobalProjectile? g = ResolveGlobal(in entries[i], entityGlobals);
+                if (g is not null)
                 {
-                    ref readonly HookEntry<GlobalProjectile> e = ref entries[i];
-                    GlobalProjectile? g = e.PerEntityIndex < 0 ? e.BaseGlobal : entityGlobals[e.PerEntityIndex];
-                    if (g is not null)
-                    {
-                        flag &= g.PreDraw(projectile, ref lightColor);
-                    }
+                    flag &= g.PreDraw(projectile, ref lightColor);
                 }
             }
         }
@@ -729,20 +644,28 @@ internal static class EntityHookDispatchPatch
         }
 
         GlobalProjectile[]? entityGlobals = ProjGlobalsRef(projectile);
-        if (entityGlobals is null)
-        {
-            return;
-        }
-
         for (int i = 0; i < entries.Length; i++)
         {
-            ref readonly HookEntry<GlobalProjectile> e = ref entries[i];
-            GlobalProjectile? g = e.PerEntityIndex < 0 ? e.BaseGlobal : entityGlobals[e.PerEntityIndex];
-            g?.PostDraw(projectile, lightColor);
+            ResolveGlobal(in entries[i], entityGlobals)?.PostDraw(projectile, lightColor);
         }
     }
 
     // ---- Helpers ----
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static TGlobal? ResolveGlobal<TGlobal>(in HookEntry<TGlobal> entry, TGlobal[]? entityGlobals)
+        where TGlobal : GlobalType<TGlobal>
+    {
+        int idx = entry.PerEntityIndex;
+        if (idx < 0)
+        {
+            return entry.BaseGlobal;
+        }
+
+        return entityGlobals is not null && (uint)idx < (uint)entityGlobals.Length
+            ? entityGlobals[idx]
+            : null;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsOutsideViewport(Vector2 pos, int width, int height, float margin)

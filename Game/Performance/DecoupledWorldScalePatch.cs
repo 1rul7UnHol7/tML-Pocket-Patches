@@ -82,7 +82,10 @@ internal static class DecoupledWorldScalePatch
             }
         }
 
-        if (Main.dedServ)
+        // Do NOT read Terraria.Main.dedServ here: Initialize() runs during PatchSession.Initialize
+        // before tModLoader sets Terraria.Program.SavePath, so touching Main would trigger Main..cctor()
+        // and throw ArgumentNullException(path1).
+        if (string.Equals(Environment.GetEnvironmentVariable("TML_DEDICATED_SERVER"), "1", StringComparison.Ordinal))
         {
             return 0;
         }
@@ -106,7 +109,10 @@ internal static class DecoupledWorldScalePatch
             return 0;
         }
 
-        _baseScale = Math.Clamp(percent / 100f, MinWorldScale, 1f);
+        // When decoupled world scale is off and only DRS is enabled, ImportedGameCompatibility
+        // already applied TML_RENDER_RESOLUTION_PERCENT to the BackBuffer, so DRS scales relative
+        // to 100% of that BackBuffer (avoiding double-scaling e.g. 75% * 75% = 56%).
+        _baseScale = decoupledEnv ? Math.Clamp(percent / 100f, MinWorldScale, 1f) : 1f;
         _activeScale = _baseScale;
         _drsEnabled = drsEnv;
         _drsMinScale = Math.Min(_baseScale, DrsMinScale);
@@ -121,9 +127,10 @@ internal static class DecoupledWorldScalePatch
         {
             _filterCaptureThisFrameField = typeof(FilterManager).GetField("_captureThisFrame", AnyFlags);
 
-            // Priority 800 wraps outer to mod FilterManager hooks (Luminance/Calamity/Infernum)
-            // so all mod EndCapture shaders operate on the scaled world targets cleanly.
-            var order = new DetourConfig("app.com.tmlpocket.perf.decoupledworld", priority: 800);
+            // Priority 950 runs strictly outer to GpuBandwidthFastPathPatch.FilterBypass (902)
+            // and mod FilterManager hooks (Luminance/Calamity/Infernum at 0) so scaled world capture
+            // works even when no screen filter is active, while delegating to FilterBypass at 100%.
+            var order = new DetourConfig("app.com.tmlpocket.perf.decoupledworld", priority: 950);
 
             MethodInfo canCapture = typeof(FilterManager).GetMethod(nameof(FilterManager.CanCapture), AnyFlags, null, Type.EmptyTypes, null)!;
             MethodInfo beginCapture = typeof(FilterManager).GetMethod(nameof(FilterManager.BeginCapture), AnyFlags, null, new[] { typeof(RenderTarget2D), typeof(Color) }, null)!;
@@ -263,6 +270,15 @@ internal static class DecoupledWorldScalePatch
             return false;
         }
 
+        // Gravitation Potion flips EffectMatrix around Main.screenHeight (_nativeH), not _worldH;
+        // render native 100% while upside-down so the camera never shifts vertically.
+        Player[]? players = Main.player;
+        int myPlayer = Main.myPlayer;
+        if (players is not null && (uint)myPlayer < (uint)players.Length && players[myPlayer]?.gravDir == -1f)
+        {
+            return false;
+        }
+
         if (_drsEnabled && !Main.gamePaused)
         {
             UpdateDynamicScale();
@@ -333,7 +349,9 @@ internal static class DecoupledWorldScalePatch
 
         int desiredW = Math.Max(320, ((int)Math.Round(bbW * _activeScale)) & ~1);
         int desiredH = Math.Max(200, ((int)Math.Round(bbH * _activeScale)) & ~1);
-        EnsureTargets(device, desiredW, desiredH, bbW, bbH);
+        SurfaceFormat targetFmt = screenTarget1?.Format ?? device.PresentationParameters.BackBufferFormat;
+        DepthFormat targetDepth = screenTarget1?.DepthStencilFormat ?? device.PresentationParameters.DepthStencilFormat;
+        EnsureTargets(device, desiredW, desiredH, bbW, bbH, targetFmt, targetDepth);
         if (_worldTarget1 is null || _worldTarget2 is null || _worldResolved is null)
         {
             _capturingScaledWorld = false;
@@ -484,7 +502,14 @@ internal static class DecoupledWorldScalePatch
         return vp;
     }
 
-    private static void EnsureTargets(GraphicsDevice device, int worldW, int worldH, int nativeW, int nativeH)
+    private static void EnsureTargets(
+        GraphicsDevice device,
+        int worldW,
+        int worldH,
+        int nativeW,
+        int nativeH,
+        SurfaceFormat fmt,
+        DepthFormat depthFmt)
     {
         _nativeW = nativeW;
         _nativeH = nativeH;
@@ -492,16 +517,18 @@ internal static class DecoupledWorldScalePatch
         if (_worldTarget1 is not null && !_worldTarget1.IsDisposed && !_worldTarget1.IsContentLost &&
             _worldTarget2 is not null && !_worldTarget2.IsDisposed && !_worldTarget2.IsContentLost &&
             _worldResolved is not null && !_worldResolved.IsDisposed && !_worldResolved.IsContentLost &&
-            _worldW == worldW && _worldH == worldH)
+            _worldW == worldW && _worldH == worldH &&
+            _worldTarget1.Format == fmt && _worldTarget1.DepthStencilFormat == depthFmt)
         {
             return;
         }
 
         DisposeTargets();
-        SurfaceFormat fmt = device.PresentationParameters.BackBufferFormat;
-        _worldTarget1 = new RenderTarget2D(device, worldW, worldH, false, fmt, DepthFormat.None);
-        _worldTarget2 = new RenderTarget2D(device, worldW, worldH, false, fmt, DepthFormat.None);
-        _worldResolved = new RenderTarget2D(device, worldW, worldH, false, fmt, DepthFormat.None);
+        // Match Main.screenTarget's DepthFormat and PreserveContents so mid-frame mod RT switches
+        // (e.g. Calamity pixelation, Luminance/NoxusBoss metaballs) never discard world pixels or stencil.
+        _worldTarget1 = new RenderTarget2D(device, worldW, worldH, false, fmt, depthFmt, 0, RenderTargetUsage.PreserveContents);
+        _worldTarget2 = new RenderTarget2D(device, worldW, worldH, false, fmt, depthFmt, 0, RenderTargetUsage.PreserveContents);
+        _worldResolved = new RenderTarget2D(device, worldW, worldH, false, fmt, DepthFormat.None, 0, RenderTargetUsage.DiscardContents);
         _worldW = worldW;
         _worldH = worldH;
     }
