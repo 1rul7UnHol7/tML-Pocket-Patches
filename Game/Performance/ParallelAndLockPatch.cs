@@ -1395,12 +1395,43 @@ public static class ParallelAndLockPatch
             return false;
         }
 
+        bool isLoading = _getModLoaderIsLoading is not null && _getModLoaderIsLoading();
+
+        // During mod loading, release _requestLock between queued asset transfers so loader-thread
+        // AssetRepository.Request<T> calls (thousands during SetupContent) never starve behind
+        // multi-texture ASTC/GPU uploads.
+        if (isLoading)
+        {
+            object? reqLock = _getAssetRequestLock?.Invoke(self);
+            if (reqLock is not null)
+            {
+                bool transferred = false;
+                long start = Stopwatch.GetTimestamp();
+                long loadSliceTicks = AssetTransferBudgetTicks * 2;
+                while (queue.TryDequeue(out Action? action))
+                {
+                    lock (reqLock)
+                    {
+                        action();
+                    }
+
+                    transferred = true;
+                    if (!queue.IsEmpty && Stopwatch.GetTimestamp() - start >= loadSliceTicks)
+                    {
+                        break;
+                    }
+                }
+
+                return transferred;
+            }
+        }
+
         // During active gameplay, time-slice multi-item async GPU uploads (~2.5ms budget, always >= 1 item)
         // so boss-phase asset bursts spread smoothly across frames without deadlocking TransferAllAssets().
         if (!Main.dedServ &&
             !Main.gameMenu &&
             !Main.gamePaused &&
-            (_getModLoaderIsLoading is null || !_getModLoaderIsLoading()))
+            !isLoading)
         {
             object? reqLock = _getAssetRequestLock?.Invoke(self);
             if (reqLock is not null)

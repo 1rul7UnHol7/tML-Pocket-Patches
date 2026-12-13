@@ -116,6 +116,7 @@ internal static class WorldRenderFastPathPatch
     };
 
     private static bool[] _plainDarkSkippableMask = Array.Empty<bool>();
+    private static bool _hasGlobalEmitParticles;
 
     // ---- TileDrawing accessors ----
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_localPlayer")]
@@ -155,8 +156,8 @@ internal static class WorldRenderFastPathPatch
         int bgSliceHooks = InstallBackgroundSliceCollapse(created, order);
         bool darkTileOk = TryInstallDarkPlainTileSkip(created, order);
         bool liquidBehindOk = TryInstallDrawLiquidBehindTiles(created, order);
-        bool drawBlackOk = TryInstallDrawBlack(created, order);
-        bool drawWallsOk = TryInstallDrawWalls(created, order);
+        string drawBlackMode = TryInstallDrawBlack(created, order);
+        string drawWallsMode = TryInstallDrawWalls(created, order);
         bool postDrawOk = TryInstallPostDrawTilesSkip(created, order);
 
         if (created.Count > 0)
@@ -165,8 +166,8 @@ internal static class WorldRenderFastPathPatch
                 $"[MobilePerfWorldRender] Active: bgSingleQuad={bgSliceHooks}/2, " +
                 $"darkTileSkip={(darkTileOk ? "on" : "off")}, " +
                 $"liquidBehindColMajor={(liquidBehindOk ? "on" : "off")}, " +
-                $"drawBlackColMajor={(drawBlackOk ? "on" : "off")}, " +
-                $"drawWallsFast={(drawWallsOk ? "on" : "off")}, " +
+                $"drawBlackColMajor={drawBlackMode}, " +
+                $"drawWallsFast={drawWallsMode}, " +
                 $"postDrawEmptySkip={(postDrawOk ? "on" : "off")}.");
         }
 
@@ -182,6 +183,7 @@ internal static class WorldRenderFastPathPatch
         int count = 0;
         try
         {
+            var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.worldrender.bg.end", priority: -100);
             MethodInfo? drawBg = typeof(Main).GetMethod("DrawBackground", AnyFlags, null, Type.EmptyTypes, null);
             if (drawBg is not null)
             {
@@ -189,7 +191,8 @@ internal static class WorldRenderFastPathPatch
                     "Main.DrawBackgroundSingleQuad",
                     drawBg,
                     TryPatchBackgroundSliceThresholds,
-                    config: order);
+                    skipIfExternalILHook: false,
+                    config: endOfChainOrder);
                 if (res.Hook is not null)
                 {
                     created.Add(res.Hook);
@@ -204,7 +207,8 @@ internal static class WorldRenderFastPathPatch
                     "Main.OldDrawBackgroundSingleQuad",
                     oldDrawBg,
                     TryPatchBackgroundSliceThresholds,
-                    config: order);
+                    skipIfExternalILHook: false,
+                    config: endOfChainOrder);
                 if (res.Hook is not null)
                 {
                     created.Add(res.Hook);
@@ -271,11 +275,7 @@ internal static class WorldRenderFastPathPatch
     {
         try
         {
-            if (HasAnyGlobalEmitParticlesHook())
-            {
-                // A mod hooks GlobalTile.EmitParticles; keep vanilla DrawSingleTile for safety.
-                return false;
-            }
+            _hasGlobalEmitParticles = HasAnyGlobalEmitParticlesHook();
 
             if (typeof(TileDrawing).GetField("_localPlayer", AnyFlags) is null)
             {
@@ -371,6 +371,10 @@ internal static class WorldRenderFastPathPatch
                 Color light = Lighting.GetColor(tileX, tileY);
                 if (light.R == 0 && light.G == 0 && light.B == 0)
                 {
+                    if (_hasGlobalEmitParticles && !Main.gamePaused && Main.instance.IsActive)
+                    {
+                        TileLoader.EmitParticles(tileX, tileY, tile, type, tile.TileFrameX, tile.TileFrameY, light, true);
+                    }
                     return;
                 }
             }
@@ -477,24 +481,82 @@ internal static class WorldRenderFastPathPatch
     // #22: Column-major Main.DrawBlack + HasFullWater gating
     // =========================================================================
 
-    private static bool TryInstallDrawBlack(List<IDisposable> created, DetourConfig order)
+    private static string TryInstallDrawBlack(List<IDisposable> created, DetourConfig order)
     {
         try
         {
             MethodInfo? drawBlack = typeof(Main).GetMethod("DrawBlack", AnyFlags, null, new[] { typeof(bool) }, null);
-            if (drawBlack is null || HasExternalHooks(drawBlack))
+            if (drawBlack is null)
             {
-                return false;
+                return "off";
             }
 
-            created.Add(new Hook(drawBlack, (DrawBlackHook)OnDrawBlack, order));
-            return true;
+            if (!HasExternalHooks(drawBlack))
+            {
+                created.Add(new Hook(drawBlack, (DrawBlackHook)OnDrawBlack, order));
+                return "on";
+            }
+
+            // Modded DrawBlack (e.g. Calamity/Infernum black-threshold ILHooks): preserve mod ILHooks
+            // untouched while short-circuiting LiquidRenderer.HasFullWater on dry viewports.
+            var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.worldrender.black.end", priority: -100);
+            GuardedHookResult ilRes = IlConflictGuard.TryInstallILHook(
+                "Main.DrawBlackWaterGuard",
+                drawBlack,
+                TryPatchDrawBlackWaterGuard,
+                skipIfExternalILHook: false,
+                config: endOfChainOrder);
+            if (ilRes.Hook is not null)
+            {
+                created.Add(ilRes.Hook);
+                return "il-water";
+            }
+
+            return "off";
         }
         catch (Exception ex)
         {
             Console.WriteLine($"[MobilePerfWorldRender] drawBlackColMajor skipped: {ex.Message}");
+            return "off";
+        }
+    }
+
+    private static bool TryPatchDrawBlackWaterGuard(ILContext il)
+    {
+        MethodInfo? replacement = typeof(WorldRenderFastPathPatch).GetMethod(
+            nameof(HasFullWaterFast), BindingFlags.Static | BindingFlags.NonPublic);
+        if (replacement is null)
+        {
             return false;
         }
+
+        int replaced = 0;
+        for (int i = 0; i < il.Instrs.Count; i++)
+        {
+            Instruction ins = il.Instrs[i];
+            if ((ins.OpCode == CecilOpCodes.Callvirt || ins.OpCode == CecilOpCodes.Call) &&
+                ins.Operand is MethodReference mr &&
+                mr.Name == "HasFullWater" &&
+                mr.DeclaringType.FullName == "Terraria.GameContent.Liquid.LiquidRenderer" &&
+                mr.Parameters.Count == 2)
+            {
+                ins.OpCode = CecilOpCodes.Call;
+                ins.Operand = il.Import(replacement);
+                replaced++;
+            }
+        }
+
+        return replaced > 0;
+    }
+
+    private static bool HasFullWaterFast(LiquidRenderer renderer, int x, int y)
+    {
+        if (!Main.drawToScreen && RenderTargetCachePatch.IsWaterCleanEmpty)
+        {
+            return false;
+        }
+
+        return renderer.HasFullWater(x, y);
     }
 
     private static void OnDrawBlack(DrawBlackOrig orig, Main self, bool force)
@@ -645,7 +707,7 @@ internal static class WorldRenderFastPathPatch
     // #23: WallDrawing.DrawWalls fast path
     // =========================================================================
 
-    private static bool TryInstallDrawWalls(List<IDisposable> created, DetourConfig order)
+    private static string TryInstallDrawWalls(List<IDisposable> created, DetourConfig order)
     {
         try
         {
@@ -655,23 +717,109 @@ internal static class WorldRenderFastPathPatch
                 "GetTileDrawTexture", AnyFlags, null, new[] { typeof(Tile), typeof(int), typeof(int) }, null);
             const BindingFlags InstNonPublic = BindingFlags.Instance | BindingFlags.NonPublic;
             const BindingFlags StatNonPublic = BindingFlags.Static | BindingFlags.NonPublic;
-            if (drawWalls is null || getTex is null || HasExternalHooks(drawWalls) ||
+            if (drawWalls is null || getTex is null ||
                 wdType.GetField("_tileArray", InstNonPublic)?.FieldType != typeof(Tilemap) ||
                 wdType.GetField("_shouldShowInvisibleWalls", InstNonPublic)?.FieldType != typeof(bool) ||
                 wdType.GetField("_glowPaintColors", StatNonPublic)?.FieldType != typeof(VertexColors))
             {
-                return false;
+                return "off";
             }
 
-            _wallGetTileDrawTexture = (WallGetTileDrawTextureDelegate)Delegate.CreateDelegate(
-                typeof(WallGetTileDrawTextureDelegate), getTex);
-            created.Add(new Hook(drawWalls, (DrawWallsHook)OnDrawWalls, order));
-            return true;
+            if (!HasExternalHooks(drawWalls))
+            {
+                _wallGetTileDrawTexture = (WallGetTileDrawTextureDelegate)Delegate.CreateDelegate(
+                    typeof(WallGetTileDrawTextureDelegate), getTex);
+                created.Add(new Hook(drawWalls, (DrawWallsHook)OnDrawWalls, order));
+                return "on";
+            }
+
+            // Modded DrawWalls (e.g. Calamity DrawingFrameOffsetForWallSupport): preserve mod ILHooks
+            // while fast-inlining FullTile occlusion (center tile before cross-column neighbors) and
+            // IsLoaded-gated LoadWall inside the vanilla loop.
+            var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.worldrender.walls.end", priority: -100);
+            GuardedHookResult ilRes = IlConflictGuard.TryInstallILHook(
+                "WallDrawing.DrawWallsInnerFast",
+                drawWalls,
+                TryPatchDrawWallsInnerFast,
+                skipIfExternalILHook: false,
+                config: endOfChainOrder);
+            if (ilRes.Hook is not null)
+            {
+                created.Add(ilRes.Hook);
+                return "il-inner";
+            }
+
+            return "off";
         }
         catch (Exception ex)
         {
             Console.WriteLine($"[MobilePerfWorldRender] drawWallsFast skipped: {ex.Message}");
+            return "off";
+        }
+    }
+
+    private static bool TryPatchDrawWallsInnerFast(ILContext il)
+    {
+        MethodInfo? fullTileFast = typeof(WorldRenderFastPathPatch).GetMethod(
+            nameof(FullTileFast), BindingFlags.Static | BindingFlags.NonPublic);
+        MethodInfo? loadWallFast = typeof(WorldRenderFastPathPatch).GetMethod(
+            nameof(LoadWallIfNeeded), BindingFlags.Static | BindingFlags.NonPublic);
+        if (fullTileFast is null || loadWallFast is null)
+        {
             return false;
+        }
+
+        int replaced = 0;
+        for (int i = 0; i < il.Instrs.Count; i++)
+        {
+            Instruction ins = il.Instrs[i];
+            if ((ins.OpCode == CecilOpCodes.Call || ins.OpCode == CecilOpCodes.Callvirt) &&
+                ins.Operand is MethodReference mr)
+            {
+                if (mr.Name == "FullTile" &&
+                    mr.DeclaringType.FullName == "Terraria.GameContent.Drawing.WallDrawing" &&
+                    mr.Parameters.Count == 2)
+                {
+                    ins.OpCode = CecilOpCodes.Call;
+                    ins.Operand = il.Import(fullTileFast);
+                    replaced++;
+                }
+                else if (mr.Name == "LoadWall" &&
+                    mr.DeclaringType.FullName == "Terraria.Main" &&
+                    mr.Parameters.Count == 1)
+                {
+                    ins.OpCode = CecilOpCodes.Call;
+                    ins.Operand = il.Import(loadWallFast);
+                    replaced++;
+                }
+            }
+        }
+
+        return replaced > 0;
+    }
+
+    private static bool FullTileFast(WallDrawing self, int x, int y)
+    {
+        Tilemap tileArray = WallDrawingTileArrayRef(self);
+        Tile tile = tileArray[x, y];
+        return IsFullOccludingTileFast(
+            tileArray,
+            tile,
+            x,
+            y,
+            WallDrawingShowInvisibleRef(self),
+            Main.tileSolid,
+            Main.tileSolidTop,
+            Main.tileLargeFrames,
+            TileID.Sets.DrawsWalls);
+    }
+
+    private static void LoadWallIfNeeded(Main main, int wall)
+    {
+        var wallAssets = TextureAssets.Wall;
+        if ((uint)wall < (uint)wallAssets.Length && !wallAssets[wall].IsLoaded)
+        {
+            main.LoadWall(wall);
         }
     }
 

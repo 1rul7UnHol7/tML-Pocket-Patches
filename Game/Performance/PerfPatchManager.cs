@@ -243,12 +243,21 @@ public static class PerfPatchManager
     {
         if (config.GcSustainedLowLatency)
         {
-            if (!GcTuningPatch.IsInitialized && GcTuningPatch.Initialize() == 0)
+            IAndroidBridge? bridge;
+            lock (SyncLock)
+            {
+                bridge = _bridge;
+            }
+            if (!GcTuningPatch.IsInitialized && GcTuningPatch.Initialize(bridge) == 0)
             {
                 lock (SyncLock)
                 {
                     _gcTuningOwnedBySuite = true;
                 }
+            }
+            else if (bridge is not null)
+            {
+                GcTuningPatch.Initialize(bridge);
             }
         }
         else
@@ -269,17 +278,17 @@ public static class PerfPatchManager
 
     private static void InstallModLifecyclePatches(PerfConfig config)
     {
-        foreach (IDisposable hook in ParticleBudgetPatch.Install(config, () => AdpfPatch.CurrentThermalPressure))
+        foreach (IDisposable hook in ParticleBudgetPatch.Install(config, () => AdpfPatch.EffectiveThermalPressure))
         {
             RegisterModHook(hook);
         }
 
-        foreach (IDisposable hook in LightingBudgetPatch.Install(config, () => AdpfPatch.CurrentThermalPressure))
+        foreach (IDisposable hook in LightingBudgetPatch.Install(config, () => AdpfPatch.EffectiveThermalPressure))
         {
             RegisterModHook(hook);
         }
 
-        foreach (IDisposable hook in RenderTargetCachePatch.Install(config))
+        foreach (IDisposable hook in RenderTargetCachePatch.Install(config, () => AdpfPatch.GovernorState))
         {
             RegisterModHook(hook);
         }
@@ -347,6 +356,11 @@ public static class PerfPatchManager
             RegisterModHook(hook);
         }
 
+        foreach (IDisposable hook in InfernumPerfPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
         foreach (IDisposable hook in GpuBandwidthFastPathPatch.Install(config))
         {
             RegisterModHook(hook);
@@ -358,6 +372,11 @@ public static class PerfPatchManager
         }
 
         foreach (IDisposable hook in EntityAndLightingFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in EntityHookDispatchPatch.Install(config))
         {
             RegisterModHook(hook);
         }

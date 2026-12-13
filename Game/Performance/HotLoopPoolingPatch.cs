@@ -144,11 +144,13 @@ public static class HotLoopPoolingPatch
                     ilOptimizations++;
                 }
 
+                var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.hotloop.end", priority: -100);
                 GuardedHookResult wallSwResult = IlConflictGuard.TryInstallILHook(
                     "HotLoopPooling.WallDrawingStopwatch",
                     PerfPatchManager.Method(typeof(WallDrawing), nameof(WallDrawing.DrawWalls)),
                     TryApplyWallDrawStopwatchPool,
-                    config: hookOrder);
+                    skipIfExternalILHook: false,
+                    config: endOfChainOrder);
                 if (wallSwResult.Hook is not null)
                 {
                     created.Add(wallSwResult.Hook);
@@ -159,7 +161,8 @@ public static class HotLoopPoolingPatch
                     "HotLoopPooling.DrawBlackStopwatch",
                     typeof(Main).GetMethod("DrawBlack", AnyFlags, null, new[] { typeof(bool) }, null),
                     TryApplyDrawBlackStopwatchPool,
-                    config: hookOrder);
+                    skipIfExternalILHook: false,
+                    config: endOfChainOrder);
                 if (drawBlackSwResult.Hook is not null)
                 {
                     created.Add(drawBlackSwResult.Hook);

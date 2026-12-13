@@ -38,6 +38,8 @@ public static class RenderTargetCachePatch
     private readonly record struct ViewportScan(bool HasTiles, bool HasWalls, bool HasLiquid, bool IsAboveSurface);
 
     private static int _cadence;
+    private static bool _thermalCadenceStepDown;
+    private static Func<int>? _getGovernorState;
     private static int _cadenceCounter;
     private static bool _hasBuiltWorldTargets;
     private static bool _worldDirty;
@@ -69,7 +71,7 @@ public static class RenderTargetCachePatch
     internal static bool IsWallCleanEmpty => _wallCleanEmpty;
     internal static bool IsBlackCleanEmpty => _blackCleanEmpty;
 
-    internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
+    internal static IReadOnlyList<IDisposable> Install(PerfConfig config, Func<int>? getGovernorState = null)
     {
         ArgumentNullException.ThrowIfNull(config);
 
@@ -82,6 +84,8 @@ public static class RenderTargetCachePatch
         }
 
         _cadence = Math.Clamp(cadence, PerfConfig.MinRenderTargetCadence, PerfConfig.MaxRenderTargetCadence);
+        _thermalCadenceStepDown = string.Equals(config.EffectiveThermalStepDownMode, PerfConfig.ThermalModeOn, StringComparison.Ordinal);
+        _getGovernorState = getGovernorState;
         ResetTransientState();
         DetectExternalTargetDrawHooks();
 
@@ -152,6 +156,7 @@ public static class RenderTargetCachePatch
         int installed = 0;
         try
         {
+            var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.rendertarget.end", priority: -100);
             MethodInfo? doDraw = typeof(Main).GetMethod(
                 "DoDraw", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, new[] { typeof(GameTime) }, null);
             if (doDraw is not null)
@@ -160,7 +165,8 @@ public static class RenderTargetCachePatch
                     "Main.DoDrawEmptyCompositeSkip",
                     doDraw,
                     TryPatchDoDrawEmptyTargets,
-                    config: hookOrder);
+                    skipIfExternalILHook: false,
+                    config: endOfChainOrder);
                 if (res.Hook is not null)
                 {
                     created.Add(res.Hook);
@@ -176,7 +182,8 @@ public static class RenderTargetCachePatch
                     "Main.DoDrawWallsAndBlacksEmptyCompositeSkip",
                     wallsAndBlacks,
                     TryPatchWallsAndBlacksEmptyTargets,
-                    config: hookOrder);
+                    skipIfExternalILHook: false,
+                    config: endOfChainOrder);
                 if (res.Hook is not null)
                 {
                     created.Add(res.Hook);
@@ -383,8 +390,14 @@ public static class RenderTargetCachePatch
             bool approachingEdge = _hasBuiltWorldTargets && !Main.gamePaused &&
                 (IsApproachingEdge(Main.screenPosition, Main.sceneTilePos, Main.offScreenRange) ||
                  (!_wallCleanEmpty && IsApproachingEdge(Main.screenPosition, Main.sceneWallPos, Main.offScreenRange)));
+            int effectiveCadence = _cadence;
+            if (_thermalCadenceStepDown && _getGovernorState is not null && _getGovernorState() >= 2)
+            {
+                effectiveCadence = Math.Min(PerfConfig.MaxRenderTargetCadence, effectiveCadence + 1);
+            }
+
             int counter = Main.gamePaused ? 1 : ++_cadenceCounter;
-            if (ShouldParkRoundRobin(_cadence, Main.gamePaused, _hasBuiltWorldTargets, _worldDirty, cameraJumped, modeChanged, counter, approachingEdge))
+            if (ShouldParkRoundRobin(effectiveCadence, Main.gamePaused, _hasBuiltWorldTargets, _worldDirty, cameraJumped, modeChanged, counter, approachingEdge))
             {
                 savedRenderCount = Main.renderCount;
                 Main.renderCount = -1;
@@ -415,6 +428,16 @@ public static class RenderTargetCachePatch
             {
                 _hasBuiltWorldTargets = true;
             }
+        }
+    }
+
+    internal static void ReleaseIdleCachedTargetsHint()
+    {
+        // Mark clean-empty flags so cached targets do not trigger extra rebuilds during critical trim,
+        // and request tile paint cache trim if safe when in menu/paused.
+        if (Main.gameMenu || Main.gamePaused)
+        {
+            ClearEmptyFlags();
         }
     }
 

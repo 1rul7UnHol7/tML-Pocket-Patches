@@ -1196,6 +1196,33 @@ internal static class RenderHotPathPatch
                     created.Add(tileRes.Hook);
                     count++;
                 }
+                else
+                {
+                    // Fallback when a mod (e.g. NoxusBoss RiftEclipseSnow) IL-hooks TileDrawing.GetTileDrawTexture:
+                    // short-circuit unpainted/default-style lookups inside TilePaintSystemV2 so the mod's
+                    // GetTileDrawTexture ILHook stays 100% intact while skipping paint dictionary hashing.
+                    MethodInfo? paintLookup = typeof(TilePaintSystemV2).GetMethod(
+                        nameof(TilePaintSystemV2.TryGetTileAndRequestIfNotReady),
+                        AnyFlags,
+                        null,
+                        new[] { typeof(int), typeof(int), typeof(int) },
+                        null);
+                    MethodInfo shouldSkipPaint = typeof(RenderHotPathPatch).GetMethod(
+                        nameof(ShouldSkipUnpaintedTileLookup), BindingFlags.Static | BindingFlags.NonPublic)!;
+                    if (paintLookup is not null)
+                    {
+                        GuardedHookResult paintRes = IlConflictGuard.TryInstallILHook(
+                            "TilePaintSystemV2.UnpaintedTileSkip",
+                            paintLookup,
+                            il => TryPatchUnpaintedTileSkip(il, shouldSkipPaint),
+                            config: order);
+                        if (paintRes.Hook is not null)
+                        {
+                            created.Add(paintRes.Hook);
+                            count++;
+                        }
+                    }
+                }
             }
         }
         catch (Exception ex)
@@ -1269,6 +1296,40 @@ internal static class RenderHotPathPatch
         }
 
         return null;
+    }
+
+    private static bool TryPatchUnpaintedTileSkip(ILContext il, MethodInfo shouldSkipPaint)
+    {
+        if (il.Instrs.Count == 0)
+        {
+            return false;
+        }
+
+        Mono.Cecil.Cil.Instruction originalFirst = il.Instrs[0];
+        var c = new ILCursor(il);
+        c.Emit(CecilOpCodes.Ldarg_1); // tileType
+        c.Emit(CecilOpCodes.Ldarg_2); // tileStyle
+        c.Emit(CecilOpCodes.Ldarg_3); // paintColor
+        c.Emit(CecilOpCodes.Call, il.Import(shouldSkipPaint));
+        c.Emit(CecilOpCodes.Brfalse_S, originalFirst);
+        c.Emit(CecilOpCodes.Ldnull);
+        c.Emit(CecilOpCodes.Ret);
+        return true;
+    }
+
+    private static bool ShouldSkipUnpaintedTileLookup(int tileType, int tileStyle, int paintColor)
+    {
+        if (paintColor != 0 || tileStyle != 0)
+        {
+            return false;
+        }
+
+        if (tileType == 5 || tileType == 323 || tileType == 80 || tileType == 227 || tileType == 83)
+        {
+            return false;
+        }
+
+        return _plantStyleLimits is null || !_plantStyleLimits.ContainsKey(tileType);
     }
 
     private static bool HasExternalHooks(MethodBase method)

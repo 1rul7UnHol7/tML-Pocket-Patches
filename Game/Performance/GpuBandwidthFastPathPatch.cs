@@ -41,8 +41,8 @@ internal static class GpuBandwidthFastPathPatch
 
     private delegate void MainNoArgOrig(Main self);
     private delegate void MainNoArgHook(MainNoArgOrig orig, Main self);
-    private delegate void MainDrawMapOrig(Main self, GameTime gameTime);
-    private delegate void MainDrawMapHook(MainDrawMapOrig orig, Main self, GameTime gameTime);
+    private delegate void MainDoDrawOrig(Main self, GameTime gameTime);
+    private delegate void MainDoDrawHook(MainDoDrawOrig orig, Main self, GameTime gameTime);
 
     private delegate bool FilterCanCaptureOrig(FilterManager self);
     private delegate bool FilterCanCaptureHook(FilterCanCaptureOrig orig, FilterManager self);
@@ -59,7 +59,6 @@ internal static class GpuBandwidthFastPathPatch
     private static int _pendingMapMinY;
     private static int _pendingMapMaxY;
     private static int _mapThrottleCounter;
-    private static Action<Main>? _callDrawToMap;
 
     // ---- #20 FilterManager accessors ----
     private static bool _checkLuminanceScreenModifiers;
@@ -146,17 +145,18 @@ internal static class GpuBandwidthFastPathPatch
         try
         {
             MethodInfo? drawToMap = typeof(Main).GetMethod("DrawToMap", AnyFlags, null, Type.EmptyTypes, null);
-            MethodInfo? drawMap = typeof(Main).GetMethod("DrawMap", AnyFlags, null, new[] { typeof(GameTime) }, null);
+            MethodInfo? doDraw = typeof(Main).GetMethod("DoDraw", AnyFlags, null, new[] { typeof(GameTime) }, null);
             if (drawToMap is null || HasExternalHooks(drawToMap))
             {
                 return false;
             }
 
-            _callDrawToMap = (Action<Main>)Delegate.CreateDelegate(typeof(Action<Main>), drawToMap);
             created.Add(new Hook(drawToMap, (MainNoArgHook)OnDrawToMap, order));
-            if (drawMap is not null && !HasExternalHooks(drawMap))
+            if (doDraw is not null)
             {
-                created.Add(new Hook(drawMap, (MainDrawMapHook)OnDrawMap, order));
+                // Arm Main.updateMap before Main.DoDraw runs its render-target prep phase (and before
+                // spriteBatch.Begin) so coalesced minimap updates flush cleanly without nested Begin/RT thrash.
+                created.Add(new Hook(doDraw, (MainDoDrawHook)OnDoDrawFlushPendingMap, order));
             }
 
             return true;
@@ -168,12 +168,12 @@ internal static class GpuBandwidthFastPathPatch
         }
     }
 
-    private static void OnDrawMap(MainDrawMapOrig orig, Main self, GameTime gameTime)
+    private static void OnDoDrawFlushPendingMap(MainDoDrawOrig orig, Main self, GameTime gameTime)
     {
-        if (Main.mapFullscreen && _hasPendingMapBounds && Main.mapEnabled && _callDrawToMap is not null)
+        if (Main.mapFullscreen && _hasPendingMapBounds && Main.mapEnabled)
         {
             _mapThrottleCounter = MinimapCoalesceIntervalHidden;
-            _callDrawToMap(self);
+            Main.updateMap = true;
         }
 
         orig(self, gameTime);
@@ -182,6 +182,7 @@ internal static class GpuBandwidthFastPathPatch
     private static void OnDrawToMap(MainNoArgOrig orig, Main self)
     {
         if (!Main.mapEnabled ||
+            !Main.mapReady ||
             Main.clearMap ||
             Main.loadMap ||
             Main.mapFullscreen ||

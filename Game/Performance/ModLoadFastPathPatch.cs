@@ -163,6 +163,7 @@ internal static class ModLoadFastPathPatch
                 new Hook(Method(typeof(Main), "DrawSplash", typeof(GameTime)), (DrawSplashHook)OnDrawSplash, outerOrder),
             };
             created.AddRange(IoAndAssetLoadFastPathPatch.Install());
+            created.AddRange(SetupContentFastPathPatch.Install());
 
             lock (SyncLock)
             {
@@ -227,6 +228,7 @@ internal static class ModLoadFastPathPatch
     {
         int seq = Interlocked.Increment(ref _modLoadSequence);
         _loadStageIndex = 0;
+        SetupContentFastPathPatch.ResetSessionMetrics();
         long startTs = Stopwatch.GetTimestamp();
         RecordPerfLine($"[MobilePerfLoad] ModLoader.Load #{seq} started at t={ElapsedMs(_sessionStartTimestamp)} ms.");
         _activeModLoading = true;
@@ -296,6 +298,14 @@ internal static class ModLoadFastPathPatch
         finally
         {
             RecordPerfLine($"[MobilePerfLoad] Phase {stageName} finished in {ElapsedMs(startTs)} ms (t={ElapsedMs(_sessionStartTimestamp)} ms).");
+            if (stage == 2)
+            {
+                SetupContentFastPathPatch.EmitSetupContentBreakdown();
+            }
+            else if (stage == 3)
+            {
+                SetupContentFastPathPatch.EmitTransferAllAssetsSummary();
+            }
         }
     }
 
@@ -827,12 +837,20 @@ internal static class ModLoadFastPathPatch
             return false;
         }
 
+        bool loading = IsModLoaderLoading();
+        long sliceTicks = loading ? Math.Max(1L, (long)(Stopwatch.Frequency * 0.004)) : 0;
         for (int i = 0; i < mods.Length; i++)
         {
             AssetRepository? assets = mods[i]?.Assets;
-            if (assets != null && !assets.IsDisposed && assets.TransferCompletedAssets())
+            if (assets != null && !assets.IsDisposed)
             {
-                transferredAny = true;
+                bool did = loading
+                    ? SetupContentFastPathPatch.TransferAssetsSlicedForLoad(assets, sliceTicks)
+                    : assets.TransferCompletedAssets();
+                if (did)
+                {
+                    transferredAny = true;
+                }
             }
         }
 
@@ -923,6 +941,8 @@ internal static class ModLoadFastPathPatch
             _mainIsAsyncLoadCompleteField.GetValue(null) is bool done &&
             done;
     }
+
+    internal static void RecordExternalPerfLine(string line) => RecordPerfLine(line);
 
     private static void RecordPerfLine(string line)
     {

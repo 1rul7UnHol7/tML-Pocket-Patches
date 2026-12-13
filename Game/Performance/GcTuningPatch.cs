@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Runtime;
 using System.Threading;
 using Microsoft.Xna.Framework;
+using MobileLauncher.Bootstrap.Platform;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.ModLoader;
@@ -29,11 +30,15 @@ internal static class GcTuningPatch
     private const long MinPauseCollectIntervalMs = 30000;
     private const long MinPauseHeapGrowthBytes = 64L * 1024L * 1024L;
     private const long MemoryPressureCheckIntervalMs = 30000;
+    private const long TrimMemoryCooldownMs = 10000;
+    private const int AndroidTrimMemoryRunningLow = 10;
+    private const int AndroidTrimMemoryRunningCritical = 15;
     private const long MinEmergencyHeapFloorBytes = 384L * 1024L * 1024L;
     private const long MaxEmergencyHeapFloorBytes = 6144L * 1024L * 1024L;
 
     private static readonly List<IDisposable> Hooks = new();
     private static readonly object SyncLock = new();
+    private static IAndroidBridge? _bridge;
     private static volatile bool _inActiveGameplay;
     private static bool _wasInMenu = true;
     private static bool _latencyModeSupported = true;
@@ -41,6 +46,7 @@ internal static class GcTuningPatch
     private static long _lastCompactCollectTickMs;
     private static long _lastCollectHeapBytes;
     private static long _lastPressureCheckTickMs;
+    private static long _lastTrimCollectTickMs;
     private static uint _pressureCheckTicks;
 
     internal static bool IsInitialized
@@ -54,10 +60,14 @@ internal static class GcTuningPatch
         }
     }
 
-    public static int Initialize()
+    public static int Initialize(IAndroidBridge? bridge = null)
     {
         lock (SyncLock)
         {
+            if (bridge is not null)
+            {
+                _bridge = bridge;
+            }
             if (Hooks.Count > 0)
             {
                 return 0;
@@ -186,9 +196,13 @@ internal static class GcTuningPatch
                 }
             }
 
-            if (activeGameplay && ((++_pressureCheckTicks & 0xFF) == 0))
+            if ((++_pressureCheckTicks & 0x3F) == 0)
             {
-                CheckActiveGameplayMemoryPressure();
+                PollAndroidMemoryTrim();
+                if (activeGameplay && ((_pressureCheckTicks & 0xFF) == 0))
+                {
+                    CheckActiveGameplayMemoryPressure();
+                }
             }
             return;
         }
@@ -431,6 +445,52 @@ internal static class GcTuningPatch
         }
         long scaled = (totalAvailableMemoryBytes / 100L) * 60L;
         return Math.Clamp(scaled, MinEmergencyHeapFloorBytes, MaxEmergencyHeapFloorBytes);
+    }
+
+    internal static void PollAndroidMemoryTrim()
+    {
+        IAndroidBridge? bridge = _bridge;
+        if (bridge is null)
+        {
+            return;
+        }
+
+        int trimLevel = bridge.ConsumeMemoryTrimLevel();
+        if (trimLevel < AndroidTrimMemoryRunningLow)
+        {
+            return;
+        }
+
+        long now = Environment.TickCount64;
+        if (_lastTrimCollectTickMs != 0 && now - _lastTrimCollectTickMs < TrimMemoryCooldownMs)
+        {
+            return;
+        }
+        _lastTrimCollectTickMs = now;
+
+        long beforeMiB = GC.GetTotalMemory(false) / (1024L * 1024L);
+        bool critical = trimLevel >= AndroidTrimMemoryRunningCritical;
+        if (critical)
+        {
+            RenderTargetCachePatch.ReleaseIdleCachedTargetsHint();
+            bool safeToCompact = Main.gameMenu || Main.gamePaused;
+            if (safeToCompact)
+            {
+                RequestSafeBoundaryCollect($"android-trim-{trimLevel}", force: true, compact: true);
+            }
+            else
+            {
+                // Avoid freezing mid-boss fight; run non-blocking Gen2 collect immediately.
+                RequestSafeBoundaryCollect($"android-trim-{trimLevel}", force: true, compact: false);
+            }
+        }
+        else
+        {
+            RequestSafeBoundaryCollect($"android-trim-{trimLevel}", force: true, compact: false);
+        }
+
+        long afterMiB = GC.GetTotalMemory(false) / (1024L * 1024L);
+        Console.WriteLine($"[MobilePerfGC] Android onTrimMemory(level={trimLevel}): heap {beforeMiB}->{afterMiB} MiB.");
     }
 
     private static void CheckActiveGameplayMemoryPressure()

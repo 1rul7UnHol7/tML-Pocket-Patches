@@ -49,7 +49,6 @@ internal static class ModLoadUiSyncPatch
     private static readonly object StateLock = new();
     private static IAndroidBridge? _bridge;
     private static FieldInfo? _ctsField;
-    private static FieldInfo? _gotoMenuField;
     private static MethodInfo? _setLoadStageMethod;
     private static bool _muteMusicDuringLoad = true;
     private static bool _musicPausedByLoader;
@@ -58,6 +57,7 @@ internal static class ModLoadUiSyncPatch
     private static volatile bool _syncActive;
     private static volatile bool _firstBootCompleted;
     private static volatile bool _cancelRequested;
+    private static int _cancelTriggered;
 
     private static bool _isReload;
     private static int _stageIndex;
@@ -105,7 +105,6 @@ internal static class ModLoadUiSyncPatch
 
             _bridge = bridge;
             _ctsField = loadModsType.GetField("_cts", AnyInstance);
-            _gotoMenuField = progressType.GetField("gotoMenu", AnyInstance);
             _setLoadStageMethod = setLoadStage;
             _muteMusicDuringLoad = Environment.GetEnvironmentVariable("TML_MUTE_LOADING_MUSIC") != "0";
             _musicPausedByLoader = false;
@@ -141,6 +140,7 @@ internal static class ModLoadUiSyncPatch
         _syncActive = false;
         _activeLoadMods = null;
         _cancelRequested = false;
+        Interlocked.Exchange(ref _cancelTriggered, 0);
         _bridge = null;
     }
 
@@ -161,6 +161,7 @@ internal static class ModLoadUiSyncPatch
             _subProgress = string.Empty;
             _cancelling = false;
             _cancelRequested = false;
+            Interlocked.Exchange(ref _cancelTriggered, 0);
             _highestPercent = _isReload ? 0 : 45;
             _lastSubEmitTicks = 0;
             _lastPayload = string.Empty;
@@ -168,9 +169,15 @@ internal static class ModLoadUiSyncPatch
             _syncActive = true;
         }
 
-        StartCancelListener();
+        // Drop any stale Cancel events queued during a prior load before starting this session.
+        _bridge?.DrainLauncherActions();
         EmitState(force: true);
         orig(self);
+        if (_syncActive && ReferenceEquals(_activeLoadMods, self))
+        {
+            _bridge?.DrainLauncherActions();
+            StartCancelListener();
+        }
     }
 
     private static void OnDeactivateHook(VoidSelfOrig orig, object self)
@@ -202,6 +209,21 @@ internal static class ModLoadUiSyncPatch
             {
                 _cancelling = true;
                 _stageLabel = CleanLocalized(stageText, "Cancelling...");
+                _subProgress = "Returning to Mods menu...";
+                changed = true;
+            }
+            else if (_cancelling)
+            {
+                // During post-cancel vanilla cleanup tML still emits Adding Recipes / Resizing stages;
+                // keep the header clearly indicating cancellation instead of looking stuck loading.
+                string step = CleanStageHeader(stageText, mapped.FallbackLabel);
+                _stageLabel = "Cancelling...";
+                _subProgress = string.IsNullOrEmpty(step) ? "Cleaning up..." : $"Cleaning up · {step}";
+                _modId = string.Empty;
+                _modDisplayName = string.Empty;
+                _modVersion = string.Empty;
+                _modIndex = 0;
+                _modTotal = 0;
                 changed = true;
             }
             else
@@ -238,21 +260,28 @@ internal static class ModLoadUiSyncPatch
 
         lock (StateLock)
         {
-            _modId = modName ?? string.Empty;
-            string cleaned = CleanText(string.IsNullOrWhiteSpace(displayName) ? _modId : displayName);
-            _modDisplayName = cleaned;
-            _modVersion = version?.ToString() ?? string.Empty;
-            _modIndex = Math.Max(1, i + 1);
-            if (_modTotal > 0)
+            string cleaned = CleanText(string.IsNullOrWhiteSpace(displayName) ? (modName ?? string.Empty) : displayName);
+            if (_cancelling)
             {
-                if (_modIndex > _modTotal) _modTotal = _modIndex;
-                _stageFill = Math.Clamp((float)_modIndex / _modTotal, 0f, 1f);
+                _subProgress = string.IsNullOrEmpty(cleaned) ? "Finishing cleanup..." : $"Finishing {cleaned}...";
             }
             else
             {
-                _stageFill = 0.5f;
+                _modId = modName ?? string.Empty;
+                _modDisplayName = cleaned;
+                _modVersion = version?.ToString() ?? string.Empty;
+                _modIndex = Math.Max(1, i + 1);
+                if (_modTotal > 0)
+                {
+                    if (_modIndex > _modTotal) _modTotal = _modIndex;
+                    _stageFill = Math.Clamp((float)_modIndex / _modTotal, 0f, 1f);
+                }
+                else
+                {
+                    _stageFill = 0.5f;
+                }
+                _subProgress = string.Empty;
             }
-            _subProgress = string.Empty;
         }
 
         EmitState(force: false);
@@ -358,9 +387,14 @@ internal static class ModLoadUiSyncPatch
                     var action = await bridge.WaitForLauncherActionAsync(token).ConfigureAwait(false);
                     if (action == AndroidLauncherAction.Cancel)
                     {
-                        _cancelRequested = true;
-                        TriggerImmediateCancel();
-                        break;
+                        // Keep draining duplicate Cancel presses for the rest of this load so
+                        // none remain buffered to auto-cancel the next reload.
+                        bridge.DrainLauncherActions();
+                        if (Interlocked.Exchange(ref _cancelTriggered, 1) == 0)
+                        {
+                            _cancelRequested = true;
+                            TriggerImmediateCancel();
+                        }
                     }
                 }
             }
@@ -415,8 +449,6 @@ internal static class ModLoadUiSyncPatch
             _setLoadStageMethod?.Invoke(loadMods, new object[] { "tModLoader.LoadingCancelled", -1 });
             if (_ctsField?.GetValue(loadMods) is CancellationTokenSource cts && !cts.IsCancellationRequested)
                 cts.Cancel();
-            if (_gotoMenuField?.GetValue(loadMods) is int gotoMenu && gotoMenu > 0)
-                Main.menuMode = gotoMenu;
         }
         catch (Exception ex)
         {
@@ -427,6 +459,7 @@ internal static class ModLoadUiSyncPatch
     private static void FinishSession(bool isError)
     {
         StopCancelListener();
+        _bridge?.DrainLauncherActions();
         bool wasReload;
         lock (StateLock)
         {
@@ -434,6 +467,8 @@ internal static class ModLoadUiSyncPatch
                 return;
             _syncActive = false;
             _activeLoadMods = null;
+            _cancelRequested = false;
+            Interlocked.Exchange(ref _cancelTriggered, 0);
             _firstBootCompleted = true;
             wasReload = _isReload;
         }
