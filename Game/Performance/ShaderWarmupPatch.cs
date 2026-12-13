@@ -35,9 +35,9 @@ internal static class ShaderWarmupPatch
     private delegate void DoDrawHook(DoDrawOrig orig, Main main, GameTime gameTime);
 
     private const int FrameBudgetMs = 16;
-    private const int MaxTotalElapsedMs = 3000;
-    private const int MaxEffectsToWarm = 220;
-    private const int MaxPassesToWarm = 400;
+    private const int MaxTotalElapsedMs = 5000;
+    private const int MaxEffectsToWarm = 512;
+    private const int MaxPassesToWarm = 1000;
     private const int MaxJitPrePromoteMethods = 800;
     private const BindingFlags AnyFlags =
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
@@ -188,6 +188,8 @@ internal static class ShaderWarmupPatch
                 device.SamplerStates[s] = SamplerState.PointClamp;
             }
 
+            bool warmAdditive = IsVulkanBackend();
+
             while (PendingEffects.Count > 0)
             {
                 if (sw.ElapsedMilliseconds >= FrameBudgetMs ||
@@ -219,8 +221,17 @@ internal static class ShaderWarmupPatch
 
                     try
                     {
+                        if (warmAdditive)
+                        {
+                            device.BlendState = BlendState.AlphaBlend;
+                        }
                         pass.Apply();
                         device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
+                        if (warmAdditive)
+                        {
+                            device.BlendState = BlendState.Additive;
+                            device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
+                        }
                         _warmedPasses++;
                         effectWarmed = true;
                     }
@@ -511,10 +522,25 @@ internal static class ShaderWarmupPatch
         return Path.Combine(root, "userdata", "shader-warmup.stamp");
     }
 
+    private static bool IsVulkanBackend()
+    {
+        string? forceDriver = Environment.GetEnvironmentVariable("FNA3D_FORCE_DRIVER");
+        if (string.Equals(forceDriver, "Vulkan", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(forceDriver, "SDLGPU", StringComparison.OrdinalIgnoreCase))
+        {
+            string? gpuDriver = Environment.GetEnvironmentVariable("SDL_GPU_DRIVER");
+            return string.IsNullOrEmpty(gpuDriver) ||
+                   string.Equals(gpuDriver, "vulkan", StringComparison.OrdinalIgnoreCase);
+        }
+
+        string? sdlDriver = Environment.GetEnvironmentVariable("SDL_GPU_DRIVER");
+        return string.Equals(sdlDriver, "vulkan", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static string ComputeEnvironmentStamp()
     {
         var sb = new StringBuilder(256);
-        sb.Append("v2|");
+        sb.Append("v3|");
         sb.Append(Environment.GetEnvironmentVariable("TML_LAUNCHER_VERSION") ?? string.Empty).Append('|');
         sb.Append(Environment.GetEnvironmentVariable("FNA3D_FORCE_DRIVER") ?? string.Empty).Append('|');
         sb.Append(Environment.GetEnvironmentVariable("FNA3D_OPENGL_DRIVER") ?? string.Empty).Append('|');
