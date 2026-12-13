@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Mono.Cecil;
@@ -8,6 +9,7 @@ using Mono.Cecil.Cil;
 using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using Terraria;
+using Terraria.Graphics;
 using Terraria.Graphics.Effects;
 using CecilOpCodes = Mono.Cecil.Cil.OpCodes;
 
@@ -58,6 +60,7 @@ internal static class DecoupledWorldScalePatch
     private static long _drsLastChangeMs;
 
     private static RenderTarget2D? _worldTarget1;
+    private static readonly RenderTargetBinding[] SingleWorldTargetBinding = new RenderTargetBinding[1];
     private static int _worldW;
     private static int _worldH;
     private static int _nativeW;
@@ -65,12 +68,19 @@ internal static class DecoupledWorldScalePatch
     private static bool _capturingScaledWorld;
     private static bool _boundToWorldTarget;
     private static bool _inInternalEndCapture;
+    private static bool _lockedGameViewportOverride;
+    private static bool _lockedBackgroundViewportOverride;
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_overrideSystemViewport")]
+    private static extern ref bool ViewMatrixOverrideSystemViewportRef(SpriteViewMatrix self);
 
     private static MethodInfo? _endCaptureMethod;
     private static FieldInfo? _filterCaptureThisFrameField;
     private static FieldInfo? _filterOnPostDrawField;
     private static bool _endCaptureHooksInspected;
     private static bool _checkLuminanceModifiers;
+    private static bool _checkInfernumEndCapture;
+    private static bool _checkNoxusBossEndCapture;
     private static bool _hasUnknownEndCaptureHook;
 
     internal static float ActiveWorldScale => _activeScale;
@@ -106,16 +116,18 @@ internal static class DecoupledWorldScalePatch
             percent = Math.Clamp(parsed, 25, 100);
         }
 
-        // If user kept 100% resolution and DRS is off, nothing to decouple.
-        if (percent >= 100 && !drsEnv)
+        bool hasExplicitRes =
+            string.Equals(Environment.GetEnvironmentVariable("TML_FIXED_2400_1080"), "1", StringComparison.Ordinal) ||
+            (int.TryParse(Environment.GetEnvironmentVariable("TML_CUSTOM_RESOLUTION_WIDTH"), out int cw) && cw > 0 &&
+             int.TryParse(Environment.GetEnvironmentVariable("TML_CUSTOM_RESOLUTION_HEIGHT"), out int ch) && ch > 0);
+
+        float baseScale = ComputeBaseWorldScale(decoupledEnv, hasExplicitRes, percent);
+        if (baseScale >= 0.995f && !drsEnv)
         {
             return 0;
         }
 
-        // When decoupled world scale is off and only DRS is enabled, ImportedGameCompatibility
-        // already applied TML_RENDER_RESOLUTION_PERCENT to the BackBuffer, so DRS scales relative
-        // to 100% of that BackBuffer (avoiding double-scaling e.g. 75% * 75% = 56%).
-        _baseScale = decoupledEnv ? Math.Clamp(percent / 100f, MinWorldScale, 1f) : 1f;
+        _baseScale = baseScale;
         _activeScale = _baseScale;
         _drsEnabled = drsEnv;
         _drsMinScale = Math.Min(_baseScale, DrsMinScale);
@@ -208,6 +220,20 @@ internal static class DecoupledWorldScalePatch
 
         ClearViewMatrixViewportOverrides();
         DisposeTargets();
+    }
+
+    internal static float ComputeBaseWorldScale(bool decoupledEnv, bool hasExplicitRes, int percent)
+    {
+        if (!decoupledEnv || hasExplicitRes)
+        {
+            return 1f;
+        }
+
+        int clamped = Math.Clamp(percent, 25, 100);
+        // BackBuffer has a 50% floor (ImportedGameCompatibility): at >=50%, BackBuffer already matches
+        // target percent (no extra RT pass needed); below 50%, UI stays at 50% while world renders at
+        // (percent / 50)% of the 50% BackBuffer (= exact target percent of physical screen).
+        return clamped < 50 ? Math.Clamp(clamped / 50f, 0.5f, 1f) : 1f;
     }
 
     internal static float StepDrsScale(
@@ -455,6 +481,8 @@ internal static class DecoupledWorldScalePatch
         {
             _endCaptureHooksInspected = true;
             _checkLuminanceModifiers = false;
+            _checkInfernumEndCapture = false;
+            _checkNoxusBossEndCapture = false;
             _hasUnknownEndCaptureHook = false;
             if (_endCaptureMethod is not null)
             {
@@ -465,15 +493,28 @@ internal static class DecoupledWorldScalePatch
                 }
                 else if (info.HasExternalDetours)
                 {
-                    if (info.ExternalDetourSources.Count == 1 &&
-                        info.ExternalDetourSources[0] == "Luminance:Luminance.Core.Graphics.ScreenModifierManager.EndCaptureDetour" &&
-                        LuminancePerfPatch.CanInspectScreenModifiers)
+                    foreach (string src in info.ExternalDetourSources)
                     {
-                        _checkLuminanceModifiers = true;
-                    }
-                    else
-                    {
-                        _hasUnknownEndCaptureHook = true;
+                        if (src == "Luminance:Luminance.Core.Graphics.ScreenModifierManager.EndCaptureDetour" &&
+                            LuminancePerfPatch.CanInspectScreenModifiers)
+                        {
+                            _checkLuminanceModifiers = true;
+                        }
+                        else if (src == InfernumPerfPatch.FilterCaptureEndCaptureSource &&
+                                 InfernumPerfPatch.CanInspectEndCapture)
+                        {
+                            _checkInfernumEndCapture = true;
+                        }
+                        else if (src == NoxusBossPerfPatch.ScreenShatterEndCaptureSource &&
+                                 NoxusBossPerfPatch.CanInspectEndCapture)
+                        {
+                            _checkNoxusBossEndCapture = true;
+                        }
+                        else
+                        {
+                            _hasUnknownEndCaptureHook = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -485,6 +526,16 @@ internal static class DecoupledWorldScalePatch
         }
 
         if (_checkLuminanceModifiers && LuminancePerfPatch.HasActiveScreenModifiers())
+        {
+            return true;
+        }
+
+        if (_checkInfernumEndCapture && InfernumPerfPatch.HasActiveEndCaptureEffects())
+        {
+            return true;
+        }
+
+        if (_checkNoxusBossEndCapture && NoxusBossPerfPatch.HasActiveEndCaptureEffects())
         {
             return true;
         }
@@ -502,6 +553,11 @@ internal static class DecoupledWorldScalePatch
         Player[]? players = Main.player;
         int myPlayer = Main.myPlayer;
         if (players is not null && (uint)myPlayer < (uint)players.Length && players[myPlayer]?.gravDir == -1f)
+        {
+            return true;
+        }
+
+        if (Main.GameViewMatrix is not null && Main.GameViewMatrix.Effects != SpriteEffects.None)
         {
             return true;
         }
@@ -535,7 +591,8 @@ internal static class DecoupledWorldScalePatch
         {
             if (ReferenceEquals(renderTargets[0].RenderTarget, Main.screenTarget))
             {
-                renderTargets = new[] { new RenderTargetBinding(_worldTarget1) };
+                SingleWorldTargetBinding[0] = new RenderTargetBinding(_worldTarget1);
+                renderTargets = SingleWorldTargetBinding;
             }
 
             _boundToWorldTarget = ReferenceEquals(renderTargets[0].RenderTarget, _worldTarget1);
@@ -626,25 +683,34 @@ internal static class DecoupledWorldScalePatch
     private static void LockViewMatrixViewportOverrides(int nativeW, int nativeH)
     {
         Viewport nativeVp = new Viewport(0, 0, nativeW, nativeH);
-        if (Main.GameViewMatrix is not null)
+        if (Main.GameViewMatrix is not null && !ViewMatrixOverrideSystemViewportRef(Main.GameViewMatrix))
         {
-            Main.GameViewMatrix.ClearViewportOverride();
             _ = Main.GameViewMatrix.TransformationMatrix;
             Main.GameViewMatrix.SetViewportOverride(nativeVp);
+            _lockedGameViewportOverride = true;
         }
 
-        if (Main.BackgroundViewMatrix is not null)
+        if (Main.BackgroundViewMatrix is not null && !ViewMatrixOverrideSystemViewportRef(Main.BackgroundViewMatrix))
         {
-            Main.BackgroundViewMatrix.ClearViewportOverride();
             _ = Main.BackgroundViewMatrix.TransformationMatrix;
             Main.BackgroundViewMatrix.SetViewportOverride(nativeVp);
+            _lockedBackgroundViewportOverride = true;
         }
     }
 
     private static void ClearViewMatrixViewportOverrides()
     {
-        try { Main.GameViewMatrix?.ClearViewportOverride(); } catch { }
-        try { Main.BackgroundViewMatrix?.ClearViewportOverride(); } catch { }
+        if (_lockedGameViewportOverride)
+        {
+            _lockedGameViewportOverride = false;
+            try { Main.GameViewMatrix?.ClearViewportOverride(); } catch { }
+        }
+
+        if (_lockedBackgroundViewportOverride)
+        {
+            _lockedBackgroundViewportOverride = false;
+            try { Main.BackgroundViewMatrix?.ClearViewportOverride(); } catch { }
+        }
     }
 
     private static void DisposeTargets()

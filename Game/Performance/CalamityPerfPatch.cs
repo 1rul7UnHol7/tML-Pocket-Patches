@@ -686,7 +686,7 @@ internal static class CalamityPerfPatch
                 isolatedRaster = Main.Rasterizer.CullMode == CullMode.CullClockwiseFace
                     ? IsolatedCullClockwiseScreen
                     : IsolatedCullCounterClockwiseScreen;
-                Main.graphics.GraphicsDevice.ScissorRectangle = new Rectangle(0, 0, Main.screenWidth, Main.screenHeight);
+                Main.graphics.GraphicsDevice.ScissorRectangle = Main.graphics.GraphicsDevice.Viewport.Bounds;
             }
 
             Main.spriteBatch.Begin(

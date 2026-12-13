@@ -32,6 +32,9 @@ namespace MobileLauncher.Patches.Performance;
 /// </summary>
 internal static class NoxusBossPerfPatch
 {
+    internal const string ScreenShatterEndCaptureSource =
+        "NoxusBoss:NoxusBoss.Core.Graphics.ScreenShatter.ScreenShatterSystem.EndCaptureManager";
+
     private const BindingFlags AnyFlags =
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
@@ -41,9 +44,17 @@ internal static class NoxusBossPerfPatch
     private delegate void VoidInstanceHook(Action<object> orig, object self);
     private delegate object StaticRefGetterHook(Func<object> orig);
 
+    // ---- ScreenShatterSystem EndCapture inspection ----
+    private static Func<bool>? _getShouldCreateSnapshot;
+
+    internal static bool CanInspectEndCapture => _getShouldCreateSnapshot is not null;
+
+    internal static bool HasActiveEndCaptureEffects() => _getShouldCreateSnapshot?.Invoke() ?? true;
+
     // ---- PlayerPostProcessingShaderSystem state ----
     private static Func<Player, bool>? _playerHasPostEffects;
     private static Func<IDictionary?>? _getFinalPlayerTargets;
+    private static Action<int>? _setFinalPlayerTargetNull;
 
     // ---- TileTargetManagers demand-gating state ----
     private static bool _inInternalRecord;
@@ -92,15 +103,17 @@ internal static class NoxusBossPerfPatch
         bool playerPpOk = TryInstallPlayerPostProcessingSkip(noxusAsm, created, order);
         int tileTargetsHooks = InstallTileTargetDemandGating(noxusAsm, luminanceAsm, created, order);
         bool lightMaskPoolOk = TryInstallLightingMaskPooling(noxusAsm, created, order);
+        bool shatterInspectOk = TryBindScreenShatterInspection(noxusAsm);
 
-        if (created.Count > 0)
+        if (created.Count > 0 || shatterInspectOk)
         {
             created.Insert(0, new StateResetDisposable());
             Console.WriteLine(
                 $"[MobilePerfNoxusBoss] Active (NoxusBoss v{versionLabel}): " +
                 $"playerPostSkip={(playerPpOk ? "on" : "off")}, " +
                 $"tileTargetDemand={tileTargetsHooks}/5, " +
-                $"lightMaskPool={(lightMaskPoolOk ? "on" : "off")}.");
+                $"lightMaskPool={(lightMaskPoolOk ? "on" : "off")}, " +
+                $"shatterInspect={(shatterInspectOk ? "on" : "off")}.");
         }
 
         return created;
@@ -161,6 +174,7 @@ internal static class NoxusBossPerfPatch
             _playerHasPostEffects = CompilePlayerHasPostEffects(
                 closedTryGetModPlayer, playerDataType, registryF, localValuesF, tryGetValue, referencedObjType, refValueGetter);
             _getFinalPlayerTargets = CompileStaticRefGetter<IDictionary>(finalTargetsF);
+            _setFinalPlayerTargetNull = CompileSetDictValueNull(finalTargetsF);
 
             created.Add(new Hook(updateTargets, (VoidStaticHook)OnUpdatePlayerPostProcessTargets, order));
             return true;
@@ -198,10 +212,26 @@ internal static class NoxusBossPerfPatch
 
         if (!anyActive)
         {
-            IDictionary? finalTargets = _getFinalPlayerTargets?.Invoke();
-            if (finalTargets is not null && finalTargets.Count > 0)
+            // Preserve vanilla dictionary keys (FinalPlayerTargets[p.whoAmI] = null) so consumers like
+            // TerminusProjectiveBeam / TerminusStairAppearanceBeam never throw KeyNotFoundException.
+            Action<int>? setNull = _setFinalPlayerTargetNull;
+            if (setNull is not null)
             {
-                finalTargets.Clear();
+                foreach (Player p in Main.ActivePlayers)
+                {
+                    setNull(p.whoAmI);
+                }
+            }
+            else
+            {
+                IDictionary? finalTargets = _getFinalPlayerTargets?.Invoke();
+                if (finalTargets is not null)
+                {
+                    foreach (Player p in Main.ActivePlayers)
+                    {
+                        finalTargets[p.whoAmI] = null;
+                    }
+                }
             }
 
             return;
@@ -615,6 +645,51 @@ internal static class NoxusBossPerfPatch
         return (Func<T?>)dm.CreateDelegate(typeof(Func<T?>));
     }
 
+    internal static Action<int>? CompileSetDictValueNull(FieldInfo field)
+    {
+        Type dictType = field.FieldType;
+        if (!dictType.IsGenericType)
+        {
+            return null;
+        }
+
+        Type[] args = dictType.GetGenericArguments();
+        if (args.Length != 2 || args[0] != typeof(int) || args[1].IsValueType)
+        {
+            return null;
+        }
+
+        MethodInfo? setItem = dictType.GetMethod("set_Item", BindingFlags.Instance | BindingFlags.Public, null, args, null);
+        if (setItem is null)
+        {
+            return null;
+        }
+
+        var dm = new DynamicMethod(
+            "Noxus_SetNull_" + field.Name,
+            typeof(void),
+            new[] { typeof(int) },
+            typeof(NoxusBossPerfPatch).Module,
+            skipVisibility: true);
+        ILGenerator il = dm.GetILGenerator();
+        Label done = il.DefineLabel();
+        LocalBuilder dictLoc = il.DeclareLocal(dictType);
+
+        il.Emit(EmitOpCodes.Ldsfld, field);
+        il.Emit(EmitOpCodes.Stloc, dictLoc);
+        il.Emit(EmitOpCodes.Ldloc, dictLoc);
+        il.Emit(EmitOpCodes.Brfalse_S, done);
+
+        il.Emit(EmitOpCodes.Ldloc, dictLoc);
+        il.Emit(EmitOpCodes.Ldarg_0);
+        il.Emit(EmitOpCodes.Ldnull);
+        il.Emit(EmitOpCodes.Callvirt, setItem);
+
+        il.MarkLabel(done);
+        il.Emit(EmitOpCodes.Ret);
+        return (Action<int>)dm.CreateDelegate(typeof(Action<int>));
+    }
+
     private static Func<string, object?> CompileStaticStringToObj(MethodInfo method)
     {
         var dm = new DynamicMethod(
@@ -646,10 +721,33 @@ internal static class NoxusBossPerfPatch
         return (Func<object, float>)dm.CreateDelegate(typeof(Func<object, float>));
     }
 
+    private static bool TryBindScreenShatterInspection(Assembly asm)
+    {
+        try
+        {
+            Type? shatterType = asm.GetType("NoxusBoss.Core.Graphics.ScreenShatter.ScreenShatterSystem");
+            MethodInfo? getSnap = shatterType?.GetProperty("ShouldCreateSnapshot", AnyFlags)?.GetGetMethod(true);
+            if (getSnap is null || !getSnap.IsStatic || getSnap.ReturnType != typeof(bool))
+            {
+                return false;
+            }
+
+            _getShouldCreateSnapshot = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), getSnap);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfNoxusBoss] shatterInspect skipped: {ex.Message}");
+            return false;
+        }
+    }
+
     private static void ResetState()
     {
+        _getShouldCreateSnapshot = null;
         _playerHasPostEffects = null;
         _getFinalPlayerTargets = null;
+        _setFinalPlayerTargetNull = null;
 
         _inInternalRecord = false;
         _tileTargetEverRead = false;

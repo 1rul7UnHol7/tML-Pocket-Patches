@@ -183,7 +183,7 @@ internal static class WorldRenderFastPathPatch
         int count = 0;
         try
         {
-            var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.worldrender.bg.end", priority: -100);
+            var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.worldrender.bg.end", priority: null);
             MethodInfo? drawBg = typeof(Main).GetMethod("DrawBackground", AnyFlags, null, Type.EmptyTypes, null);
             if (drawBg is not null)
             {
@@ -340,7 +340,7 @@ internal static class WorldRenderFastPathPatch
 
             if (Main.tileLighted[id] ||
                 (id < TileID.Sets.HasOutlines.Length && TileID.Sets.HasOutlines[id]) ||
-                TileDrawBatchPatch.HasTileDrawEffects(id))
+                TileDrawBatchPatch.MayHaveTileDrawHooks(id))
             {
                 continue;
             }
@@ -499,7 +499,7 @@ internal static class WorldRenderFastPathPatch
 
             // Modded DrawBlack (e.g. Calamity/Infernum black-threshold ILHooks): preserve mod ILHooks
             // untouched while short-circuiting LiquidRenderer.HasFullWater on dry viewports.
-            var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.worldrender.black.end", priority: -100);
+            var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.worldrender.black.end", priority: null);
             GuardedHookResult ilRes = IlConflictGuard.TryInstallILHook(
                 "Main.DrawBlackWaterGuard",
                 drawBlack,
@@ -736,7 +736,7 @@ internal static class WorldRenderFastPathPatch
             // Modded DrawWalls (e.g. Calamity DrawingFrameOffsetForWallSupport): preserve mod ILHooks
             // while fast-inlining FullTile occlusion (center tile before cross-column neighbors) and
             // IsLoaded-gated LoadWall inside the vanilla loop.
-            var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.worldrender.walls.end", priority: -100);
+            var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.worldrender.walls.end", priority: null);
             GuardedHookResult ilRes = IlConflictGuard.TryInstallILHook(
                 "WallDrawing.DrawWallsInnerFast",
                 drawWalls,
@@ -955,7 +955,7 @@ internal static class WorldRenderFastPathPatch
                     continue;
                 }
 
-                bool drawWall = !TileDrawBatchPatch.HasWallPreDraw(wall) || WallLoader.PreDraw(x, y, wall, spriteBatch);
+                bool drawWall = !TileDrawBatchPatch.MayHaveWallPreDraw(wall) || WallLoader.PreDraw(x, y, wall, spriteBatch);
                 if (drawWall)
                 {
                     Color color = (wall == 318 || tile.IsWallFullbright) ? Color.White : Lighting.GetColor(x, y);
@@ -1055,7 +1055,7 @@ internal static class WorldRenderFastPathPatch
                     }
                 }
 
-                if (TileDrawBatchPatch.HasWallPostDraw(wall))
+                if (TileDrawBatchPatch.MayHaveWallPostDraw(wall))
                 {
                     WallLoader.PostDraw(x, y, wall, spriteBatch);
                 }

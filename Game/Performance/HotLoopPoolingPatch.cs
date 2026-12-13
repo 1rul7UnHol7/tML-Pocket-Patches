@@ -144,7 +144,7 @@ public static class HotLoopPoolingPatch
                     ilOptimizations++;
                 }
 
-                var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.hotloop.end", priority: -100);
+                var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.hotloop.end", priority: null);
                 GuardedHookResult wallSwResult = IlConflictGuard.TryInstallILHook(
                     "HotLoopPooling.WallDrawingStopwatch",
                     PerfPatchManager.Method(typeof(WallDrawing), nameof(WallDrawing.DrawWalls)),

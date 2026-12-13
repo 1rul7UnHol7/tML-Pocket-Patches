@@ -647,10 +647,27 @@ internal static class EntityAndLightingFastPathPatch
         }
 
         Vector2 screenPos = Main.screenPosition;
-        float minX = screenPos.X - ItemCullPaddingPx;
-        float minY = screenPos.Y - ItemCullPaddingPx;
-        float maxX = screenPos.X + Main.screenWidth + ItemCullPaddingPx;
-        float maxY = screenPos.Y + Main.screenHeight + ItemCullPaddingPx;
+        float left = screenPos.X;
+        float top = screenPos.Y;
+        float right = left + Main.screenWidth;
+        float bottom = top + Main.screenHeight;
+        if (Main.Camera is not null)
+        {
+            Vector2 sp = Main.Camera.ScaledPosition;
+            Vector2 ss = Main.Camera.ScaledSize;
+            if (ss.X > 0f && ss.Y > 0f)
+            {
+                if (sp.X < left) left = sp.X;
+                if (sp.Y < top) top = sp.Y;
+                if (sp.X + ss.X > right) right = sp.X + ss.X;
+                if (sp.Y + ss.Y > bottom) bottom = sp.Y + ss.Y;
+            }
+        }
+
+        float minX = left - ItemCullPaddingPx;
+        float minY = top - ItemCullPaddingPx;
+        float maxX = right + ItemCullPaddingPx;
+        float maxY = bottom + ItemCullPaddingPx;
 
         Item[] items = Main.item;
         for (int i = 0; i < 400; i++)

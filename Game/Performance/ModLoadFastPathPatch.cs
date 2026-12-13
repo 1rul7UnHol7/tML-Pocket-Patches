@@ -540,7 +540,7 @@ internal static class ModLoadFastPathPatch
                         continue;
                     }
 
-                    MethodInfo[] accessors = p.GetAccessors();
+                    MethodInfo[] accessors = p.GetAccessors(nonPublic: true);
                     for (int j = 0; j < accessors.Length; j++)
                     {
                         MethodInfo acc = accessors[j];

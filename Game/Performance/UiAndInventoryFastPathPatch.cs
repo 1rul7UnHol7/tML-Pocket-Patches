@@ -540,10 +540,13 @@ internal static class UiAndInventoryFastPathPatch
                     }
                 }
 
-                if (waterSrc[type]) self.adjWater = true;
-                if (honeySrc[type]) self.adjHoney = true;
-                if (lavaSrc[type]) self.adjLava = true;
-                if (shimmerSrc[type]) self.adjShimmer = true;
+                if (t.HasTile)
+                {
+                    if (waterSrc[type]) self.adjWater = true;
+                    if (honeySrc[type]) self.adjHoney = true;
+                    if (lavaSrc[type]) self.adjLava = true;
+                    if (shimmerSrc[type]) self.adjShimmer = true;
+                }
             }
         }
 

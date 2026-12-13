@@ -401,6 +401,8 @@ internal static class EntityHookDispatchPatch
         if (_cullOffscreenDrawEffects &&
             !Main.dedServ &&
             !npc.boss &&
+            !((uint)npc.type < (uint)Terraria.ID.NPCID.Sets.ShouldBeCountedAsBoss.Length &&
+              Terraria.ID.NPCID.Sets.ShouldBeCountedAsBoss[npc.type]) &&
             npc.realLife < 0 &&
             !npc.townNPC &&
             IsOutsideViewport(npc.position, npc.width, npc.height, _drawEffectsMargin))
@@ -671,11 +673,25 @@ internal static class EntityHookDispatchPatch
     private static bool IsOutsideViewport(Vector2 pos, int width, int height, float margin)
     {
         Vector2 screenPos = Main.screenPosition;
-        float left = screenPos.X - margin;
-        float top = screenPos.Y - margin;
-        float right = screenPos.X + Main.screenWidth + margin;
-        float bottom = screenPos.Y + Main.screenHeight + margin;
-        return pos.X + width < left || pos.X > right || pos.Y + height < top || pos.Y > bottom;
+        float left = screenPos.X;
+        float top = screenPos.Y;
+        float right = left + Main.screenWidth;
+        float bottom = top + Main.screenHeight;
+        if (Main.Camera is not null)
+        {
+            Vector2 sp = Main.Camera.ScaledPosition;
+            Vector2 ss = Main.Camera.ScaledSize;
+            if (ss.X > 0f && ss.Y > 0f)
+            {
+                if (sp.X < left) left = sp.X;
+                if (sp.Y < top) top = sp.Y;
+                if (sp.X + ss.X > right) right = sp.X + ss.X;
+                if (sp.Y + ss.Y > bottom) bottom = sp.Y + ss.Y;
+            }
+        }
+
+        return pos.X + width < left - margin || pos.X > right + margin ||
+            pos.Y + height < top - margin || pos.Y > bottom + margin;
     }
 
     private static HookEntry<TGlobal>[]?[]? BuildTable<TGlobal>(Type loaderType, string hookListFieldName)

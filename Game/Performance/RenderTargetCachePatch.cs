@@ -156,7 +156,7 @@ public static class RenderTargetCachePatch
         int installed = 0;
         try
         {
-            var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.rendertarget.end", priority: -100);
+            var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.rendertarget.end", priority: null);
             MethodInfo? doDraw = typeof(Main).GetMethod(
                 "DoDraw", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, new[] { typeof(GameTime) }, null);
             if (doDraw is not null)
@@ -578,10 +578,27 @@ public static class RenderTargetCachePatch
         }
 
         int padPx = Math.Max(0, Main.offScreenRange) + ExtraScanMarginPixels;
-        int firstX = Math.Clamp((int)((Main.screenPosition.X - padPx) / 16f), 0, maxW - 1);
-        int lastX = Math.Clamp((int)((Main.screenPosition.X + Main.screenWidth + padPx) / 16f) + 1, firstX, maxW - 1);
-        int firstY = Math.Clamp((int)((Main.screenPosition.Y - padPx) / 16f), 0, maxH - 1);
-        int lastY = Math.Clamp((int)((Main.screenPosition.Y + Main.screenHeight + padPx) / 16f) + 1, firstY, maxH - 1);
+        float viewLeft = Main.screenPosition.X;
+        float viewTop = Main.screenPosition.Y;
+        float viewRight = viewLeft + Main.screenWidth;
+        float viewBottom = viewTop + Main.screenHeight;
+        if (Main.Camera is not null)
+        {
+            Vector2 sp = Main.Camera.ScaledPosition;
+            Vector2 ss = Main.Camera.ScaledSize;
+            if (ss.X > 0f && ss.Y > 0f)
+            {
+                if (sp.X < viewLeft) viewLeft = sp.X;
+                if (sp.Y < viewTop) viewTop = sp.Y;
+                if (sp.X + ss.X > viewRight) viewRight = sp.X + ss.X;
+                if (sp.Y + ss.Y > viewBottom) viewBottom = sp.Y + ss.Y;
+            }
+        }
+
+        int firstX = Math.Clamp((int)((viewLeft - padPx) / 16f), 0, maxW - 1);
+        int lastX = Math.Clamp((int)((viewRight + padPx) / 16f) + 1, firstX, maxW - 1);
+        int firstY = Math.Clamp((int)((viewTop - padPx) / 16f), 0, maxH - 1);
+        int lastY = Math.Clamp((int)((viewBottom + padPx) / 16f) + 1, firstY, maxH - 1);
         bool shimmerActive = Main.shimmerAlpha > 0f;
 
         if (_hasTileRectCache &&
@@ -631,7 +648,7 @@ public static class RenderTargetCachePatch
     ScanDone:
         bool isAboveSurface = Main.worldSurface > 0 &&
             !shimmerActive &&
-            (Main.screenPosition.Y + Main.screenHeight + padPx) < (float)((Main.worldSurface - 2.0) * 16.0);
+            (viewBottom + padPx) < (float)((Main.worldSurface - 2.0) * 16.0);
 
         _cachedFirstX = firstX;
         _cachedLastX = lastX;

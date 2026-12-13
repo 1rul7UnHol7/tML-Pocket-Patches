@@ -707,6 +707,27 @@ internal static partial class EngineFastPathPatch
 
     private static void InstallPylonRangeFastPath(List<IDisposable> group, DetourConfig order)
     {
+        // Vanilla checks TileID.Sets.CountsAsPylon (an int[] list of tile IDs); only ModPylon tiles
+        // (and vanilla 597) are guaranteed to appear in Main.PylonSystem.Pylons. Fall back to vanilla
+        // if any mod adds a custom non-ModPylon tile ID to CountsAsPylon.
+        int[]? countsAsPylon = Terraria.ID.TileID.Sets.CountsAsPylon;
+        if (countsAsPylon is not null)
+        {
+            for (int i = 0; i < countsAsPylon.Length; i++)
+            {
+                int tileId = countsAsPylon[i];
+                if (tileId == Terraria.ID.TileID.TeleportationPylon)
+                {
+                    continue;
+                }
+
+                if (Terraria.ModLoader.TileLoader.GetTile(tileId) is not Terraria.ModLoader.ModPylon)
+                {
+                    return;
+                }
+            }
+        }
+
         group.Add(new Hook(
             PerfPatchManager.Method(typeof(TeleportPylonsSystem), nameof(TeleportPylonsSystem.IsPlayerNearAPylon), typeof(Player)),
             (IsPlayerNearPylonHook)OnIsPlayerNearAPylon,

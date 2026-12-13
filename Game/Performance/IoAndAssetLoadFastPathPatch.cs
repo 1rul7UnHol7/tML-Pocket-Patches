@@ -547,6 +547,8 @@ internal static class IoAndAssetLoadFastPathPatch
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 
+        ~RandomAccessEntryStream() => Dispose(false);
+
         protected override void Dispose(bool disposing)
         {
             if (!_disposed)
@@ -556,12 +558,17 @@ internal static class IoAndAssetLoadFastPathPatch
                 _buf = null;
                 _bufPos = 0;
                 _bufLen = 0;
-                if (buf is not null)
+                if (disposing && buf is not null)
                 {
                     ArrayPool<byte>.Shared.Return(buf);
                 }
 
                 _handle.DangerousRelease();
+            }
+
+            if (disposing)
+            {
+                GC.SuppressFinalize(this);
             }
 
             base.Dispose(disposing);

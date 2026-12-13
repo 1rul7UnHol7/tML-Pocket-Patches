@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Mono.Cecil;
@@ -62,6 +63,8 @@ internal static class GpuBandwidthFastPathPatch
 
     // ---- #20 FilterManager accessors ----
     private static bool _checkLuminanceScreenModifiers;
+    private static bool _checkInfernumEndCapture;
+    private static bool _checkNoxusBossEndCapture;
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_activeFilters")]
     private static extern ref LinkedList<Filter> FilterActiveListRef(FilterManager self);
@@ -104,8 +107,14 @@ internal static class GpuBandwidthFastPathPatch
     private sealed class TileBatchSortState
     {
         public int IdentityValidSprites;
+        public DynamicIndexBuffer? LastIndexBuffer;
+        public int ResetEpoch;
     }
 
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_sortedIndexBuffer")]
+    private static extern ref DynamicIndexBuffer? TileBatchSortedIndexBufferRef(TileBatch self);
+
+    private static int _deviceResetEpoch;
     private delegate int InspectBatchDrawGroupDelegate(object group, out int firstIndex, out int firstCount);
     private static readonly ConditionalWeakTable<TileBatch, TileBatchSortState> TileBatchSortStates = new();
     private static InspectBatchDrawGroupDelegate? _inspectBatchDrawGroup;
@@ -283,9 +292,26 @@ internal static class GpuBandwidthFastPathPatch
                 new[] { typeof(RenderTarget2D), typeof(RenderTarget2D), typeof(RenderTarget2D), typeof(Color) },
                 null);
             if (canCapture is null || beginCapture is null || endCapture is null ||
-                HasExternalHooks(canCapture) || HasExternalHooks(beginCapture))
+                HasExternalHooks(beginCapture))
             {
                 return false;
+            }
+
+            IlInspectionResult canInfo = IlConflictGuard.Inspect(canCapture);
+            if (canInfo.HasExternalILHooks)
+            {
+                return false;
+            }
+
+            if (canInfo.HasExternalDetours)
+            {
+                foreach (string src in canInfo.ExternalDetourSources)
+                {
+                    if (src != InfernumPerfPatch.NoScreenShaderCanCaptureSource)
+                    {
+                        return false;
+                    }
+                }
             }
 
             IlInspectionResult endInfo = IlConflictGuard.Inspect(endCapture);
@@ -295,21 +321,37 @@ internal static class GpuBandwidthFastPathPatch
             }
 
             bool checkLuminance = false;
+            bool checkInfernum = false;
+            bool checkNoxusBoss = false;
             if (endInfo.HasExternalDetours)
             {
-                if (endInfo.ExternalDetourSources.Count == 1 &&
-                    endInfo.ExternalDetourSources[0] == "Luminance:Luminance.Core.Graphics.ScreenModifierManager.EndCaptureDetour" &&
-                    LuminancePerfPatch.CanInspectScreenModifiers)
+                foreach (string src in endInfo.ExternalDetourSources)
                 {
-                    checkLuminance = true;
-                }
-                else
-                {
-                    return false;
+                    if (src == "Luminance:Luminance.Core.Graphics.ScreenModifierManager.EndCaptureDetour" &&
+                        LuminancePerfPatch.CanInspectScreenModifiers)
+                    {
+                        checkLuminance = true;
+                    }
+                    else if (src == InfernumPerfPatch.FilterCaptureEndCaptureSource &&
+                             InfernumPerfPatch.CanInspectEndCapture)
+                    {
+                        checkInfernum = true;
+                    }
+                    else if (src == NoxusBossPerfPatch.ScreenShatterEndCaptureSource &&
+                             NoxusBossPerfPatch.CanInspectEndCapture)
+                    {
+                        checkNoxusBoss = true;
+                    }
+                    else
+                    {
+                        return false;
+                    }
                 }
             }
 
             _checkLuminanceScreenModifiers = checkLuminance;
+            _checkInfernumEndCapture = checkInfernum;
+            _checkNoxusBossEndCapture = checkNoxusBoss;
             created.Add(new Hook(canCapture, (FilterCanCaptureHook)OnFilterCanCapture, order));
             created.Add(new Hook(beginCapture, (FilterBeginCaptureHook)OnFilterBeginCapture, order));
             return true;
@@ -329,6 +371,16 @@ internal static class GpuBandwidthFastPathPatch
         }
 
         if (_checkLuminanceScreenModifiers && LuminancePerfPatch.HasActiveScreenModifiers())
+        {
+            return true;
+        }
+
+        if (_checkInfernumEndCapture && InfernumPerfPatch.HasActiveEndCaptureEffects())
+        {
+            return true;
+        }
+
+        if (_checkNoxusBossEndCapture && NoxusBossPerfPatch.HasActiveEndCaptureEffects())
         {
             return true;
         }
@@ -372,7 +424,8 @@ internal static class GpuBandwidthFastPathPatch
     private static bool OnFilterCanCapture(FilterCanCaptureOrig orig, FilterManager self)
     {
         if (self is null) return orig(self!);
-        return HasVisibleActiveFilter(self);
+        if (!HasVisibleActiveFilter(self)) return false;
+        return orig(self);
     }
 
     private static void OnFilterBeginCapture(
@@ -463,6 +516,7 @@ internal static class GpuBandwidthFastPathPatch
     {
         _lastRasterDevice = null;
         _lastRasterState = null;
+        Interlocked.Increment(ref _deviceResetEpoch);
         orig(self, pp, adapter);
     }
 
@@ -814,12 +868,22 @@ internal static class GpuBandwidthFastPathPatch
     {
         int drawCount = _inspectBatchDrawGroup!(batchDrawGroup, out int startIndex, out int spriteCount);
         TileBatchSortState state = TileBatchSortStates.GetOrCreateValue(self);
+        DynamicIndexBuffer? buf = TileBatchSortedIndexBufferRef(self);
+        int epoch = Volatile.Read(ref _deviceResetEpoch);
+        if (buf is null || buf.IsDisposed || buf.IsContentLost ||
+            !ReferenceEquals(state.LastIndexBuffer, buf) || state.ResetEpoch != epoch)
+        {
+            state.IdentityValidSprites = 0;
+            state.LastIndexBuffer = buf;
+            state.ResetEpoch = epoch;
+        }
+
         if (drawCount <= 0)
         {
             return true;
         }
 
-        if (drawCount == 1 && startIndex == 0)
+        if (drawCount == 1 && startIndex == 0 && buf is not null)
         {
             if (spriteCount <= state.IdentityValidSprites)
             {
@@ -828,6 +892,8 @@ internal static class GpuBandwidthFastPathPatch
 
             // This call will fill [0..spriteCount-1] with identity quad indices and upload them.
             state.IdentityValidSprites = spriteCount;
+            state.LastIndexBuffer = buf;
+            state.ResetEpoch = epoch;
             return false;
         }
 
@@ -847,6 +913,8 @@ internal static class GpuBandwidthFastPathPatch
     private static void ResetState()
     {
         _checkLuminanceScreenModifiers = false;
+        _checkInfernumEndCapture = false;
+        _checkNoxusBossEndCapture = false;
         _hasPendingMapBounds = false;
         _mapThrottleCounter = 0;
         _lastRasterDevice = null;

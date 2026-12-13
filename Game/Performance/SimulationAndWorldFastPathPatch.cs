@@ -755,7 +755,7 @@ internal static class SimulationAndWorldFastPathPatch
             MethodInfo? drawSurfaceBg = typeof(Main).GetMethod("DrawSurfaceBG", AnyFlags, null, Type.EmptyTypes, null);
             MethodInfo? trySkip = typeof(SimulationAndWorldFastPathPatch).GetMethod(
                 nameof(TrySkipDrawSurfaceBG), AnyFlags, null, new[] { typeof(Main) }, null);
-            if (drawSurfaceBg is null || trySkip is null)
+            if (drawSurfaceBg is null || trySkip is null || HasExternalHooks(drawSurfaceBg))
             {
                 return false;
             }
@@ -777,13 +777,26 @@ internal static class SimulationAndWorldFastPathPatch
         }
     }
 
-    private static bool TrySkipDrawSurfaceBG(Main self) =>
-        !Main.gameMenu &&
-        !Main.remixWorld &&
-        !WorldGen.remixWorldGen &&
-        Main.invasionType != 4 &&
-        Main.shimmerAlpha == 0f &&
-        (double)Main.screenPosition.Y > Main.worldSurface * 16.0 + 400.0;
+    private static bool TrySkipDrawSurfaceBG(Main self)
+    {
+        if (Main.gameMenu ||
+            Main.remixWorld ||
+            WorldGen.remixWorldGen ||
+            Main.invasionType == 4 ||
+            Main.shimmerAlpha != 0f ||
+            Main.worldSurface <= 0.0)
+        {
+            return false;
+        }
+
+        float topY = Main.screenPosition.Y;
+        if (Main.Camera is not null && Main.Camera.ScaledSize.Y > 0f && Main.Camera.ScaledPosition.Y < topY)
+        {
+            topY = Main.Camera.ScaledPosition.Y;
+        }
+
+        return (double)topY > Main.worldSurface * 16.0 + 400.0;
+    }
 
     // ---- Helpers & cleanup ------------------------------------------------------------------
 

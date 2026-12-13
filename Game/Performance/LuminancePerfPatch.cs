@@ -1542,10 +1542,27 @@ internal static class LuminancePerfPatch
         int n = active.Count;
         int write = 0;
         bool anyNonManualDead = false;
-        for (int i = 0; i < n; i++)
+        for (int i = 0; i < n && i < active.Count; i++)
         {
             object p = active[i]!;
-            if (stepAndCheck(p))
+            int countBefore = active.Count;
+            bool dead = stepAndCheck(p);
+            if (active.Count < countBefore)
+            {
+                // A particle's Update() shrank or cleared ActiveParticles directly; re-sync bounds safely.
+                n = Math.Min(n, active.Count);
+                if (write > active.Count)
+                {
+                    write = active.Count;
+                }
+
+                if (i >= n)
+                {
+                    break;
+                }
+            }
+
+            if (dead)
             {
                 if (getManual(p))
                 {
@@ -1560,16 +1577,17 @@ internal static class LuminancePerfPatch
                     anyNonManualDead = true;
                 }
             }
-            else
+            else if (write < active.Count)
             {
                 if (write != i) active[write] = p;
                 write++;
             }
         }
 
-        if (write < n)
+        int tailEnd = Math.Min(n, active.Count);
+        if (write < tailEnd)
         {
-            for (int i = n - 1; i >= write; i--)
+            for (int i = tailEnd - 1; i >= write; i--)
             {
                 active.RemoveAt(i);
             }
@@ -1994,7 +2012,7 @@ internal static class LuminancePerfPatch
         }
 
         Effect? effect = _getManagedShaderRef!(self)?.Value;
-        if (effect is not null && (uint)textureIndex < 16u)
+        if (effect is not null && texture is not null && (uint)textureIndex < 16u)
         {
             EffectParameter? sizeParam = GetSlotCache(effect).TextureSize[textureIndex];
             if (sizeParam is not null)
@@ -2002,7 +2020,7 @@ internal static class LuminancePerfPatch
                 sizeParam.SetValue(new Vector2(texture.Width, texture.Height));
             }
         }
-        else if (effect is not null)
+        else if (effect is not null && texture is not null)
         {
             TrySetParamCore(effect, _getManagedShaderParamCache!(self)!, $"textureSize{textureIndex}", texture.Size());
         }
@@ -2445,8 +2463,8 @@ internal static class LuminancePerfPatch
 
         Vector2 screenPos = Main.screenPosition;
         Vector2 frameDelta = Main.screenLastPosition - screenPos;
-        float padX = MathF.Abs(frameDelta.X) + 16f;
-        float padY = MathF.Abs(frameDelta.Y) + 16f;
+        float padX = MathF.Abs(frameDelta.X) + 32f;
+        float padY = MathF.Abs(frameDelta.Y) + 32f;
 
         float minX = float.MaxValue;
         float minY = float.MaxValue;
