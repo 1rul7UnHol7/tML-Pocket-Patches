@@ -200,6 +200,7 @@ internal static class DecoupledWorldScalePatch
             toDispose[i].Dispose();
         }
 
+        ClearViewMatrixViewportOverrides();
         DisposeTargets();
     }
 
@@ -360,6 +361,12 @@ internal static class DecoupledWorldScalePatch
             return;
         }
 
+        // Lock GameViewMatrix & BackgroundViewMatrix onto the native BackBuffer viewport
+        // BEFORE binding the scaled _worldTarget1. Otherwise SpriteViewMatrix.Rebuild() reads
+        // GraphicsDevice.Viewport (worldW x worldH) and shifts the zoom pivot & NormalizedTransformationmatrix
+        // to the top-left corner instead of screen center (bbW/2, bbH/2).
+        LockViewMatrixViewportOverrides(bbW, bbH);
+
         _capturingScaledWorld = true;
         _filterCaptureThisFrameField?.SetValue(self, true);
         device.SetRenderTarget(_worldTarget1);
@@ -391,6 +398,7 @@ internal static class DecoupledWorldScalePatch
         finally
         {
             _inInternalEndCapture = false;
+            ClearViewMatrixViewportOverrides();
         }
 
         GraphicsDevice? device = Main.graphics?.GraphicsDevice;
@@ -531,6 +539,30 @@ internal static class DecoupledWorldScalePatch
         _worldResolved = new RenderTarget2D(device, worldW, worldH, false, fmt, DepthFormat.None, 0, RenderTargetUsage.DiscardContents);
         _worldW = worldW;
         _worldH = worldH;
+    }
+
+    private static void LockViewMatrixViewportOverrides(int nativeW, int nativeH)
+    {
+        Viewport nativeVp = new Viewport(0, 0, nativeW, nativeH);
+        if (Main.GameViewMatrix is not null)
+        {
+            Main.GameViewMatrix.ClearViewportOverride();
+            _ = Main.GameViewMatrix.TransformationMatrix;
+            Main.GameViewMatrix.SetViewportOverride(nativeVp);
+        }
+
+        if (Main.BackgroundViewMatrix is not null)
+        {
+            Main.BackgroundViewMatrix.ClearViewportOverride();
+            _ = Main.BackgroundViewMatrix.TransformationMatrix;
+            Main.BackgroundViewMatrix.SetViewportOverride(nativeVp);
+        }
+    }
+
+    private static void ClearViewMatrixViewportOverrides()
+    {
+        try { Main.GameViewMatrix?.ClearViewportOverride(); } catch { }
+        try { Main.BackgroundViewMatrix?.ClearViewportOverride(); } catch { }
     }
 
     private static void DisposeTargets()
