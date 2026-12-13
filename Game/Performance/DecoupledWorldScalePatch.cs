@@ -58,8 +58,6 @@ internal static class DecoupledWorldScalePatch
     private static long _drsLastChangeMs;
 
     private static RenderTarget2D? _worldTarget1;
-    private static RenderTarget2D? _worldTarget2;
-    private static RenderTarget2D? _worldResolved;
     private static int _worldW;
     private static int _worldH;
     private static int _nativeW;
@@ -68,7 +66,12 @@ internal static class DecoupledWorldScalePatch
     private static bool _boundToWorldTarget;
     private static bool _inInternalEndCapture;
 
+    private static MethodInfo? _endCaptureMethod;
     private static FieldInfo? _filterCaptureThisFrameField;
+    private static FieldInfo? _filterOnPostDrawField;
+    private static bool _endCaptureHooksInspected;
+    private static bool _checkLuminanceModifiers;
+    private static bool _hasUnknownEndCaptureHook;
 
     internal static float ActiveWorldScale => _activeScale;
 
@@ -126,6 +129,7 @@ internal static class DecoupledWorldScalePatch
         try
         {
             _filterCaptureThisFrameField = typeof(FilterManager).GetField("_captureThisFrame", AnyFlags);
+            _filterOnPostDrawField = typeof(FilterManager).GetField("OnPostDraw", AnyFlags);
 
             // Priority 950 runs strictly outer to GpuBandwidthFastPathPatch.FilterBypass (902)
             // and mod FilterManager hooks (Luminance/Calamity/Infernum at 0) so scaled world capture
@@ -135,6 +139,8 @@ internal static class DecoupledWorldScalePatch
             MethodInfo canCapture = typeof(FilterManager).GetMethod(nameof(FilterManager.CanCapture), AnyFlags, null, Type.EmptyTypes, null)!;
             MethodInfo beginCapture = typeof(FilterManager).GetMethod(nameof(FilterManager.BeginCapture), AnyFlags, null, new[] { typeof(RenderTarget2D), typeof(Color) }, null)!;
             MethodInfo endCapture = typeof(FilterManager).GetMethod(nameof(FilterManager.EndCapture), AnyFlags, null, new[] { typeof(RenderTarget2D), typeof(RenderTarget2D), typeof(RenderTarget2D), typeof(Color) }, null)!;
+            _endCaptureMethod = endCapture;
+            _endCaptureHooksInspected = false;
             MethodInfo setRt1 = typeof(GraphicsDevice).GetMethod(nameof(GraphicsDevice.SetRenderTarget), AnyFlags, null, new[] { typeof(RenderTarget2D) }, null)!;
             MethodInfo setRtN = typeof(GraphicsDevice).GetMethod(nameof(GraphicsDevice.SetRenderTargets), AnyFlags, null, new[] { typeof(RenderTargetBinding[]) }, null)!;
             MethodInfo releaseTargets = typeof(Main).GetMethod("ReleaseTargets", AnyFlags, null, Type.EmptyTypes, null)!;
@@ -266,17 +272,15 @@ internal static class DecoupledWorldScalePatch
 
     private static bool IsActiveThisFrame()
     {
-        if (!_enabled || Main.dedServ || Main.gameMenu || Main.mapFullscreen)
+        if (!_enabled || Main.dedServ || Main.mapFullscreen)
         {
             return false;
         }
 
-        // Gravitation Potion flips EffectMatrix around Main.screenHeight (_nativeH), not _worldH;
-        // render native 100% while upside-down so the camera never shifts vertically.
-        Player[]? players = Main.player;
-        int myPlayer = Main.myPlayer;
-        if (players is not null && (uint)myPlayer < (uint)players.Length && players[myPlayer]?.gravDir == -1f)
+        if (Main.gameMenu)
         {
+            // Re-inspect FilterManager.EndCapture hooks after any mod reload in the menu.
+            _endCaptureHooksInspected = false;
             return false;
         }
 
@@ -353,7 +357,7 @@ internal static class DecoupledWorldScalePatch
         SurfaceFormat targetFmt = screenTarget1?.Format ?? device.PresentationParameters.BackBufferFormat;
         DepthFormat targetDepth = screenTarget1?.DepthStencilFormat ?? device.PresentationParameters.DepthStencilFormat;
         EnsureTargets(device, desiredW, desiredH, bbW, bbH, targetFmt, targetDepth);
-        if (_worldTarget1 is null || _worldTarget2 is null || _worldResolved is null)
+        if (_worldTarget1 is null)
         {
             _capturingScaledWorld = false;
             _boundToWorldTarget = false;
@@ -381,7 +385,7 @@ internal static class DecoupledWorldScalePatch
         RenderTarget2D screenTarget2,
         Color clearColor)
     {
-        if (!_capturingScaledWorld || _worldTarget1 is null || _worldTarget2 is null || _worldResolved is null)
+        if (!_capturingScaledWorld || _worldTarget1 is null)
         {
             orig(self, finalTexture, screenTarget1, screenTarget2, clearColor);
             return;
@@ -389,17 +393,7 @@ internal static class DecoupledWorldScalePatch
 
         _capturingScaledWorld = false;
         _boundToWorldTarget = false;
-        _inInternalEndCapture = true;
-        try
-        {
-            // Run vanilla + mod EndCapture shaders at scaled world resolution into _worldResolved.
-            orig(self, _worldResolved, _worldTarget1, _worldTarget2, clearColor);
-        }
-        finally
-        {
-            _inInternalEndCapture = false;
-            ClearViewMatrixViewportOverrides();
-        }
+        ClearViewMatrixViewportOverrides();
 
         GraphicsDevice? device = Main.graphics?.GraphicsDevice;
         if (device is null || device.IsDisposed)
@@ -407,20 +401,112 @@ internal static class DecoupledWorldScalePatch
             return;
         }
 
-        // Upscale the composed world image onto the crisp native BackBuffer (or caller's finalTexture).
+        SamplerState sampler = _crispFilter ? SamplerState.PointClamp : SamplerState.LinearClamp;
+        bool needNativeFilterPipeline = NeedsNativeEndCapturePipeline(self);
+
+        if (needNativeFilterPipeline && screenTarget1 is not null && !screenTarget1.IsDisposed)
+        {
+            // Upscale the scaled world into native-sized screenTarget1 first so every vanilla filter,
+            // Luminance screen modifier (black holes/rifts/cutscenes), mod EndCapture shader,
+            // OnPostDraw overlay, and Gravity Potion flip operates at exact native coordinates.
+            device.SetRenderTarget(screenTarget1);
+            device.Clear(clearColor);
+            Main.spriteBatch.Begin(
+                SpriteSortMode.Immediate,
+                BlendState.Opaque,
+                sampler,
+                DepthStencilState.None,
+                RasterizerState.CullNone);
+            Main.spriteBatch.Draw(_worldTarget1, new Rectangle(0, 0, screenTarget1.Width, screenTarget1.Height), Color.White);
+            Main.spriteBatch.End();
+
+            _inInternalEndCapture = true;
+            try
+            {
+                orig(self, finalTexture, screenTarget1, screenTarget2, clearColor);
+            }
+            finally
+            {
+                _inInternalEndCapture = false;
+            }
+            return;
+        }
+
+        // Fast path (no active screen filters / mod EndCapture hooks): upscale directly onto
+        // the crisp native BackBuffer (or caller's finalTexture) in a single fullscreen pass.
+        _filterCaptureThisFrameField?.SetValue(self, false);
         device.SetRenderTarget(finalTexture);
         device.Clear(clearColor);
         int destW = finalTexture?.Width ?? device.PresentationParameters.BackBufferWidth;
         int destH = finalTexture?.Height ?? device.PresentationParameters.BackBufferHeight;
-        SamplerState sampler = _crispFilter ? SamplerState.PointClamp : SamplerState.LinearClamp;
         Main.spriteBatch.Begin(
             SpriteSortMode.Immediate,
             BlendState.Opaque,
             sampler,
             DepthStencilState.None,
             RasterizerState.CullNone);
-        Main.spriteBatch.Draw(_worldResolved, new Rectangle(0, 0, destW, destH), Color.White);
+        Main.spriteBatch.Draw(_worldTarget1, new Rectangle(0, 0, destW, destH), Color.White);
         Main.spriteBatch.End();
+    }
+
+    private static bool NeedsNativeEndCapturePipeline(FilterManager self)
+    {
+        if (!_endCaptureHooksInspected)
+        {
+            _endCaptureHooksInspected = true;
+            _checkLuminanceModifiers = false;
+            _hasUnknownEndCaptureHook = false;
+            if (_endCaptureMethod is not null)
+            {
+                IlInspectionResult info = IlConflictGuard.Inspect(_endCaptureMethod);
+                if (info.HasExternalILHooks)
+                {
+                    _hasUnknownEndCaptureHook = true;
+                }
+                else if (info.HasExternalDetours)
+                {
+                    if (info.ExternalDetourSources.Count == 1 &&
+                        info.ExternalDetourSources[0] == "Luminance:Luminance.Core.Graphics.ScreenModifierManager.EndCaptureDetour" &&
+                        LuminancePerfPatch.CanInspectScreenModifiers)
+                    {
+                        _checkLuminanceModifiers = true;
+                    }
+                    else
+                    {
+                        _hasUnknownEndCaptureHook = true;
+                    }
+                }
+            }
+        }
+
+        if (_hasUnknownEndCaptureHook)
+        {
+            return true;
+        }
+
+        if (_checkLuminanceModifiers && LuminancePerfPatch.HasActiveScreenModifiers())
+        {
+            return true;
+        }
+
+        if (self.HasActiveFilter())
+        {
+            return true;
+        }
+
+        if (_filterOnPostDrawField?.GetValue(self) is not null)
+        {
+            return true;
+        }
+
+        Player[]? players = Main.player;
+        int myPlayer = Main.myPlayer;
+        if (players is not null && (uint)myPlayer < (uint)players.Length && players[myPlayer]?.gravDir == -1f)
+        {
+            return true;
+        }
+
+        return false;
     }
 
     private static void OnSetRenderTarget(SetRenderTargetOrig orig, GraphicsDevice self, RenderTarget2D? renderTarget)
@@ -523,8 +609,6 @@ internal static class DecoupledWorldScalePatch
         _nativeH = nativeH;
 
         if (_worldTarget1 is not null && !_worldTarget1.IsDisposed && !_worldTarget1.IsContentLost &&
-            _worldTarget2 is not null && !_worldTarget2.IsDisposed && !_worldTarget2.IsContentLost &&
-            _worldResolved is not null && !_worldResolved.IsDisposed && !_worldResolved.IsContentLost &&
             _worldW == worldW && _worldH == worldH &&
             _worldTarget1.Format == fmt && _worldTarget1.DepthStencilFormat == depthFmt)
         {
@@ -535,8 +619,6 @@ internal static class DecoupledWorldScalePatch
         // Match Main.screenTarget's DepthFormat and PreserveContents so mid-frame mod RT switches
         // (e.g. Calamity pixelation, Luminance/NoxusBoss metaballs) never discard world pixels or stencil.
         _worldTarget1 = new RenderTarget2D(device, worldW, worldH, false, fmt, depthFmt, 0, RenderTargetUsage.PreserveContents);
-        _worldTarget2 = new RenderTarget2D(device, worldW, worldH, false, fmt, depthFmt, 0, RenderTargetUsage.PreserveContents);
-        _worldResolved = new RenderTarget2D(device, worldW, worldH, false, fmt, DepthFormat.None, 0, RenderTargetUsage.DiscardContents);
         _worldW = worldW;
         _worldH = worldH;
     }
@@ -568,11 +650,7 @@ internal static class DecoupledWorldScalePatch
     private static void DisposeTargets()
     {
         try { _worldTarget1?.Dispose(); } catch { }
-        try { _worldTarget2?.Dispose(); } catch { }
-        try { _worldResolved?.Dispose(); } catch { }
         _worldTarget1 = null;
-        _worldTarget2 = null;
-        _worldResolved = null;
         _worldW = 0;
         _worldH = 0;
     }

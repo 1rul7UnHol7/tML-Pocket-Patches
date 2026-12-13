@@ -118,13 +118,15 @@ public static class AdpfPatch
         try
         {
             createdHooks.Add(new Hook(Method(typeof(ModLoader), "Load", typeof(CancellationToken)), (LoadHook)OnModLoaderLoad));
+            // Always install lightweight DoUpdate/DoDraw frame-work timers so DRS and the graduated
+            // thermal governor keep working even when Android ADPF PowerHAL hints are toggled off.
+            createdHooks.Add(new Hook(Method(typeof(Main), "DoUpdate", typeof(GameTime).MakeByRefType()), (DoUpdateHook)OnMainDoUpdate));
+            createdHooks.Add(new Hook(Method(typeof(Main), "DoDraw", typeof(GameTime)), (DoDrawHook)OnMainDoDraw));
             if (adpfEnabled)
             {
                 createdHooks.Add(new Hook(Method(typeof(ModContent), "Load", typeof(CancellationToken)), (LoadHook)OnModContentLoad));
                 createdHooks.Add(new Hook(Method(typeof(WorldGen), "worldGenCallback", typeof(object)), (ThreadCallbackHook)OnWorldGenCallback));
                 createdHooks.Add(new Hook(Method(typeof(WorldGen), "playWorldCallBack", typeof(object)), (ThreadCallbackHook)OnPlayWorldCallback));
-                createdHooks.Add(new Hook(Method(typeof(Main), "DoUpdate", typeof(GameTime).MakeByRefType()), (DoUpdateHook)OnMainDoUpdate));
-                createdHooks.Add(new Hook(Method(typeof(Main), "DoDraw", typeof(GameTime)), (DoDrawHook)OnMainDoDraw));
             }
 
             lock (SyncLock)
@@ -190,11 +192,6 @@ public static class AdpfPatch
 
     internal static void OnBeforePresent(IAndroidBridge bridge)
     {
-        if (!_frameTimingEnabled)
-        {
-            return;
-        }
-
         long start = _frameWorkStartTimestamp;
         _frameWorkStartTimestamp = 0;
         if (start == 0 || Main.dedServ || Main.instance?.IsActive != true)
@@ -246,7 +243,10 @@ public static class AdpfPatch
             Console.WriteLine($"[MobilePerfADPF] Thermal governor -> {label} (headroom={bridge.GetThermalHeadroom():F2}, emaMs={smoothed / 1_000_000.0:F1}).");
         }
 
-        bridge.ReportFrameWorkDuration(targetNanos, _windowMaxNanos);
+        if (_frameTimingEnabled)
+        {
+            bridge.ReportFrameWorkDuration(targetNanos, _windowMaxNanos);
+        }
         _framesSinceReport = 0;
         _windowMaxNanos = 0;
     }
