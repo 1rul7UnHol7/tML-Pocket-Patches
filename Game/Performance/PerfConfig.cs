@@ -68,6 +68,43 @@ public sealed class PerfConfig
 
     public string ThermalStepDownMode { get; init; } = ThermalModeOff;
 
+    // ---- Integrated PerformanceFixes features ----
+    public bool CompactMemory { get; init; }
+
+    public bool PoolAssetBuffers { get; init; }
+
+    public bool LazyMusic { get; init; }
+
+    public bool TrimHookMemory { get; init; }
+
+    public bool LazyTextures { get; init; }
+
+    public bool BackgroundXnbPreload { get; init; }
+
+    public bool InterfaceListPerTick { get; init; }
+
+    public bool PreframeSections { get; init; }
+
+    public bool ModPackFixes { get; init; }
+
+    public bool SpreadWorldUpdate { get; init; }
+
+    public bool BlurLightInBackground { get; init; }
+
+    public bool ReplayEntityDraws { get; init; }
+
+    public bool SplitTicks { get; init; }
+
+    public bool BlockClientTileSpawns { get; init; }
+
+    public bool TileStreaming { get; init; }
+
+    public bool SmoothOtherPlayers { get; init; }
+
+    public bool WeakPcMode { get; init; }
+
+    public bool HideOtherPlayersAttacks { get; init; }
+
     public string EffectiveThermalStepDownMode =>
         NormalizeThermalMode(ThermalStepDownMode, ThermalAutoStepDown ? ThermalModeOn : ThermalModeOff);
 
@@ -91,6 +128,24 @@ public sealed class PerfConfig
         LowEndCullMargins = true,
         ThermalAutoStepDown = true,
         ThermalStepDownMode = ThermalModeOn,
+        CompactMemory = true,
+        PoolAssetBuffers = true,
+        LazyMusic = true,
+        TrimHookMemory = true,
+        LazyTextures = true,
+        BackgroundXnbPreload = true,
+        InterfaceListPerTick = true,
+        PreframeSections = true,
+        ModPackFixes = true,
+        SpreadWorldUpdate = true,
+        BlurLightInBackground = true,
+        ReplayEntityDraws = true,
+        SplitTicks = true,
+        BlockClientTileSpawns = true,
+        TileStreaming = true,
+        SmoothOtherPlayers = true,
+        WeakPcMode = false,
+        HideOtherPlayersAttacks = false,
     };
 
     /// <summary>
@@ -116,6 +171,24 @@ public sealed class PerfConfig
         LowEndCullMargins = false,
         ThermalAutoStepDown = true,
         ThermalStepDownMode = ThermalModeOn,
+        CompactMemory = true,
+        PoolAssetBuffers = true,
+        LazyMusic = true,
+        TrimHookMemory = true,
+        LazyTextures = true,
+        BackgroundXnbPreload = true,
+        InterfaceListPerTick = true,
+        PreframeSections = true,
+        ModPackFixes = true,
+        SpreadWorldUpdate = true,
+        BlurLightInBackground = true,
+        ReplayEntityDraws = true,
+        SplitTicks = true,
+        BlockClientTileSpawns = true,
+        TileStreaming = true,
+        SmoothOtherPlayers = true,
+        WeakPcMode = false,
+        HideOtherPlayersAttacks = false,
     };
 
     public static PerfConfig CreateHighPreset() => new()
@@ -136,6 +209,24 @@ public sealed class PerfConfig
         LowEndCullMargins = false,
         ThermalAutoStepDown = true,
         ThermalStepDownMode = ThermalModeLight,
+        CompactMemory = true,
+        PoolAssetBuffers = true,
+        LazyMusic = true,
+        TrimHookMemory = true,
+        LazyTextures = true,
+        BackgroundXnbPreload = true,
+        InterfaceListPerTick = true,
+        PreframeSections = true,
+        ModPackFixes = true,
+        SpreadWorldUpdate = true,
+        BlurLightInBackground = true,
+        ReplayEntityDraws = true,
+        SplitTicks = true,
+        BlockClientTileSpawns = true,
+        TileStreaming = true,
+        SmoothOtherPlayers = true,
+        WeakPcMode = false,
+        HideOtherPlayersAttacks = false,
     };
 
     public static PerfConfig CreateFlagshipPreset() => new()
@@ -156,6 +247,24 @@ public sealed class PerfConfig
         LowEndCullMargins = false,
         ThermalAutoStepDown = false,
         ThermalStepDownMode = ThermalModeOff,
+        CompactMemory = true,
+        PoolAssetBuffers = true,
+        LazyMusic = true,
+        TrimHookMemory = true,
+        LazyTextures = true,
+        BackgroundXnbPreload = true,
+        InterfaceListPerTick = true,
+        PreframeSections = true,
+        ModPackFixes = true,
+        SpreadWorldUpdate = true,
+        BlurLightInBackground = true,
+        ReplayEntityDraws = true,
+        SplitTicks = true,
+        BlockClientTileSpawns = true,
+        TileStreaming = true,
+        SmoothOtherPlayers = true,
+        WeakPcMode = false,
+        HideOtherPlayersAttacks = false,
     };
 
     public static string ResolveUserDataDirectory(IAndroidBridge? bridge, string? savePathOverride = null)
@@ -241,7 +350,10 @@ public sealed class PerfConfig
                 fields[property.Name] = property.Value;
             }
 
-            PerfConfig baseline = ResolvePresetBaseline(fields);
+            PerfConfig baseline = ResolvePresetBaseline(fields, out bool explicitOffPreset);
+            PerfConfig extendedBaseline = useRecommendedPreset && !explicitOffPreset && !fields.ContainsKey("Preset")
+                ? CreateRecommendedPreset()
+                : baseline;
             string thermalMode = ReadThermalStepDownMode(fields, baseline.EffectiveThermalStepDownMode);
             bool tileBatching = ReadBool(fields, nameof(TileBatching), baseline.TileBatching);
             int defaultRtCadence = baseline.RenderTargetCadence > 0
@@ -266,6 +378,24 @@ public sealed class PerfConfig
                 LowEndCullMargins = ReadBool(fields, nameof(LowEndCullMargins), baseline.LowEndCullMargins),
                 ThermalAutoStepDown = !string.Equals(thermalMode, ThermalModeOff, StringComparison.Ordinal),
                 ThermalStepDownMode = thermalMode,
+                CompactMemory = ReadBool(fields, nameof(CompactMemory), extendedBaseline.CompactMemory),
+                PoolAssetBuffers = ReadBool(fields, nameof(PoolAssetBuffers), extendedBaseline.PoolAssetBuffers),
+                LazyMusic = ReadBool(fields, nameof(LazyMusic), extendedBaseline.LazyMusic),
+                TrimHookMemory = ReadBool(fields, nameof(TrimHookMemory), extendedBaseline.TrimHookMemory),
+                LazyTextures = ReadBool(fields, nameof(LazyTextures), extendedBaseline.LazyTextures),
+                BackgroundXnbPreload = ReadBool(fields, nameof(BackgroundXnbPreload), extendedBaseline.BackgroundXnbPreload),
+                InterfaceListPerTick = ReadBool(fields, nameof(InterfaceListPerTick), extendedBaseline.InterfaceListPerTick),
+                PreframeSections = ReadBool(fields, nameof(PreframeSections), extendedBaseline.PreframeSections),
+                ModPackFixes = ReadBool(fields, nameof(ModPackFixes), extendedBaseline.ModPackFixes),
+                SpreadWorldUpdate = ReadBool(fields, nameof(SpreadWorldUpdate), extendedBaseline.SpreadWorldUpdate),
+                BlurLightInBackground = ReadBool(fields, nameof(BlurLightInBackground), extendedBaseline.BlurLightInBackground),
+                ReplayEntityDraws = ReadBool(fields, nameof(ReplayEntityDraws), extendedBaseline.ReplayEntityDraws),
+                SplitTicks = ReadBool(fields, nameof(SplitTicks), extendedBaseline.SplitTicks),
+                BlockClientTileSpawns = ReadBool(fields, nameof(BlockClientTileSpawns), extendedBaseline.BlockClientTileSpawns),
+                TileStreaming = ReadBool(fields, nameof(TileStreaming), extendedBaseline.TileStreaming),
+                SmoothOtherPlayers = ReadBool(fields, nameof(SmoothOtherPlayers), extendedBaseline.SmoothOtherPlayers),
+                WeakPcMode = ReadBool(fields, nameof(WeakPcMode), extendedBaseline.WeakPcMode),
+                HideOtherPlayersAttacks = ReadBool(fields, nameof(HideOtherPlayersAttacks), extendedBaseline.HideOtherPlayersAttacks),
             };
         }
         catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or NotSupportedException)
@@ -290,7 +420,25 @@ public sealed class PerfConfig
         $"assetCache={OnOff(AssetLookupCache)}, " +
         $"visualDrawCull={OnOff(OffscreenVisualDrawCulling)}, " +
         $"lowEndMargins={OnOff(LowEndCullMargins)}, " +
-        $"thermalStep={EffectiveThermalStepDownMode}";
+        $"thermalStep={EffectiveThermalStepDownMode}, " +
+        $"compactMem={OnOff(CompactMemory)}, " +
+        $"assetBuf={OnOff(PoolAssetBuffers)}, " +
+        $"lazyMusic={OnOff(LazyMusic)}, " +
+        $"hookMem={OnOff(TrimHookMemory)}, " +
+        $"lazyTex={OnOff(LazyTextures)}, " +
+        $"xnbPreload={OnOff(BackgroundXnbPreload)}, " +
+        $"uiListTick={OnOff(InterfaceListPerTick)}, " +
+        $"preframeSec={OnOff(PreframeSections)}, " +
+        $"packFixes={OnOff(ModPackFixes)}, " +
+        $"spreadWorld={OnOff(SpreadWorldUpdate)}, " +
+        $"blurAhead={OnOff(BlurLightInBackground)}, " +
+        $"entityReplay={OnOff(ReplayEntityDraws)}, " +
+        $"splitTicks={OnOff(SplitTicks)}, " +
+        $"mpSpawnGuard={OnOff(BlockClientTileSpawns)}, " +
+        $"mpTileStream={OnOff(TileStreaming)}, " +
+        $"mpSmooth={OnOff(SmoothOtherPlayers)}, " +
+        $"mpWeakPc={OnOff(WeakPcMode)}, " +
+        $"mpHideAtk={OnOff(HideOtherPlayersAttacks)}";
 
     public static string NormalizeThermalMode(string? raw, string fallback = ThermalModeOff)
     {
@@ -434,8 +582,9 @@ public sealed class PerfConfig
         return clamped;
     }
 
-    private static PerfConfig ResolvePresetBaseline(Dictionary<string, JsonElement> fields)
+    private static PerfConfig ResolvePresetBaseline(Dictionary<string, JsonElement> fields, out bool explicitOffPreset)
     {
+        explicitOffPreset = false;
         if (!fields.TryGetValue("Preset", out JsonElement presetElement))
         {
             return CreateDefault();
@@ -476,6 +625,8 @@ public sealed class PerfConfig
             string.Equals(preset, "default", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(preset, "custom", StringComparison.OrdinalIgnoreCase))
         {
+            explicitOffPreset = string.Equals(preset, "off", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(preset, "default", StringComparison.OrdinalIgnoreCase);
             return CreateDefault();
         }
 

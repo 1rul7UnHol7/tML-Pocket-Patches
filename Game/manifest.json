@@ -74,9 +74,10 @@
     "id": "mobile-perf",
     "scope": "game",
     "name": "性能优化套件",
-    "description": "启用后自动应用已验证的移动端优化预设（低延迟 GC、合批与绘制快路径、大小核并行、资源缓存、屏外粒子剔除与温控预算），可在 userdata/PerfConfig.json 中按项微调。",
-    "version": "0.2.0",
+    "description": "启用后自动应用已验证的移动端优化预设（低延迟 GC、内存与资源池精简、音乐按需解码、全字库绘制快路径、区块预构建、合批优化、大型模组包专项修复、联机优化、屏外粒子剔除与温控预算），可在 userdata/PerfConfig.json 中按项微调。",
+    "version": "0.3.0",
     "required": false,
+    "defaultEnabled": true,
     "configFile": "userdata/PerfConfig.json"
   },
   {
