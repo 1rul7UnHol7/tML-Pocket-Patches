@@ -89,6 +89,7 @@ internal static class ModLoadFastPathPatch
     private static long _splashCompletedMs;
     private static int _modLoadSequence;
     private static int _loadStageIndex;
+    private static int _gameplayModTransferCursor;
     private static volatile bool _activeModLoading;
     private static volatile bool _jitNeedsFullPriority;
     private static Task? _pendingJitTask;
@@ -838,18 +839,46 @@ internal static class ModLoadFastPathPatch
         }
 
         bool loading = IsModLoaderLoading();
-        long sliceTicks = loading ? Math.Max(1L, (long)(Stopwatch.Frequency * 0.004)) : 0;
-        for (int i = 0; i < mods.Length; i++)
+        if (loading)
         {
-            AssetRepository? assets = mods[i]?.Assets;
-            if (assets != null && !assets.IsDisposed)
+            long sliceTicks = Math.Max(1L, (long)(Stopwatch.Frequency * 0.004));
+            for (int i = 0; i < mods.Length; i++)
             {
-                bool did = loading
-                    ? SetupContentFastPathPatch.TransferAssetsSlicedForLoad(assets, sliceTicks)
-                    : assets.TransferCompletedAssets();
-                if (did)
+                AssetRepository? assets = mods[i]?.Assets;
+                if (assets != null && !assets.IsDisposed &&
+                    SetupContentFastPathPatch.TransferAssetsSlicedForLoad(assets, sliceTicks))
                 {
                     transferredAny = true;
+                }
+            }
+
+            return transferredAny;
+        }
+
+        int count = mods.Length;
+        if (count == 0)
+        {
+            return false;
+        }
+
+        int start = (int)((uint)_gameplayModTransferCursor % (uint)count);
+        for (int offset = 0; offset < count; offset++)
+        {
+            int idx = (start + offset) % count;
+            if (ParallelAndLockPatch.IsGameplayTransferBudgetExhausted())
+            {
+                _gameplayModTransferCursor = idx;
+                break;
+            }
+
+            AssetRepository? assets = mods[idx]?.Assets;
+            if (assets != null && !assets.IsDisposed && assets.TransferCompletedAssets())
+            {
+                transferredAny = true;
+                if (ParallelAndLockPatch.IsGameplayTransferBudgetExhausted())
+                {
+                    _gameplayModTransferCursor = (idx + 1) % count;
+                    break;
                 }
             }
         }

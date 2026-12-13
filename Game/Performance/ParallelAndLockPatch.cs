@@ -132,7 +132,10 @@ public static class ParallelAndLockPatch
     private static Func<AssetRepository, object?>? _getAssetRequestLock;
     private static Func<bool>? _assetIsMainThread;
     private static Func<bool>? _getModLoaderIsLoading;
-    private static readonly long AssetTransferBudgetTicks = Math.Max(1L, (long)(Stopwatch.Frequency * 0.0025));
+    private static readonly long AssetTransferBudgetTicks = Math.Max(1L, (long)(Stopwatch.Frequency * 0.0020));
+    private static uint _assetTransferFrameSeq;
+    private static long _assetTransferFrameStart;
+    private static int _assetTransferFrameItems;
 
     private static Action<TileLightScanner, bool>? _setDrawInvisibleWalls;
     private static Func<TileLightScanner, FastRandom>? _getTileLightRandom;
@@ -1333,6 +1336,9 @@ public static class ParallelAndLockPatch
         _getAssetRequestLock = null;
         _assetIsMainThread = null;
         _getModLoaderIsLoading = null;
+        _assetTransferFrameSeq = 0;
+        _assetTransferFrameStart = 0;
+        _assetTransferFrameItems = 0;
         InvalidateAllAssetCaches(keepEnabled: false);
     }
 
@@ -1381,11 +1387,27 @@ public static class ParallelAndLockPatch
         }
     }
 
+    internal static bool IsGameplayTransferBudgetExhausted()
+    {
+        return _assetTransferFrameItems > 0 &&
+            _assetTransferFrameStart != 0 &&
+            Stopwatch.GetTimestamp() - _assetTransferFrameStart >= AssetTransferBudgetTicks;
+    }
+
     private static bool OnAssetRepositoryTransferCompletedAssets(TransferAssetsOrig orig, AssetRepository self)
     {
         if (self is null || self.IsDisposed || _assetIsMainThread is null || !_assetIsMainThread())
         {
             return orig(self!);
+        }
+
+        bool isLoading = _getModLoaderIsLoading is not null && _getModLoaderIsLoading();
+        bool isGameplay = !Main.dedServ && !Main.gameMenu && !Main.gamePaused && !isLoading;
+        if (isGameplay && (ReferenceEquals(self, Main.Assets) || (_drawFrameSeq != 0 && _assetTransferFrameSeq != _drawFrameSeq)))
+        {
+            _assetTransferFrameSeq = _drawFrameSeq;
+            _assetTransferFrameStart = Stopwatch.GetTimestamp();
+            _assetTransferFrameItems = 0;
         }
 
         ConcurrentQueue<Action>? queue = _getAssetTransferQueue?.Invoke(self);
@@ -1400,8 +1422,6 @@ public static class ParallelAndLockPatch
             return false;
         }
 
-        bool isLoading = _getModLoaderIsLoading is not null && _getModLoaderIsLoading();
-
         // During mod loading, release _requestLock between queued asset transfers so loader-thread
         // AssetRepository.Request<T> calls (thousands during SetupContent) never starve behind
         // multi-texture ASTC/GPU uploads.
@@ -1412,7 +1432,7 @@ public static class ParallelAndLockPatch
             {
                 bool transferred = false;
                 long start = Stopwatch.GetTimestamp();
-                long loadSliceTicks = AssetTransferBudgetTicks * 2;
+                long loadSliceTicks = AssetTransferBudgetTicks * 3;
                 while (queue.TryDequeue(out Action? action))
                 {
                     lock (reqLock)
@@ -1431,29 +1451,45 @@ public static class ParallelAndLockPatch
             }
         }
 
-        // During active gameplay, time-slice multi-item async GPU uploads (~2.5ms budget, always >= 1 item)
-        // so boss-phase asset bursts spread smoothly across frames without deadlocking TransferAllAssets().
-        if (!Main.dedServ &&
-            !Main.gameMenu &&
-            !Main.gamePaused &&
-            !isLoading)
+        // During active gameplay, enforce a shared 2.0ms per-frame transfer budget across Main.Assets and
+        // all mods (always guaranteeing >= 1 item/frame) and never block on a contended _requestLock.
+        if (isGameplay)
         {
+            if (IsGameplayTransferBudgetExhausted())
+            {
+                return false;
+            }
+
             object? reqLock = _getAssetRequestLock?.Invoke(self);
             if (reqLock is not null)
             {
-                bool transferred = false;
-                long start = Stopwatch.GetTimestamp();
-                lock (reqLock)
+                if (!Monitor.TryEnter(reqLock))
                 {
+                    return false;
+                }
+
+                bool transferred = false;
+                try
+                {
+                    if (_assetTransferFrameStart == 0)
+                    {
+                        _assetTransferFrameStart = Stopwatch.GetTimestamp();
+                    }
+
                     while (queue.TryDequeue(out Action? action))
                     {
                         action();
                         transferred = true;
-                        if (!queue.IsEmpty && Stopwatch.GetTimestamp() - start >= AssetTransferBudgetTicks)
+                        _assetTransferFrameItems++;
+                        if (!queue.IsEmpty && Stopwatch.GetTimestamp() - _assetTransferFrameStart >= AssetTransferBudgetTicks)
                         {
                             break;
                         }
                     }
+                }
+                finally
+                {
+                    Monitor.Exit(reqLock);
                 }
 
                 return transferred;
