@@ -190,10 +190,16 @@ internal static class GpuBandwidthFastPathPatch
 
     private static void OnDrawToMap(MainNoArgOrig orig, Main self)
     {
+        if (!Main.mapReady || Main.clearMap || Main.loadMap)
+        {
+            // Discard any stale coalesced bounds from a prior world or subworld before clearing/loading.
+            _hasPendingMapBounds = false;
+            _mapThrottleCounter = 0;
+            orig(self);
+            return;
+        }
+
         if (!Main.mapEnabled ||
-            !Main.mapReady ||
-            Main.clearMap ||
-            Main.loadMap ||
             Main.mapFullscreen ||
             MapHelper.numUpdateTile >= MinimapImmediateTileThreshold)
         {
@@ -245,22 +251,41 @@ internal static class GpuBandwidthFastPathPatch
             return;
         }
 
+        int minX = _pendingMapMinX;
+        int maxX = _pendingMapMaxX;
+        int minY = _pendingMapMinY;
+        int maxY = _pendingMapMaxY;
+        _hasPendingMapBounds = false;
+
+        int maxTilesX = Main.maxTilesX;
+        int maxTilesY = Main.maxTilesY;
+        if (maxTilesX > 0 && maxTilesY > 0)
+        {
+            if (minX < 0) minX = 0;
+            if (minY < 0) minY = 0;
+            if (maxX > maxTilesX) maxX = maxTilesX;
+            if (maxY > maxTilesY) maxY = maxTilesY;
+        }
+
+        if (maxX <= minX || maxY <= minY)
+        {
+            return;
+        }
+
         if (Main.mapMaxX <= Main.mapMinX || Main.mapMaxY <= Main.mapMinY)
         {
-            Main.mapMinX = _pendingMapMinX;
-            Main.mapMaxX = _pendingMapMaxX;
-            Main.mapMinY = _pendingMapMinY;
-            Main.mapMaxY = _pendingMapMaxY;
+            Main.mapMinX = minX;
+            Main.mapMaxX = maxX;
+            Main.mapMinY = minY;
+            Main.mapMaxY = maxY;
         }
         else
         {
-            if (_pendingMapMinX < Main.mapMinX) Main.mapMinX = _pendingMapMinX;
-            if (_pendingMapMaxX > Main.mapMaxX) Main.mapMaxX = _pendingMapMaxX;
-            if (_pendingMapMinY < Main.mapMinY) Main.mapMinY = _pendingMapMinY;
-            if (_pendingMapMaxY > Main.mapMaxY) Main.mapMaxY = _pendingMapMaxY;
+            if (minX < Main.mapMinX) Main.mapMinX = minX;
+            if (maxX > Main.mapMaxX) Main.mapMaxX = maxX;
+            if (minY < Main.mapMinY) Main.mapMinY = minY;
+            if (maxY > Main.mapMaxY) Main.mapMaxY = maxY;
         }
-
-        _hasPendingMapBounds = false;
     }
 
     // =========================================================================

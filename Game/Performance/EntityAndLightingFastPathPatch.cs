@@ -157,8 +157,22 @@ internal static class EntityAndLightingFastPathPatch
         Vector2 screenPosition = Main.screenPosition;
         int minX = (int)screenPosition.X - 1000;
         int minY = (int)screenPosition.Y - 1050;
-        int maxX = minX + Main.screenWidth + 2000;
-        int maxY = minY + Main.screenHeight + 2100;
+        int maxX = (int)screenPosition.X + Main.screenWidth + 1000;
+        int maxY = (int)screenPosition.Y + Main.screenHeight + 1050;
+        // Union with zoomed-out camera bounds so boss zoom-out (Calamity/Infernum/WotG) never deletes visible dust.
+        if (Main.Camera is not null && Main.GameViewMatrix is not null)
+        {
+            Vector2 scaledPos = Main.Camera.ScaledPosition;
+            Vector2 scaledSize = Main.Camera.ScaledSize;
+            int scaledMinX = (int)scaledPos.X - 1000;
+            int scaledMinY = (int)scaledPos.Y - 1050;
+            int scaledMaxX = (int)(scaledPos.X + scaledSize.X) + 1000;
+            int scaledMaxY = (int)(scaledPos.Y + scaledSize.Y) + 1050;
+            if (scaledMinX < minX) minX = scaledMinX;
+            if (scaledMinY < minY) minY = scaledMinY;
+            if (scaledMaxX > maxX) maxX = scaledMaxX;
+            if (scaledMaxY > maxY) maxY = scaledMaxY;
+        }
 
         SpriteBatch sb = Main.spriteBatch;
         Texture2D dustTex = TextureAssets.Dust.Value;

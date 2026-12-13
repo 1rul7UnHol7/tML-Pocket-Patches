@@ -28,6 +28,10 @@ public sealed class PatchSession : IDisposable
             Compatibility.ConsoleCompatibility.Install(session.hooks);
             if (Environment.GetEnvironmentVariable("TML_DEDICATED_SERVER") == "1")
             {
+                if (Performance.ModLoadFastPathPatch.Initialize() != 0)
+                    Console.WriteLine("[MobilePatches] Dedicated server mod load fast-path failed; continuing with default mod loading.");
+                if (IsTruthyEnv("TML_FAST_MOD_LOAD"))
+                    session.InstallFastModLoad();
                 session.hooks.Add(Hosting.DedicatedServer.InstallServerListener());
                 return session;
             }
@@ -68,8 +72,6 @@ public sealed class PatchSession : IDisposable
                 Console.WriteLine("[MobilePatches] Performance patch suite initialization failed; continuing with defaults.");
             if (Performance.AdpfPatch.Initialize(bridge) != 0)
                 Console.WriteLine("[MobilePatches] ADPF bridge patch initialization failed; continuing without ADPF hooks.");
-            if (Performance.DecoupledWorldScalePatch.Initialize() != 0)
-                Console.WriteLine("[MobilePatches] Decoupled world render scale skipped; using standard display scaling.");
             bool fastModLoad = IsTruthyEnv("TML_FAST_MOD_LOAD");
             if (fastModLoad)
                 session.InstallFastModLoad();
@@ -157,7 +159,6 @@ public sealed class PatchSession : IDisposable
         AppContext.SetData("tMLPocket.StartIntegratedHost", null);
         AppContext.SetData("tMLPocket.CanStartIntegratedHost", null);
         FrameStatistics.Unpublish();
-        Performance.DecoupledWorldScalePatch.Shutdown();
         Performance.AdpfPatch.Shutdown();
         Performance.PerfPatchManager.Shutdown();
         Performance.GcTuningPatch.Shutdown();

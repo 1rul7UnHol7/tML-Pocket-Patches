@@ -240,6 +240,12 @@ internal static class IoAndAssetLoadFastPathPatch
             return;
         }
 
+        string? worldDir = Path.GetDirectoryName(worldPath);
+        if (!string.IsNullOrEmpty(worldDir))
+        {
+            Utils.TryCreatingDirectory(worldDir);
+        }
+
         if (!_backupGetArchiveLock())
         {
             _backupArchiveWorld(worldPath, false);
@@ -250,6 +256,7 @@ internal static class IoAndAssetLoadFastPathPatch
 
         try
         {
+            ClearReadOnlyAttribute(tmpPath);
             // Stream directly to a temporary file instead of growing a 7->14->28 MiB MemoryStream,
             // calling ToArray(), and reading/rewriting full-world byte[] copies through the LOH.
             using (var writeStream = new FileStream(
@@ -301,9 +308,12 @@ internal static class IoAndAssetLoadFastPathPatch
             {
                 Main.statusText = Lang.gen[50].Value;
                 _worldFileDoRollingBackups(bakPath);
+                ClearReadOnlyAttribute(worldPath);
+                ClearReadOnlyAttribute(bakPath);
                 File.Move(worldPath, bakPath, overwrite: true);
             }
 
+            ClearReadOnlyAttribute(worldPath);
             File.Move(tmpPath, worldPath, overwrite: true);
             Main.statusText = Language.GetTextValue("tModLoader.SavingModdedWorldData");
             _worldIoSave(worldPath, false);
@@ -315,12 +325,31 @@ internal static class IoAndAssetLoadFastPathPatch
         }
     }
 
+    private static void ClearReadOnlyAttribute(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                FileAttributes attrs = File.GetAttributes(path);
+                if ((attrs & FileAttributes.ReadOnly) != 0)
+                {
+                    File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
     private static void TryDeleteFile(string path)
     {
         try
         {
             if (File.Exists(path))
             {
+                ClearReadOnlyAttribute(path);
                 File.Delete(path);
             }
         }

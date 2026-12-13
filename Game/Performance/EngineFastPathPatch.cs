@@ -265,11 +265,28 @@ internal static partial class EngineFastPathPatch
         return npcs is not null && Environment.CurrentManagedThreadId == _updateThreadId;
     }
 
-    private static int OnFindFirstNpc(FindFirstNpcOrig orig, int type) =>
-        UseNpcCache(out NPC[] npcs) ? FindFirstNpcCore(npcs, type) : orig(type);
+    private static int OnFindFirstNpc(FindFirstNpcOrig orig, int type)
+    {
+        if (!UseNpcCache(out NPC[] npcs))
+        {
+            return orig(type);
+        }
 
-    private static bool OnAnyNpcs(AnyNpcsOrig orig, int type) =>
-        UseNpcCache(out NPC[] npcs) ? FindFirstNpcCore(npcs, type) >= 0 : orig(type);
+        int index = FindFirstNpcCore(npcs, type);
+        // On multiplayer clients, SyncNPC or mod packets can populate Main.npc[] directly without NewNPC/SetDefaults.
+        return index < 0 && Main.netMode == 1 ? orig(type) : index;
+    }
+
+    private static bool OnAnyNpcs(AnyNpcsOrig orig, int type)
+    {
+        if (!UseNpcCache(out NPC[] npcs))
+        {
+            return orig(type);
+        }
+
+        int index = FindFirstNpcCore(npcs, type);
+        return index >= 0 || (Main.netMode == 1 && orig(type));
+    }
 
     private static void OnMainDoUpdate(DoUpdateOrig orig, Main main, ref GameTime gameTime)
     {

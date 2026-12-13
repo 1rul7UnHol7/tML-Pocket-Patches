@@ -71,16 +71,16 @@ internal static class DedicatedServer
         {
             var elapsed = Stopwatch.StartNew();
             int pid = await Task.Run(() => StartService(request)).ConfigureAwait(false);
-            if (pid <= 0) throw new InvalidOperationException("无法启动服务器。若刚刚关闭房间，请稍后重试。");
+            if (pid <= 0) throw new InvalidOperationException(HostSession.Localize("无法启动服务器。若刚刚关闭房间，请稍后重试。", "Failed to start server. If you just closed a room, wait a moment and try again."));
             server = Process.GetProcessById(pid);
             while (true)
             {
                 var signal = File.ReadAllBytes(path);
                 if (signal.Length > 0 && signal[0] == 0)
-                    throw new IOException("服务器无法监听所选端口，请更换端口后重试。");
-                if (server.HasExited) throw new IOException("服务器在连接前退出，请查看 dotnet-server.log。");
+                    throw new IOException(HostSession.Localize("服务器无法监听所选端口，请更换端口后重试。", "Server could not listen on the selected port. Try a different port."));
+                if (server.HasExited) throw new IOException(HostSession.Localize("服务器在连接前退出，请查看 dotnet-server.log。", "Server exited before connecting. Check dotnet-server.log."));
                 if (elapsed.Elapsed >= TimeSpan.FromMinutes(5))
-                    throw new TimeoutException("等待服务器监听超时，请检查世界、已启用的模组及 dotnet-server.log。");
+                    throw new TimeoutException(HostSession.Localize("等待服务器监听超时，请检查世界、已启用的模组及 dotnet-server.log。", "Timed out waiting for server startup. Check the world, enabled mods, and dotnet-server.log."));
                 bool waiting = await Main.RunOnMainThread(() => {
                     if (pendingStartup != id || !Main.gameMenu || Main.menuMode != WaitingMenu) return false;
                     if (signal.Length == 0)
@@ -121,7 +121,7 @@ internal static class DedicatedServer
                     if (LocalServer.GetValue(null) != server || !Main.gameMenu || Main.menuMode != 14) return;
                     LocalServer.SetValue(null, null);
                     Netplay.Disconnect = true;
-                    Utils.ShowFancyErrorMessage("连接世界前服务器已退出，请查看 dotnet-server.log。", 0);
+                    Utils.ShowFancyErrorMessage(HostSession.Localize("连接世界前服务器已退出，请查看 dotnet-server.log。", "Server exited before entering the world. Check dotnet-server.log."), 0);
                 });
             }
         }

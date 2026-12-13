@@ -1744,7 +1744,7 @@ internal static class LuminancePerfPatch
 
     private static object OnParticleSpawn(Func<object, object> orig, object self)
     {
-        if (Main.netMode == 2)
+        if (Main.dedServ)
         {
             return self;
         }
@@ -1968,7 +1968,7 @@ internal static class LuminancePerfPatch
     private static bool OnManagedShaderTrySetParameter(
         Func<object, string, object, bool> orig, object self, string name, object value)
     {
-        if (Main.netMode == 2 || name is null)
+        if (Main.dedServ || name is null)
         {
             return false;
         }
@@ -2006,7 +2006,7 @@ internal static class LuminancePerfPatch
         int textureIndex,
         SamplerState? samplerStateOverride)
     {
-        if (Main.netMode == 2)
+        if (Main.dedServ)
         {
             return;
         }
@@ -2035,7 +2035,7 @@ internal static class LuminancePerfPatch
 
     private static void OnManagedShaderApply(Action<object, string> orig, object self, string passName)
     {
-        if (Main.netMode == 2 || _getManagedShaderDisposed!(self))
+        if (Main.dedServ || _getManagedShaderDisposed!(self))
         {
             return;
         }
@@ -2086,7 +2086,7 @@ internal static class LuminancePerfPatch
     private static bool OnScreenFilterTrySetParameter(
         Func<object, string, object, bool> orig, object self, string name, object value)
     {
-        if (Main.netMode == 2 || name is null)
+        if (Main.dedServ || name is null)
         {
             return false;
         }

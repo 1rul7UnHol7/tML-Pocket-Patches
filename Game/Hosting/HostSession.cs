@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
 using Microsoft.Xna.Framework;
@@ -10,6 +11,7 @@ using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.ID;
 using Terraria.IO;
+using Terraria.Localization;
 using Terraria.ModLoader;
 using Terraria.Net.Sockets;
 
@@ -25,11 +27,13 @@ internal static class HostSession
     private static readonly List<IDisposable> hooks = new();
     private static readonly FieldInfo NetworkMods = typeof(ModNet).GetField("netMods", BindingFlags.NonPublic | BindingFlags.Static);
     private static readonly FieldInfo ModNetworkID = typeof(Mod).GetField("netID", BindingFlags.NonPublic | BindingFlags.Instance);
+    private static int nextILHookPriority = int.MaxValue;
     private static Action<RemoteClient, string> terminate;
     private static SessionState state;
     private static HostTransport transport;
     private static Snapshot snapshot;
     private static Action restoreBossChecklistRecords;
+    private static Action restoreModCompat;
     private static int hostSlot;
     private static bool broadcasting;
     private static int syncFrame;
@@ -39,16 +43,62 @@ internal static class HostSession
     internal static string LastError { get; private set; }
     internal static bool IsHosting => state is SessionState.Starting or SessionState.Playing;
     internal static bool IsAvailable => UnavailableReason == null;
+    internal static string Localize(string zh, string en) =>
+        string.Equals(Language.ActiveCulture?.CultureInfo?.TwoLetterISOLanguageName, "zh", StringComparison.OrdinalIgnoreCase) ? zh : en;
     internal static string ConnectionHint()
     {
-        string address;
+        string address = GetLocalIpv4Addresses();
+        return Localize(
+            $"房间已创建。加入地址：{(address.Length == 0 ? "本机局域网 IP" : address)}，端口 {Netplay.ListenPort}。",
+            $"Room opened. Join address: {(address.Length == 0 ? "device LAN IP" : address)}, port {Netplay.ListenPort}.");
+    }
+
+    internal static string GetLocalIpv4Addresses()
+    {
+        var candidates = new List<(int Priority, string Address)>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         try
         {
-            address = string.Join(" / ", Dns.GetHostAddresses(Dns.GetHostName())
-                .Where(ip => ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip)).Select(ip => ip.ToString()));
+            foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up ||
+                    nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
+                    continue;
+                int priority = nic.NetworkInterfaceType is NetworkInterfaceType.Wireless80211 or NetworkInterfaceType.Ethernet ? 0 : 1;
+                foreach (UnicastIPAddressInformation uni in nic.GetIPProperties().UnicastAddresses)
+                {
+                    IPAddress ip = uni.Address;
+                    if (ip.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(ip))
+                        continue;
+                    byte[] bytes = ip.GetAddressBytes();
+                    if (bytes[0] == 169 && bytes[1] == 254)
+                        continue; // Skip APIPA link-local addresses.
+                    string text = ip.ToString();
+                    if (seen.Add(text))
+                        candidates.Add((priority, text));
+                }
+            }
         }
-        catch (SocketException) { address = string.Empty; }
-        return $"房间已创建。加入地址：{(address.Length == 0 ? "本机局域网 IP" : address)}，端口 {Netplay.ListenPort}。";
+        catch { }
+
+        if (candidates.Count == 0)
+        {
+            try
+            {
+                foreach (IPAddress ip in Dns.GetHostAddresses(Dns.GetHostName()))
+                {
+                    if (ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip))
+                    {
+                        string text = ip.ToString();
+                        if (seen.Add(text))
+                            candidates.Add((2, text));
+                    }
+                }
+            }
+            catch { }
+        }
+
+        return string.Join(" / ", candidates.OrderBy(c => c.Priority).Select(c => c.Address));
     }
 
     internal static void Load(bool installMenuAndCommand = true)
@@ -99,7 +149,13 @@ internal static class HostSession
         type.GetMethod(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance,
             null, arguments, null) ?? throw new MissingMethodException(type.FullName, name);
     private static void AddHook(MethodInfo target, Delegate hook) => hooks.Add(new Hook(target, hook));
-    private static void AddILHook(MethodInfo target, ILContext.Manipulator patch) => hooks.Add(new ILHook(target, patch));
+    private static void AddILHook(MethodInfo target, ILContext.Manipulator patch)
+    {
+        // Strictly decreasing high priorities preserve registration order across multi-hook targets
+        // (e.g. PatchReads before BroadcastStoredFields) while still running before no-config perf/mod ILHooks.
+        int priority = nextILHookPriority--;
+        hooks.Add(new ILHook(target, patch, new DetourConfig($"app.com.tmlpocket.hosting.il.{priority}", priority: priority)));
+    }
     private static void DisposeHooks()
     {
         foreach (IDisposable hook in hooks.AsEnumerable().Reverse())
@@ -124,12 +180,12 @@ internal static class HostSession
         if (!IsAvailable || state != SessionState.Idle || Main.dedServ || Main.gameMenu ||
             Main.netMode != NetmodeID.SinglePlayer || Main.ActiveWorldFileData == null || Main.ActivePlayerFileData == null)
         {
-            LastError = UnavailableReason ?? "请先进入单人世界，或从多人游戏的创建房间入口启动。";
+            LastError = UnavailableReason ?? Localize("请先进入单人世界，或从多人游戏的创建房间入口启动。", "Enter a singleplayer world first, or launch from Multiplayer Host & Play.");
             return false;
         }
         if (port < 1 || port > ushort.MaxValue || Main.myPlayer < 0 || Main.myPlayer >= 255)
         {
-            LastError = "端口或本地玩家编号无效。";
+            LastError = Localize("端口或本地玩家编号无效。", "Invalid port or local player slot.");
             return false;
         }
 
@@ -173,6 +229,7 @@ internal static class HostSession
             Main.countsAsHostForGameplay[hostSlot] = true;
             Main.clientPlayer = Main.LocalPlayer.clientClone();
             restoreBossChecklistRecords = BossChecklistHostRecords.Open();
+            restoreModCompat = HostModCompat.Open();
             syncFrame = 0;
             lastPosition = Main.LocalPlayer.position;
             lastVelocity = Main.LocalPlayer.velocity;
@@ -186,7 +243,7 @@ internal static class HostSession
         }
         catch (Exception ex)
         {
-            LastError = $"创建房间失败：{ex.GetBaseException().Message}";
+            LastError = Localize($"创建房间失败：{ex.GetBaseException().Message}", $"Failed to open room: {ex.GetBaseException().Message}");
             Patcher.Log("Integrated host startup failed.", ex);
             Shutdown(save: false);
             return false;
@@ -233,6 +290,8 @@ internal static class HostSession
         finally
         {
             transport = null;
+            Cleanup(() => restoreModCompat?.Invoke());
+            restoreModCompat = null;
             Cleanup(() => restoreBossChecklistRecords?.Invoke());
             restoreBossChecklistRecords = null;
             snapshot.Restore();
@@ -310,7 +369,7 @@ internal static class HostSession
         {
             Patcher.Log("Room networking failed; returning to singleplayer.", ex);
             Shutdown(save: false);
-            Main.NewText($"房间已关闭：{ex.GetBaseException().Message}", Color.OrangeRed);
+            Main.NewText(Localize($"房间已关闭：{ex.GetBaseException().Message}", $"Room closed: {ex.GetBaseException().Message}"), Color.OrangeRed);
         }
     }
 

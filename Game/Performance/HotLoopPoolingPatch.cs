@@ -342,7 +342,7 @@ public static class HotLoopPoolingPatch
 
     private static void OnDrawRain(DrawRainOrig orig, Main main)
     {
-        bool shouldUpdate = main.IsActive || Main.netMode == 1;
+        bool shouldUpdate = main.IsActive || Main.netMode != 0;
         Rain[]? rains = Main.rain;
         Texture2D? rainTexture = TextureAssets.Rain?.Value;
         SpriteBatch? sb = Main.spriteBatch;

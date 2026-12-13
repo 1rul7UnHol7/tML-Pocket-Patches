@@ -116,6 +116,8 @@ public static class ParallelAndLockPatch
         public float ShimmerR;
         public float ShimmerG;
         public float ShimmerB;
+        public bool UseDelegateAllTiles;
+        public bool UseDelegateLiquidTiles;
     }
 
     private static readonly object RepoRegistryLock = new();
@@ -144,6 +146,9 @@ public static class ParallelAndLockPatch
     private static ApplyTileLightDelegate? _applyTileLight;
     private static ApplyLiquidLightDelegate? _applyLiquidLight;
     private static bool _useGetTileLightDelegate;
+    private static bool _getTileLightOnlyInSubworld;
+    private static bool _getTileLightOnlyOnLiquids;
+    private static PropertyInfo? _tileLightSubworldCurrentProp;
     private static bool _canInlineGetTileMask;
     private static bool _canFastSkipSurfaceLight;
     private static bool _canFastSkipHellLight;
@@ -1547,10 +1552,62 @@ public static class ParallelAndLockPatch
                 new[] { typeof(int), typeof(int), typeof(Vector3).MakeByRefType() },
                 null);
             bool externalGetTileLightHook = false;
+            bool onlyInSubworld = false;
+            bool onlyOnLiquids = false;
+            PropertyInfo? subworldCurrentProp = null;
             if (getTileLight is not null)
             {
                 IlInspectionResult getLightInspection = IlConflictGuard.Inspect(getTileLight);
-                externalGetTileLightHook = getLightInspection.HasExternalILHooks || getLightInspection.HasExternalDetours;
+                bool hasUnhandled = false;
+                bool hasSubworldHook = false;
+                bool hasCalamityLiquidHook = false;
+
+                foreach (string src in getLightInspection.ExternalILHookSources)
+                {
+                    if (src.StartsWith("SubworldLibrary:", StringComparison.Ordinal))
+                    {
+                        hasSubworldHook = true;
+                    }
+                    else
+                    {
+                        hasUnhandled = true;
+                    }
+                }
+
+                foreach (string src in getLightInspection.ExternalDetourSources)
+                {
+                    if (src.StartsWith("CalamityMod:CalamityMod.Systems.Graphic.LiquidSystem.SpecialLiquidDrawingSystem.ApplyLiquidEmit", StringComparison.Ordinal))
+                    {
+                        hasCalamityLiquidHook = true;
+                    }
+                    else
+                    {
+                        hasUnhandled = true;
+                    }
+                }
+
+                if (hasSubworldHook && !hasUnhandled)
+                {
+                    if (ModLoader.TryGetMod("SubworldLibrary", out Mod? subworldMod))
+                    {
+                        subworldCurrentProp = subworldMod.Code.GetType("SubworldLibrary.SubworldSystem", false)
+                            ?.GetProperty("Current", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                    }
+                    if (subworldCurrentProp is null)
+                    {
+                        hasUnhandled = true;
+                    }
+                }
+
+                if (hasUnhandled)
+                {
+                    externalGetTileLightHook = true;
+                }
+                else
+                {
+                    onlyInSubworld = hasSubworldHook;
+                    onlyOnLiquids = hasCalamityLiquidHook;
+                }
             }
 
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -1579,7 +1636,7 @@ public static class ParallelAndLockPatch
                 return;
             }
 
-            if (externalGetTileLightHook && getTileLight is null)
+            if ((externalGetTileLightHook || onlyInSubworld || onlyOnLiquids) && getTileLight is null)
             {
                 return;
             }
@@ -1593,6 +1650,9 @@ public static class ParallelAndLockPatch
                 ? (GetTileLightDelegate)Delegate.CreateDelegate(typeof(GetTileLightDelegate), getTileLight)
                 : null;
             _useGetTileLightDelegate = externalGetTileLightHook;
+            _getTileLightOnlyInSubworld = onlyInSubworld;
+            _getTileLightOnlyOnLiquids = onlyOnLiquids;
+            _tileLightSubworldCurrentProp = subworldCurrentProp;
             _applySurfaceLight = (ApplySurfaceLightDelegate)Delegate.CreateDelegate(typeof(ApplySurfaceLightDelegate), applySurface);
             _applyHellLight = (ApplyHellLightDelegate)Delegate.CreateDelegate(typeof(ApplyHellLightDelegate), applyHell);
             _applyWallLight = (ApplyWallLightDelegate)Delegate.CreateDelegate(typeof(ApplyWallLightDelegate), applyWall);
@@ -1621,7 +1681,8 @@ public static class ParallelAndLockPatch
             created.Add(res.Hook);
             Console.WriteLine(
                 $"[MobilePerfParallelLock] TileLightScanner.ExportTo tuned fast path enabled " +
-                $"(getTileLightDelegate={_useGetTileLightDelegate}, inlineMask={_canInlineGetTileMask}, " +
+                $"(getTileLightDelegate={_useGetTileLightDelegate}, subworldGuard={_getTileLightOnlyInSubworld}, " +
+                $"liquidGuard={_getTileLightOnlyOnLiquids}, inlineMask={_canInlineGetTileMask}, " +
                 $"skipSurface={_canFastSkipSurfaceLight}, skipHell={_canFastSkipHellLight}, " +
                 $"skipWall={_canFastSkipWallLight}, skipTile={_canFastSkipTileLight}, skipLiquid={_canFastSkipLiquidLight}).");
         }
@@ -1744,6 +1805,14 @@ public static class ParallelAndLockPatch
         ctx.ShimmerR = shimmer1 * 0.6f;
         ctx.ShimmerG = shimmer2 * 0.25f;
         ctx.ShimmerB = shimmer1 * 0.9f;
+        bool inSubworld = false;
+        if (_getTileLightOnlyInSubworld)
+        {
+            try { inSubworld = _tileLightSubworldCurrentProp?.GetValue(null) is not null; }
+            catch { inSubworld = true; }
+        }
+        ctx.UseDelegateAllTiles = _useGetTileLightDelegate || inSubworld;
+        ctx.UseDelegateLiquidTiles = !ctx.UseDelegateAllTiles && _getTileLightOnlyOnLiquids;
 
         try
         {
@@ -1829,6 +1898,10 @@ public static class ParallelAndLockPatch
         int areaX = area.X;
         int areaY = area.Y;
 
+        bool useDelegateAll = ctx.UseDelegateAllTiles && _getTileLight is not null;
+        bool useDelegateLiquids = ctx.UseDelegateLiquidTiles && _getTileLight is not null;
+        GetTileLightDelegate? getTileLight = _getTileLight;
+
         for (int i = start; i < end; i++)
         {
             int colBase = (i - areaX) * height;
@@ -1875,9 +1948,9 @@ public static class ParallelAndLockPatch
                     Unsafe.Add(ref masksRef, idx) = getTileMask(scanner, tile);
                 }
 
-                if (_useGetTileLightDelegate && _getTileLight is not null)
+                if (useDelegateAll || (useDelegateLiquids && !hasTile && liquidAmount > 0))
                 {
-                    _getTileLight(scanner, i, j, out Vector3 hookedColor);
+                    getTileLight!(scanner, i, j, out Vector3 hookedColor);
                     Unsafe.Add(ref colorsRef, idx) = hookedColor;
                     continue;
                 }

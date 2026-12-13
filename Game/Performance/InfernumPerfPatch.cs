@@ -20,8 +20,7 @@ namespace MobileLauncher.Patches.Performance;
 /// <item><c>FilterCaptureDetourManager.EndCaptureManager</c>: skips the two unconditional full-screen
 /// RT blits (<c>screenTarget1 &lt;-&gt; ScreenTarget</c>), pulse-ring list allocation, and blur/movie-bar
 /// pass whenever no Infernum pulse-ring projectile, blur, flash, or movie-bar effect is active, and
-/// exposes <see cref="HasActiveEndCaptureEffects"/> to <see cref="GpuBandwidthFastPathPatch"/> and
-/// <see cref="DecoupledWorldScalePatch"/>.</item>
+/// exposes <see cref="HasActiveEndCaptureEffects"/> to <see cref="GpuBandwidthFastPathPatch"/>.</item>
 /// <item><c>PrimitiveBatchingSystem.DrawBatches</c> (instance <c>On_Main.DrawProjectiles</c> hook):
 /// skips <c>SpriteBatch.Begin(Immediate)</c> + 1000-projectile scan + <c>SpriteBatch.End()</c> every
 /// frame when <c>Batches.Count == 0</c>.</item>

@@ -205,7 +205,9 @@ internal static partial class EngineFastPathPatch
     private static readonly int[] AdjLastTileY = new int[255];
     private static readonly bool[] AdjLastArtisan = new bool[255];
     private static readonly uint[] AdjLastTick = new uint[255];
+    private static readonly int[] AdjLastEpoch = new int[255];
     private static readonly bool[] AdjValid = new bool[255];
+    private static int _adjTileEpoch;
 
     private static uint _sceneLastTick;
     private static int _sceneLastCoarseX;
@@ -397,7 +399,7 @@ internal static partial class EngineFastPathPatch
                 if (target is not null && !target.IsDisposed && !target.IsContentLost)
                 {
                     drawData.Clear();
-                    drawData.Add(new DrawData(target, position, null, Color.White, 0f, target.Size() / 2f, scale, SpriteEffects.None));
+                    drawData.Add(new DrawData(target, position, null, Color.White * alpha, 0f, target.Size() / 2f, scale, SpriteEffects.None));
                     _renderMapHeadDrawData(self, drawPlayer);
                     return;
                 }
@@ -827,12 +829,28 @@ internal static partial class EngineFastPathPatch
 
     // ---- Wave 3.12a: Player.AdjTiles() throttle ---------------------------------------------
 
+    private delegate void AdjSquareTileFrameOrig(int i, int j, bool resetFrame);
+    private delegate void AdjSquareTileFrameHook(AdjSquareTileFrameOrig orig, int i, int j, bool resetFrame);
+
     private static void InstallAdjTilesThrottle(List<IDisposable> group, DetourConfig order)
     {
         group.Add(new Hook(
             PerfPatchManager.Method(typeof(Player), nameof(Player.AdjTiles)),
             (PlayerAdjTilesHook)OnPlayerAdjTiles,
             order));
+        group.Add(new Hook(
+            PerfPatchManager.Method(typeof(WorldGen), nameof(WorldGen.SquareTileFrame), typeof(int), typeof(int), typeof(bool)),
+            (AdjSquareTileFrameHook)OnAdjSquareTileFrame,
+            order));
+    }
+
+    private static void OnAdjSquareTileFrame(AdjSquareTileFrameOrig orig, int i, int j, bool resetFrame)
+    {
+        unchecked
+        {
+            _adjTileEpoch++;
+        }
+        orig(i, j, resetFrame);
     }
 
     private static void OnPlayerAdjTiles(PlayerAdjTilesOrig orig, Player self)
@@ -855,8 +873,10 @@ internal static partial class EngineFastPathPatch
         int ty = (int)((self.position.Y + self.height) / 16f);
         bool bread = self.ateArtisanBread;
         uint tick = Main.GameUpdateCount;
+        int epoch = _adjTileEpoch;
 
         if (AdjValid[id] &&
+            AdjLastEpoch[id] == epoch &&
             AdjLastTileX[id] == tx &&
             AdjLastTileY[id] == ty &&
             AdjLastArtisan[id] == bread &&
@@ -870,6 +890,7 @@ internal static partial class EngineFastPathPatch
         AdjLastTileY[id] = ty;
         AdjLastArtisan[id] = bread;
         AdjLastTick[id] = tick;
+        AdjLastEpoch[id] = epoch;
         AdjValid[id] = true;
     }
 
@@ -877,6 +898,8 @@ internal static partial class EngineFastPathPatch
     {
         Array.Clear(AdjValid, 0, AdjValid.Length);
         Array.Clear(AdjLastTick, 0, AdjLastTick.Length);
+        Array.Clear(AdjLastEpoch, 0, AdjLastEpoch.Length);
+        _adjTileEpoch = 0;
     }
 
     // ---- Wave 3.12b: SceneEffectLoader.UpdateSceneEffect() 4-tick cadence -------------------

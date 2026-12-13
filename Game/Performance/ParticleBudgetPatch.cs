@@ -348,7 +348,7 @@ public static class ParticleBudgetPatch
         if (!Main.gameMenu &&
             !Main.gamePaused &&
             !WorldGen.gen &&
-            Main.netMode != 2 &&
+            !Main.dedServ &&
             TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
         {
             float margin = GetDustCullMargin(type);
@@ -365,7 +365,7 @@ public static class ParticleBudgetPatch
     {
         if (!Main.gameMenu &&
             !Main.gamePaused &&
-            Main.netMode != 2 &&
+            !Main.dedServ &&
             Main.dust is not null &&
             TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
         {
@@ -431,7 +431,7 @@ public static class ParticleBudgetPatch
             !Main.gameMenu &&
             !Main.gamePaused &&
             !WorldGen.gen &&
-            Main.netMode != 2 &&
+            !Main.dedServ &&
             TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight) &&
             !IsPointWithinPaddedBounds(position, vLeft, vTop, vWidth, vHeight, _lowEndMargins ? LowEndGoreSpawnMargin : GoreSpawnMargin))
         {
@@ -446,7 +446,7 @@ public static class ParticleBudgetPatch
         if (self.active &&
             !Main.gameMenu &&
             !Main.gamePaused &&
-            Main.netMode != 2 &&
+            !Main.dedServ &&
             TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
         {
             float deactivateMargin = _lowEndMargins ? LowEndGoreDeactivateMargin : GoreDeactivateMargin;
