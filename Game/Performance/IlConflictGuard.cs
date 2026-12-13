@@ -133,8 +133,11 @@ public static class IlConflictGuard
                 }
             }
 
-            DetourConfig safeConfig = BuildSafeILHookConfig(target, patchName, config);
-            created = new ILHook(target, Manipulator, safeConfig);
+            // Always pass config: null so MonoMod appends our ILHook to the end of noConfigIlhooks.
+            // ManagedDetourState.UpdateEndOfChain runs ALL ilhookGraph hooks (any non-null DetourConfig)
+            // BEFORE all noConfigIlhooks (which Workshop mods use via IL_* += ...), so any non-null
+            // DetourConfig would run our edit BEFORE mods and break mod IL matchers.
+            created = new ILHook(target, Manipulator, (DetourConfig?)null);
 
             return new GuardedHookResult(true, false, created, "installed");
         }
@@ -249,48 +252,6 @@ public static class IlConflictGuard
             Console.WriteLine($"[MobilePerfGuard] Fallback hook for '{patchName}' failed ({reason}); using vanilla: {ex.Message}");
             return new GuardedHookResult(false, false, null, $"{reason}:fallback-failed");
         }
-    }
-
-    /// <summary>
-    /// Ensures every performance ILHook runs strictly AFTER Workshop mod ILHooks.
-    /// MonoMod's DepGraph.PrioInsert places any non-null priority (even negative values) BEFORE
-    /// all priority:null Workshop mod hooks, which causes mod IL edits to fail when rebuilt.
-    /// </summary>
-    internal static DetourConfig BuildSafeILHookConfig(MethodBase target, string patchName, DetourConfig? config)
-    {
-        DetourConfig effective = config is not null
-            ? config.WithPriority(null)
-            : new DetourConfig($"app.com.tmlpocket.perf.il.{patchName}", priority: null);
-
-        var externalIds = new List<string>();
-        try
-        {
-            MethodDetourInfo info = DetourManager.GetDetourInfo(target);
-            using (info.WithLock())
-            {
-                foreach (ILHookInfo ilHook in info.ILHooks)
-                {
-                    if (!ilHook.IsApplied || IsInternalAssembly(ilHook.ManipulatorMethod?.DeclaringType?.Assembly))
-                    {
-                        continue;
-                    }
-
-                    string? extId = ilHook.Config?.Id;
-                    if (!string.IsNullOrEmpty(extId) &&
-                        !string.Equals(extId, effective.Id, StringComparison.Ordinal) &&
-                        !externalIds.Contains(extId))
-                    {
-                        externalIds.Add(extId);
-                    }
-                }
-            }
-        }
-        catch
-        {
-            // Keep priority:null even if detour inspection fails.
-        }
-
-        return externalIds.Count > 0 ? effective.AddAfter(externalIds) : effective;
     }
 
     private static bool IsInternalAssembly(Assembly? assembly)
