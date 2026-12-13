@@ -39,12 +39,7 @@ internal static class UiAndInventoryFastPathPatch
     private delegate string[] WordwrapOrig(string text, DynamicSpriteFont font, int maxWidth, int maxLines, out int lineAmount);
     private delegate string[] WordwrapHook(WordwrapOrig orig, string text, DynamicSpriteFont font, int maxWidth, int maxLines, out int lineAmount);
 
-    private delegate void UiDrawOrig(UIElement self, SpriteBatch spriteBatch);
-    private delegate void UiDrawHook(UiDrawOrig orig, UIElement self, SpriteBatch spriteBatch);
     private delegate void UiDrawProtectedDelegate(UIElement self, SpriteBatch spriteBatch);
-
-    private delegate void SmartCursorOrig(Player player);
-    private delegate void SmartCursorHook(SmartCursorOrig orig, Player player);
 
     private delegate void PlayerNoArgOrig(Player self);
     private delegate void PlayerNoArgHook(PlayerNoArgOrig orig, Player self);
@@ -230,7 +225,7 @@ internal static class UiAndInventoryFastPathPatch
             FieldInfo? elementsField = uiType.GetField("Elements", AnyFlags);
             FieldInfo? onDrawField = uiType.GetField("OnDraw", AnyFlags);
             FieldInfo? rasterField = uiType.GetField("OverflowHiddenRasterizerState", AnyFlags);
-            if (draw is null || drawSelf is null || drawChildren is null || HasExternalHooks(draw) ||
+            if (draw is null || drawSelf is null || drawChildren is null ||
                 elementsField?.FieldType != typeof(List<UIElement>) ||
                 onDrawField?.FieldType != typeof(UIElement.ElementEvent) ||
                 rasterField?.FieldType != typeof(RasterizerState))
@@ -238,9 +233,24 @@ internal static class UiAndInventoryFastPathPatch
                 return false;
             }
 
+            MethodInfo? fastDraw = typeof(UiAndInventoryFastPathPatch).GetMethod(
+                nameof(TryFastUiElementDraw), AnyFlags, null, new[] { typeof(UIElement), typeof(SpriteBatch) }, null);
+            if (fastDraw is null)
+            {
+                return false;
+            }
+
             _uiDrawSelf = (UiDrawProtectedDelegate)Delegate.CreateDelegate(typeof(UiDrawProtectedDelegate), drawSelf);
             _uiDrawChildren = (UiDrawProtectedDelegate)Delegate.CreateDelegate(typeof(UiDrawProtectedDelegate), drawChildren);
-            created.Add(new Hook(draw, (UiDrawHook)OnUiElementDraw, order));
+            // Install as EndOfChain ILHook so MobileLauncher.Gameplay and mod On_UIElement.Draw detours always execute.
+            GuardedHookResult res = IlConflictGuard.TryInstallFastPathILHook(
+                "UiInv.UiElementDrawFast", draw, fastDraw, config: order);
+            if (res.Hook is null)
+            {
+                return false;
+            }
+
+            created.Add(res.Hook);
             return true;
         }
         catch (Exception ex)
@@ -250,8 +260,13 @@ internal static class UiAndInventoryFastPathPatch
         }
     }
 
-    private static void OnUiElementDraw(UiDrawOrig orig, UIElement self, SpriteBatch spriteBatch)
+    private static bool TryFastUiElementDraw(UIElement self, SpriteBatch spriteBatch)
     {
+        if (_uiDrawSelf is null || _uiDrawChildren is null)
+        {
+            return false;
+        }
+
         UiOnDrawRef(self)?.Invoke(self);
 
         bool overflowHidden = self.OverflowHidden;
@@ -273,7 +288,7 @@ internal static class UiAndInventoryFastPathPatch
                 overflowRasterizer,
                 null,
                 Main.UIScaleMatrix);
-            _uiDrawSelf!(self, spriteBatch);
+            _uiDrawSelf(self, spriteBatch);
             spriteBatch.End();
             spriteBatch.Begin(
                 SpriteSortMode.Deferred,
@@ -286,7 +301,7 @@ internal static class UiAndInventoryFastPathPatch
         }
         else
         {
-            _uiDrawSelf!(self, spriteBatch);
+            _uiDrawSelf(self, spriteBatch);
         }
 
         List<UIElement> children = UiElementsRef(self);
@@ -294,21 +309,21 @@ internal static class UiAndInventoryFastPathPatch
         {
             if (children.Count > 0)
             {
-                _uiDrawChildren!(self, spriteBatch);
+                _uiDrawChildren(self, spriteBatch);
             }
-            return;
+            return true;
         }
 
         if (children.Count == 0)
         {
-            return;
+            return true;
         }
 
         Rectangle clipped = Rectangle.Intersect(self.GetClippingRectangle(spriteBatch), scissorRectangle);
         if (clipped.Width <= 0 || clipped.Height <= 0)
         {
             // Element is completely outside the active scissor rect — skip both End/Begin flushes and child draws.
-            return;
+            return true;
         }
 
         spriteBatch.End();
@@ -323,7 +338,7 @@ internal static class UiAndInventoryFastPathPatch
             null,
             Main.UIScaleMatrix);
 
-        _uiDrawChildren!(self, spriteBatch);
+        _uiDrawChildren(self, spriteBatch);
 
         rasterizerState = gd.RasterizerState;
         spriteBatch.End();
@@ -337,6 +352,7 @@ internal static class UiAndInventoryFastPathPatch
             rasterizerState,
             null,
             Main.UIScaleMatrix);
+        return true;
     }
 
     // =========================================================================
@@ -349,12 +365,21 @@ internal static class UiAndInventoryFastPathPatch
         {
             MethodInfo? lookup = typeof(SmartCursorHelper).GetMethod(
                 nameof(SmartCursorHelper.SmartCursorLookup), AnyFlags, null, new[] { typeof(Player) }, null);
-            if (lookup is null || HasExternalHooks(lookup))
+            MethodInfo? trySkip = typeof(UiAndInventoryFastPathPatch).GetMethod(
+                nameof(TrySkipSmartCursorLookup), AnyFlags, null, new[] { typeof(Player) }, null);
+            if (lookup is null || trySkip is null)
             {
                 return false;
             }
 
-            created.Add(new Hook(lookup, (SmartCursorHook)OnSmartCursorLookup, order));
+            GuardedHookResult res = IlConflictGuard.TryInstallFastPathILHook(
+                "UiInv.SmartCursorSkip", lookup, trySkip, config: order);
+            if (res.Hook is null)
+            {
+                return false;
+            }
+
+            created.Add(res.Hook);
             return true;
         }
         catch (Exception ex)
@@ -397,21 +422,16 @@ internal static class UiAndInventoryFastPathPatch
         return true;
     }
 
-    private static void OnSmartCursorLookup(SmartCursorOrig orig, Player player)
+    private static bool TrySkipSmartCursorLookup(Player player)
     {
         Main.SmartCursorShowing = false;
         if (!Main.SmartCursorIsUsed || player is null)
         {
-            return;
+            return true;
         }
 
         Item held = player.inventory[player.selectedItem];
-        if (IsPureCombatWeaponForSmartCursor(held))
-        {
-            return;
-        }
-
-        orig(player);
+        return IsPureCombatWeaponForSmartCursor(held);
     }
 
     // =========================================================================

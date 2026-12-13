@@ -68,9 +68,8 @@ public static class ParallelAndLockPatch
 
     private delegate void FastParallelForOrig(int fromInclusive, int toExclusive, ParallelForAction callback, object? context);
     private delegate void FastParallelForHook(FastParallelForOrig orig, int fromInclusive, int toExclusive, ParallelForAction callback, object? context);
-    private delegate void TileLightExportOrig(TileLightScanner self, Rectangle area, LightMap outputMap, TileLightScannerOptions options);
-    private delegate void TileLightExportHook(TileLightExportOrig orig, TileLightScanner self, Rectangle area, LightMap outputMap, TileLightScannerOptions options);
     private delegate LightMaskMode GetTileMaskDelegate(TileLightScanner self, Tile tile);
+    private delegate void GetTileLightDelegate(TileLightScanner self, int x, int y, out Vector3 outputColor);
     private delegate void ApplySurfaceLightDelegate(TileLightScanner self, Tile tile, int x, int y, ref Vector3 lightColor);
     private delegate void ApplyHellLightDelegate(TileLightScanner self, Tile tile, int x, int y, ref Vector3 lightColor);
     private delegate void ApplyWallLightDelegate(TileLightScanner self, Tile tile, int x, int y, ref FastRandom localRandom, ref Vector3 lightColor);
@@ -138,11 +137,13 @@ public static class ParallelAndLockPatch
     private static Func<LightMap, Vector3[]?>? _getLightMapColors;
     private static Func<LightMap, LightMaskMode[]?>? _getLightMapMasks;
     private static GetTileMaskDelegate? _getTileMask;
+    private static GetTileLightDelegate? _getTileLight;
     private static ApplySurfaceLightDelegate? _applySurfaceLight;
     private static ApplyHellLightDelegate? _applyHellLight;
     private static ApplyWallLightDelegate? _applyWallLight;
     private static ApplyTileLightDelegate? _applyTileLight;
     private static ApplyLiquidLightDelegate? _applyLiquidLight;
+    private static bool _useGetTileLightDelegate;
     private static bool _canInlineGetTileMask;
     private static bool _canFastSkipSurfaceLight;
     private static bool _canFastSkipHellLight;
@@ -1305,6 +1306,8 @@ public static class ParallelAndLockPatch
         _getLightMapColors = null;
         _getLightMapMasks = null;
         _getTileMask = null;
+        _getTileLight = null;
+        _useGetTileLightDelegate = false;
         _applySurfaceLight = null;
         _applyHellLight = null;
         _applyWallLight = null;
@@ -1506,37 +1509,17 @@ public static class ParallelAndLockPatch
                 typeof(LightMap),
                 typeof(TileLightScannerOptions));
 
-            IlInspectionResult inspection = IlConflictGuard.Inspect(exportTo);
-            if (inspection.HasExternalILHooks)
-            {
-                Console.WriteLine("[MobilePerfParallelLock] Skipped TileLightScanner.ExportTo fast path (external ILHook present).");
-                return;
-            }
-
-            foreach (string detourSource in inspection.ExternalDetourSources)
-            {
-                if (!detourSource.Contains("NoxusBoss.", StringComparison.Ordinal) &&
-                    !detourSource.Contains("HighFPSSupport.", StringComparison.Ordinal))
-                {
-                    Console.WriteLine($"[MobilePerfParallelLock] Skipped TileLightScanner.ExportTo fast path (unknown detour '{detourSource}').");
-                    return;
-                }
-            }
-
             MethodInfo? getTileLight = typeof(TileLightScanner).GetMethod(
                 "GetTileLight",
                 BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
                 null,
                 new[] { typeof(int), typeof(int), typeof(Vector3).MakeByRefType() },
                 null);
+            bool externalGetTileLightHook = false;
             if (getTileLight is not null)
             {
                 IlInspectionResult getLightInspection = IlConflictGuard.Inspect(getTileLight);
-                if (getLightInspection.HasExternalILHooks || getLightInspection.HasExternalDetours)
-                {
-                    Console.WriteLine("[MobilePerfParallelLock] Skipped TileLightScanner.ExportTo fast path (external GetTileLight hook present).");
-                    return;
-                }
+                externalGetTileLightHook = getLightInspection.HasExternalILHooks || getLightInspection.HasExternalDetours;
             }
 
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -1551,10 +1534,21 @@ public static class ParallelAndLockPatch
             MethodInfo? applyWall = typeof(TileLightScanner).GetMethod("ApplyWallLight", flags, null, new[] { typeof(Tile), typeof(int), typeof(int), typeof(FastRandom).MakeByRefType(), typeof(Vector3).MakeByRefType() }, null);
             MethodInfo? applyTile = typeof(TileLightScanner).GetMethod("ApplyTileLight", flags, null, new[] { typeof(Tile), typeof(int), typeof(int), typeof(FastRandom).MakeByRefType(), typeof(Vector3).MakeByRefType() }, null);
             MethodInfo? applyLiquid = typeof(TileLightScanner).GetMethod("ApplyLiquidLight", flags, null, new[] { typeof(Tile), typeof(Vector3).MakeByRefType() }, null);
+            MethodInfo? fastExport = typeof(ParallelAndLockPatch).GetMethod(
+                nameof(TryFastTileLightScannerExportTo),
+                BindingFlags.Static | BindingFlags.NonPublic,
+                null,
+                new[] { typeof(TileLightScanner), typeof(Rectangle), typeof(LightMap), typeof(TileLightScannerOptions) },
+                null);
 
             if (drawInvField is null || randomField is null || colorsField is null || maskField is null ||
                 getTileMask is null || applySurface is null || applyHell is null ||
-                applyWall is null || applyTile is null || applyLiquid is null)
+                applyWall is null || applyTile is null || applyLiquid is null || fastExport is null)
+            {
+                return;
+            }
+
+            if (externalGetTileLightHook && getTileLight is null)
             {
                 return;
             }
@@ -1564,6 +1558,10 @@ public static class ParallelAndLockPatch
             _getLightMapColors = EmitFieldGetter<LightMap, Vector3[]?>(colorsField);
             _getLightMapMasks = EmitFieldGetter<LightMap, LightMaskMode[]?>(maskField);
             _getTileMask = (GetTileMaskDelegate)Delegate.CreateDelegate(typeof(GetTileMaskDelegate), getTileMask);
+            _getTileLight = getTileLight is not null
+                ? (GetTileLightDelegate)Delegate.CreateDelegate(typeof(GetTileLightDelegate), getTileLight)
+                : null;
+            _useGetTileLightDelegate = externalGetTileLightHook;
             _applySurfaceLight = (ApplySurfaceLightDelegate)Delegate.CreateDelegate(typeof(ApplySurfaceLightDelegate), applySurface);
             _applyHellLight = (ApplyHellLightDelegate)Delegate.CreateDelegate(typeof(ApplyHellLightDelegate), applyHell);
             _applyWallLight = (ApplyWallLightDelegate)Delegate.CreateDelegate(typeof(ApplyWallLightDelegate), applyWall);
@@ -1571,21 +1569,30 @@ public static class ParallelAndLockPatch
             _applyLiquidLight = (ApplyLiquidLightDelegate)Delegate.CreateDelegate(typeof(ApplyLiquidLightDelegate), applyLiquid);
 
             _canInlineGetTileMask = IsMethodUnhooked(getTileMask) && (lightIsBlocked is null || IsMethodUnhooked(lightIsBlocked));
-            _canFastSkipSurfaceLight = IsMethodUnhooked(applySurface);
-            _canFastSkipHellLight = IsMethodUnhooked(applyHell);
-            _canFastSkipWallLight = IsMethodUnhooked(applyWall) && TryBuildWallEmitsLightMask(out _wallEmitsLightMask);
-            _canFastSkipTileLight = IsMethodUnhooked(applyTile);
-            _canFastSkipLiquidLight = IsMethodUnhooked(applyLiquid);
+            _canFastSkipSurfaceLight = !externalGetTileLightHook && IsMethodUnhooked(applySurface);
+            _canFastSkipHellLight = !externalGetTileLightHook && IsMethodUnhooked(applyHell);
+            _canFastSkipWallLight = !externalGetTileLightHook && IsMethodUnhooked(applyWall) && TryBuildWallEmitsLightMask(out _wallEmitsLightMask);
+            _canFastSkipTileLight = !externalGetTileLightHook && IsMethodUnhooked(applyTile);
+            _canFastSkipLiquidLight = !externalGetTileLightHook && IsMethodUnhooked(applyLiquid);
             _tileLightExportActive = true;
 
-            // Low priority so NoxusBoss.TileDisablingSystem (priority 0) stays outermost and preserves FullbrightLightMap.
-            var lowOrder = new DetourConfig("app.com.tmlpocket.perf.tilelightexport", priority: -500);
-            created.Add(new Hook(exportTo, (TileLightExportHook)OnTileLightScannerExportTo, lowOrder));
+            // Install as EndOfChain ILHook so every mod On_TileLightScanner.ExportTo detour
+            // (including NoxusBoss.TileDisablingSystem FullbrightLightMap) stays outermost.
+            var hookOrder = new DetourConfig("app.com.tmlpocket.perf.tilelightexport", priority: 900);
+            GuardedHookResult res = IlConflictGuard.TryInstallFastPathILHook(
+                "ParallelLock.TileLightExportFast", exportTo, fastExport, config: hookOrder);
+            if (res.Hook is null)
+            {
+                _tileLightExportActive = false;
+                return;
+            }
+
+            created.Add(res.Hook);
             Console.WriteLine(
                 $"[MobilePerfParallelLock] TileLightScanner.ExportTo tuned fast path enabled " +
-                $"(inlineMask={_canInlineGetTileMask}, skipSurface={_canFastSkipSurfaceLight}, " +
-                $"skipHell={_canFastSkipHellLight}, skipWall={_canFastSkipWallLight}, " +
-                $"skipTile={_canFastSkipTileLight}, skipLiquid={_canFastSkipLiquidLight}).");
+                $"(getTileLightDelegate={_useGetTileLightDelegate}, inlineMask={_canInlineGetTileMask}, " +
+                $"skipSurface={_canFastSkipSurfaceLight}, skipHell={_canFastSkipHellLight}, " +
+                $"skipWall={_canFastSkipWallLight}, skipTile={_canFastSkipTileLight}, skipLiquid={_canFastSkipLiquidLight}).");
         }
         catch (Exception ex)
         {
@@ -1625,8 +1632,7 @@ public static class ParallelAndLockPatch
         return (Action<TOwner, TField>)dm.CreateDelegate(typeof(Action<TOwner, TField>));
     }
 
-    private static void OnTileLightScannerExportTo(
-        TileLightExportOrig orig,
+    private static bool TryFastTileLightScannerExportTo(
         TileLightScanner self,
         Rectangle area,
         LightMap outputMap,
@@ -1643,8 +1649,7 @@ public static class ParallelAndLockPatch
             _getLightMapColors is null ||
             _getLightMapMasks is null)
         {
-            orig(self, area, outputMap, options);
-            return;
+            return false;
         }
 
         Vector3[]? colors = _getLightMapColors(outputMap);
@@ -1653,8 +1658,7 @@ public static class ParallelAndLockPatch
         int maxIdx = (area.Right - 1 - area.X) * height + (area.Bottom - area.Y);
         if (colors is null || masks is null || height <= 0 || maxIdx < 0 || maxIdx >= colors.Length || maxIdx >= masks.Length)
         {
-            orig(self, area, outputMap, options);
-            return;
+            return false;
         }
 
         _setDrawInvisibleWalls(self, options.DrawInvisibleWalls);
@@ -1720,6 +1724,8 @@ public static class ParallelAndLockPatch
             ctx.Colors = null;
             ctx.Masks = null;
         }
+
+        return true;
     }
 
     private static void ExportTileLightSlice(int start, int end, object context)
@@ -1836,6 +1842,13 @@ public static class ParallelAndLockPatch
                 else
                 {
                     Unsafe.Add(ref masksRef, idx) = getTileMask(scanner, tile);
+                }
+
+                if (_useGetTileLightDelegate && _getTileLight is not null)
+                {
+                    _getTileLight(scanner, i, j, out Vector3 hookedColor);
+                    Unsafe.Add(ref colorsRef, idx) = hookedColor;
+                    continue;
                 }
 
                 Vector3 outputColor = Vector3.Zero;

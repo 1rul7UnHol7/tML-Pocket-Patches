@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using Microsoft.Xna.Framework;
+using Mono.Cecil.Cil;
+using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.ID;
@@ -31,15 +33,6 @@ internal static class CollisionFastPathPatch
     private const BindingFlags AnyFlags =
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
-    private delegate Vector2 TileCollisionOrig(Vector2 position, Vector2 velocity, int width, int height, bool fallThrough, bool fall2, int gravDir);
-    private delegate Vector2 TileCollisionHook(TileCollisionOrig orig, Vector2 position, Vector2 velocity, int width, int height, bool fallThrough, bool fall2, int gravDir);
-
-    private delegate Vector4 SlopeCollisionOrig(Vector2 position, Vector2 velocity, int width, int height, float gravity, bool fall);
-    private delegate Vector4 SlopeCollisionHook(SlopeCollisionOrig orig, Vector2 position, Vector2 velocity, int width, int height, float gravity, bool fall);
-
-    private delegate bool CheckAabbLineWidthOrig(Vector2 objectPosition, Vector2 objectDimensions, Vector2 lineStart, Vector2 lineEnd, float lineWidth, ref float collisionPoint);
-    private delegate bool CheckAabbLineWidthHook(CheckAabbLineWidthOrig orig, Vector2 objectPosition, Vector2 objectDimensions, Vector2 lineStart, Vector2 lineEnd, float lineWidth, ref float collisionPoint);
-
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
@@ -55,45 +48,53 @@ internal static class CollisionFastPathPatch
             var hookOrder = new DetourConfig("app.com.tmlpocket.perf.collision", priority: 900);
             int installed = 0;
 
-            if (TryInstallHook(
-                    created,
-                    typeof(Collision).GetMethod(
-                        nameof(Collision.TileCollision),
-                        AnyFlags,
-                        null,
-                        new[] { typeof(Vector2), typeof(Vector2), typeof(int), typeof(int), typeof(bool), typeof(bool), typeof(int) },
-                        null),
-                    (TileCollisionHook)OnTileCollision,
-                    hookOrder))
+            MethodInfo? tileCollision = typeof(Collision).GetMethod(
+                nameof(Collision.TileCollision),
+                AnyFlags,
+                null,
+                new[] { typeof(Vector2), typeof(Vector2), typeof(int), typeof(int), typeof(bool), typeof(bool), typeof(int) },
+                null);
+            if (IlConflictGuard.TryInstallILHook(
+                    "Collision.TileCollisionZeroVel",
+                    tileCollision,
+                    TryApplyTileCollisionZeroVel,
+                    config: hookOrder).Hook is { } tileHook)
             {
+                created.Add(tileHook);
                 installed++;
             }
 
-            if (TryInstallHook(
-                    created,
-                    typeof(Collision).GetMethod(
-                        nameof(Collision.SlopeCollision),
-                        AnyFlags,
-                        null,
-                        new[] { typeof(Vector2), typeof(Vector2), typeof(int), typeof(int), typeof(float), typeof(bool) },
-                        null),
-                    (SlopeCollisionHook)OnSlopeCollision,
-                    hookOrder))
+            MethodInfo? slopeCollision = typeof(Collision).GetMethod(
+                nameof(Collision.SlopeCollision),
+                AnyFlags,
+                null,
+                new[] { typeof(Vector2), typeof(Vector2), typeof(int), typeof(int), typeof(float), typeof(bool) },
+                null);
+            MethodInfo? slopeFast = typeof(CollisionFastPathPatch).GetMethod(nameof(SlopeCollisionFast), AnyFlags);
+            if (slopeFast is not null && IlConflictGuard.TryInstallFastPathILHook(
+                    "Collision.SlopeCollisionFast",
+                    slopeCollision,
+                    slopeFast,
+                    config: hookOrder).Hook is { } slopeHook)
             {
+                created.Add(slopeHook);
                 installed++;
             }
 
-            if (TryInstallHook(
-                    created,
-                    typeof(Collision).GetMethod(
-                        nameof(Collision.CheckAABBvLineCollision),
-                        AnyFlags,
-                        null,
-                        new[] { typeof(Vector2), typeof(Vector2), typeof(Vector2), typeof(Vector2), typeof(float), typeof(float).MakeByRefType() },
-                        null),
-                    (CheckAabbLineWidthHook)OnCheckAabbLineWidth,
-                    hookOrder))
+            MethodInfo? checkLine = typeof(Collision).GetMethod(
+                nameof(Collision.CheckAABBvLineCollision),
+                AnyFlags,
+                null,
+                new[] { typeof(Vector2), typeof(Vector2), typeof(Vector2), typeof(Vector2), typeof(float), typeof(float).MakeByRefType() },
+                null);
+            MethodInfo? checkLineFast = typeof(CollisionFastPathPatch).GetMethod(nameof(CheckAabbLineWidthFast), AnyFlags);
+            if (checkLineFast is not null && IlConflictGuard.TryInstallFastPathILHook(
+                    "Collision.CheckAabbLineWidthFast",
+                    checkLine,
+                    checkLineFast,
+                    config: hookOrder).Hook is { } lineHook)
             {
+                created.Add(lineHook);
                 installed++;
             }
 
@@ -116,32 +117,26 @@ internal static class CollisionFastPathPatch
         }
     }
 
-    private static bool TryInstallHook(List<IDisposable> created, MethodInfo? target, Delegate hookDelegate, DetourConfig config)
+    private static bool TryApplyTileCollisionZeroVel(ILContext il)
     {
-        if (target is null)
+        MethodInfo? tryZero = typeof(CollisionFastPathPatch).GetMethod(nameof(TryClearOnZeroVelocity), AnyFlags);
+        MethodInfo? vecZero = typeof(Vector2).GetProperty(nameof(Vector2.Zero))?.GetGetMethod();
+        if (tryZero is null || vecZero is null || il.Instrs.Count == 0)
         {
             return false;
         }
 
-        IlInspectionResult inspection = IlConflictGuard.Inspect(target);
-        if (inspection.HasExternalILHooks || inspection.HasExternalDetours)
-        {
-            return false;
-        }
-
-        created.Add(new Hook(target, hookDelegate, config));
+        Instruction first = il.Instrs[0];
+        var cursor = new ILCursor(il);
+        cursor.Emit(OpCodes.Ldarg_1);
+        cursor.Emit(OpCodes.Call, il.Import(tryZero));
+        cursor.Emit(OpCodes.Brfalse, first);
+        cursor.Emit(OpCodes.Call, il.Import(vecZero));
+        cursor.Emit(OpCodes.Ret);
         return true;
     }
 
-    private static Vector2 OnTileCollision(
-        TileCollisionOrig orig,
-        Vector2 position,
-        Vector2 velocity,
-        int width,
-        int height,
-        bool fallThrough,
-        bool fall2,
-        int gravDir)
+    private static bool TryClearOnZeroVelocity(Vector2 velocity)
     {
         // When velocity is exact zero, vector2 == vector3 so all four directional contact branches
         // inside TileCollision contradict the strict overlap guard; only clearing up/down has effect.
@@ -149,14 +144,13 @@ internal static class CollisionFastPathPatch
         {
             Collision.up = false;
             Collision.down = false;
-            return Vector2.Zero;
+            return true;
         }
 
-        return orig(position, velocity, width, height, fallThrough, fall2, gravDir);
+        return false;
     }
 
-    private static Vector4 OnSlopeCollision(
-        SlopeCollisionOrig orig,
+    private static Vector4 SlopeCollisionFast(
         Vector2 position,
         Vector2 velocity,
         int width,
@@ -416,8 +410,7 @@ internal static class CollisionFastPathPatch
         return new Vector4(vector2, vector3.X, vector3.Y);
     }
 
-    private static bool OnCheckAabbLineWidth(
-        CheckAabbLineWidthOrig orig,
+    private static bool CheckAabbLineWidthFast(
         Vector2 objectPosition,
         Vector2 objectDimensions,
         Vector2 lineStart,

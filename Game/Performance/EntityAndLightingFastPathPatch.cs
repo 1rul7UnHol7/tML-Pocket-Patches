@@ -4,6 +4,9 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.GameContent;
@@ -42,8 +45,6 @@ internal static class EntityAndLightingFastPathPatch
     private const float LightMinThreshold = 0.0185f;
     private const int LightAreaPaddingTiles = 40;
 
-    private delegate void MainNoArgOrig(Main self);
-    private delegate void MainNoArgHook(MainNoArgOrig orig, Main self);
     private delegate void DrawItemDelegate(Main self, Item item, int whoami);
     private delegate void DrawProjDelegate(Main self, int i);
 
@@ -55,9 +56,11 @@ internal static class EntityAndLightingFastPathPatch
     private delegate void AddLightOrig(LightingEngine self, int x, int y, Vector3 color);
     private delegate void AddLightHook(AddLightOrig orig, LightingEngine self, int x, int y, Vector3 color);
 
-    // ---- #24 DrawDust reusable shader bucket ----
+    // ---- #24 DrawDust reusable shader bucket & Dust.NewDust O(1) free-slot hint ----
     private static int[] _shadedDustIndices = new int[256];
     private static ArmorShaderData[] _shadedDustShaders = new ArmorShaderData[256];
+    private static bool _dustVisualCullEnabled;
+    private static int _firstFreeDustHint;
 
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "Draw")]
     private static extern void CallModDustDraw(ModDust modDust, Dust dust, Color alpha, float scale);
@@ -87,10 +90,12 @@ internal static class EntityAndLightingFastPathPatch
 
         var created = new List<IDisposable>();
         ResetState();
+        _dustVisualCullEnabled = config.OffscreenVisualDrawCulling;
 
         var order = new DetourConfig("app.com.tmlpocket.perf.entitylight", priority: 900);
 
         bool dustOk = TryInstallDrawDust(created, order);
+        bool dustHintOk = TryInstallDustSlotHint(created, order);
         bool waveOk = TryInstallWaveMaskGate(created, order);
         bool itemsOk = TryInstallDrawItemsCull(created, order);
         bool lightOk = TryInstallAddLightCull(created, order);
@@ -101,6 +106,7 @@ internal static class EntityAndLightingFastPathPatch
             created.Insert(0, new StateResetDisposable());
             Console.WriteLine(
                 $"[MobilePerfEntityLight] Active: dustBucket={(dustOk ? "on" : "off")}, " +
+                $"dustSlotHint={(dustHintOk ? "on" : "off")}, " +
                 $"waveMaskGate={(waveOk ? "on" : "off")}, " +
                 $"itemCull={(itemsOk ? "on" : "off")}, " +
                 $"addLightCull={(lightOk ? "on" : "off")}, " +
@@ -121,12 +127,22 @@ internal static class EntityAndLightingFastPathPatch
             MethodInfo? drawDust = typeof(Main).GetMethod("DrawDust", AnyFlags, null, Type.EmptyTypes, null);
             MethodInfo? modDustDraw = typeof(ModDust).GetMethod(
                 "Draw", AnyFlags, null, new[] { typeof(Dust), typeof(Color), typeof(float) }, null);
-            if (drawDust is null || modDustDraw is null || HasExternalHooks(drawDust))
+            MethodInfo? fastDraw = typeof(EntityAndLightingFastPathPatch).GetMethod(
+                nameof(TryFastDrawDust), AnyFlags, null, new[] { typeof(Main) }, null);
+            if (drawDust is null || modDustDraw is null || fastDraw is null)
             {
                 return false;
             }
 
-            created.Add(new Hook(drawDust, (MainNoArgHook)OnDrawDust, order));
+            // EndOfChain ILHook so mod On_Main.DrawDust detours (e.g. Luminance ParticleManager) execute around us.
+            GuardedHookResult res = IlConflictGuard.TryInstallFastPathILHook(
+                "EntityLight.DrawDustFast", drawDust, fastDraw, config: order);
+            if (res.Hook is null)
+            {
+                return false;
+            }
+
+            created.Add(res.Hook);
             return true;
         }
         catch (Exception ex)
@@ -136,7 +152,7 @@ internal static class EntityAndLightingFastPathPatch
         }
     }
 
-    private static void OnDrawDust(MainNoArgOrig orig, Main self)
+    private static bool TryFastDrawDust(Main self)
     {
         Vector2 screenPosition = Main.screenPosition;
         int minX = (int)screenPosition.X - 1000;
@@ -148,6 +164,7 @@ internal static class EntityAndLightingFastPathPatch
         Texture2D dustTex = TextureAssets.Dust.Value;
         Dust[] dusts = Main.dust;
         int limit = Math.Min(Main.maxDustToDraw, dusts.Length);
+        bool visualCull = _dustVisualCullEnabled;
         int shadedCount = 0;
 
         sb.Begin(
@@ -172,6 +189,15 @@ internal static class EntityAndLightingFastPathPatch
             if (dx + 4 <= minX || dx >= maxX || dy + 4 <= minY || dy >= maxY)
             {
                 dust.active = false;
+                if (i < _firstFreeDustHint)
+                {
+                    _firstFreeDustHint = i;
+                }
+                continue;
+            }
+
+            if (visualCull && !ParallelAndLockPatch.ShouldDrawDust(dust))
+            {
                 continue;
             }
 
@@ -234,6 +260,204 @@ internal static class EntityAndLightingFastPathPatch
 
         Main.pixelShader.CurrentTechnique.Passes[0].Apply();
         TimeLogger.DetailedDrawTime(25);
+        return true;
+    }
+
+    // =========================================================================
+    // Dust.NewDust O(1) amortized free-slot cursor (eliminates O(N^2) scans)
+    // =========================================================================
+
+    private static bool TryInstallDustSlotHint(List<IDisposable> created, DetourConfig order)
+    {
+        try
+        {
+            MethodInfo? newDust = typeof(Dust).GetMethod(
+                nameof(Dust.NewDust),
+                AnyFlags,
+                null,
+                new[]
+                {
+                    typeof(Vector2), typeof(int), typeof(int), typeof(int),
+                    typeof(float), typeof(float), typeof(int), typeof(Color), typeof(float)
+                },
+                null);
+            MethodInfo? updateDust = typeof(Dust).GetMethod(
+                nameof(Dust.UpdateDust), AnyFlags, null, Type.EmptyTypes, null);
+            if (newDust is null || updateDust is null)
+            {
+                return false;
+            }
+
+            GuardedHookResult newRes = IlConflictGuard.TryInstallILHook(
+                "EntityLight.DustNewDustSlotHint", newDust, TryPatchDustNewDustSlotHint, config: order);
+            if (newRes.Hook is null)
+            {
+                return false;
+            }
+
+            GuardedHookResult updRes = IlConflictGuard.TryInstallILHook(
+                "EntityLight.DustUpdateResetHint", updateDust, TryPatchDustUpdateResetHint, config: order);
+            if (updRes.Hook is null)
+            {
+                newRes.Hook.Dispose();
+                return false;
+            }
+
+            created.Add(newRes.Hook);
+            created.Add(updRes.Hook);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfEntityLight] dustSlotHint skipped: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static bool TryPatchDustNewDustSlotHint(ILContext il)
+    {
+        MethodInfo? findFree = typeof(EntityAndLightingFastPathPatch).GetMethod(
+            nameof(FindFirstFreeDustIndex), AnyFlags, null, Type.EmptyTypes, null);
+        if (findFree is null)
+        {
+            return false;
+        }
+
+        var instrs = il.Instrs;
+        for (int i = 0; i + 6 < instrs.Count; i++)
+        {
+            // Match vanilla `for (int i = 0; i < 6000; i++) { Dust dust = Main.dust[i]; ... }`
+            if (instrs[i].OpCode != OpCodes.Ldc_I4_0)
+            {
+                continue;
+            }
+
+            if (!TryGetStlocIndex(instrs[i + 1], out int loopVar))
+            {
+                continue;
+            }
+
+            if (instrs[i + 2].OpCode != OpCodes.Br && instrs[i + 2].OpCode != OpCodes.Br_S)
+            {
+                continue;
+            }
+
+            // Verify Main.dust[loopVar] appears immediately inside the loop body.
+            bool matchedBody = false;
+            int searchEnd = Math.Min(instrs.Count - 2, i + 10);
+            for (int k = i + 3; k < searchEnd; k++)
+            {
+                if (instrs[k].OpCode == OpCodes.Ldsfld &&
+                    instrs[k].Operand is FieldReference fr &&
+                    fr.Name == "dust" &&
+                    TryGetLdlocIndex(instrs[k + 1], out int loadedVar) &&
+                    loadedVar == loopVar &&
+                    instrs[k + 2].OpCode == OpCodes.Ldelem_Ref)
+                {
+                    matchedBody = true;
+                    break;
+                }
+            }
+
+            if (!matchedBody)
+            {
+                continue;
+            }
+
+            instrs[i].OpCode = OpCodes.Call;
+            instrs[i].Operand = il.Import(findFree);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryPatchDustUpdateResetHint(ILContext il)
+    {
+        MethodInfo? resetHint = typeof(EntityAndLightingFastPathPatch).GetMethod(
+            nameof(ResetFirstFreeDustHint), AnyFlags, null, Type.EmptyTypes, null);
+        if (resetHint is null || il.Instrs.Count == 0)
+        {
+            return false;
+        }
+
+        var cursor = new ILCursor(il);
+        cursor.Emit(OpCodes.Call, il.Import(resetHint));
+        return true;
+    }
+
+    internal static int FindFirstFreeDustIndex()
+    {
+        Dust[]? dusts = Main.dust;
+        if (dusts is null)
+        {
+            return 0;
+        }
+
+        int len = Math.Min(6000, dusts.Length);
+        int hint = _firstFreeDustHint;
+        if ((uint)hint >= (uint)len)
+        {
+            hint = 0;
+        }
+
+        for (int i = hint; i < len; i++)
+        {
+            if (!dusts[i].active)
+            {
+                _firstFreeDustHint = i;
+                return i;
+            }
+        }
+
+        for (int i = 0; i < hint; i++)
+        {
+            if (!dusts[i].active)
+            {
+                _firstFreeDustHint = i;
+                return i;
+            }
+        }
+
+        _firstFreeDustHint = 0;
+        return 6000;
+    }
+
+    private static void ResetFirstFreeDustHint()
+    {
+        _firstFreeDustHint = 0;
+    }
+
+    private static bool TryGetStlocIndex(Instruction instr, out int index)
+    {
+        if (instr.OpCode == OpCodes.Stloc_0) { index = 0; return true; }
+        if (instr.OpCode == OpCodes.Stloc_1) { index = 1; return true; }
+        if (instr.OpCode == OpCodes.Stloc_2) { index = 2; return true; }
+        if (instr.OpCode == OpCodes.Stloc_3) { index = 3; return true; }
+        if ((instr.OpCode == OpCodes.Stloc_S || instr.OpCode == OpCodes.Stloc) && instr.Operand is VariableDefinition vd)
+        {
+            index = vd.Index;
+            return true;
+        }
+
+        index = -1;
+        return false;
+    }
+
+    private static bool TryGetLdlocIndex(Instruction instr, out int index)
+    {
+        if (instr.OpCode == OpCodes.Ldloc_0) { index = 0; return true; }
+        if (instr.OpCode == OpCodes.Ldloc_1) { index = 1; return true; }
+        if (instr.OpCode == OpCodes.Ldloc_2) { index = 2; return true; }
+        if (instr.OpCode == OpCodes.Ldloc_3) { index = 3; return true; }
+        if ((instr.OpCode == OpCodes.Ldloc_S || instr.OpCode == OpCodes.Ldloc) && instr.Operand is VariableDefinition vd)
+        {
+            index = vd.Index;
+            return true;
+        }
+
+        index = -1;
+        return false;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -389,13 +613,22 @@ internal static class EntityAndLightingFastPathPatch
         {
             MethodInfo? drawItems = typeof(Main).GetMethod(nameof(Main.DrawItems), AnyFlags, null, Type.EmptyTypes, null);
             MethodInfo? drawItem = typeof(Main).GetMethod("DrawItem", AnyFlags, null, new[] { typeof(Item), typeof(int) }, null);
-            if (drawItems is null || drawItem is null || HasExternalHooks(drawItems))
+            MethodInfo? fastItems = typeof(EntityAndLightingFastPathPatch).GetMethod(
+                nameof(TryFastDrawItems), AnyFlags, null, new[] { typeof(Main) }, null);
+            if (drawItems is null || drawItem is null || fastItems is null)
             {
                 return false;
             }
 
             _drawItem = (DrawItemDelegate)Delegate.CreateDelegate(typeof(DrawItemDelegate), drawItem);
-            created.Add(new Hook(drawItems, (MainNoArgHook)OnDrawItems, order));
+            GuardedHookResult res = IlConflictGuard.TryInstallFastPathILHook(
+                "EntityLight.DrawItemsFast", drawItems, fastItems, config: order);
+            if (res.Hook is null)
+            {
+                return false;
+            }
+
+            created.Add(res.Hook);
             return true;
         }
         catch (Exception ex)
@@ -405,8 +638,14 @@ internal static class EntityAndLightingFastPathPatch
         }
     }
 
-    private static void OnDrawItems(MainNoArgOrig orig, Main self)
+    private static bool TryFastDrawItems(Main self)
     {
+        DrawItemDelegate? drawItem = _drawItem;
+        if (drawItem is null)
+        {
+            return false;
+        }
+
         Vector2 screenPos = Main.screenPosition;
         float minX = screenPos.X - ItemCullPaddingPx;
         float minY = screenPos.Y - ItemCullPaddingPx;
@@ -414,7 +653,6 @@ internal static class EntityAndLightingFastPathPatch
         float maxY = screenPos.Y + Main.screenHeight + ItemCullPaddingPx;
 
         Item[] items = Main.item;
-        DrawItemDelegate drawItem = _drawItem!;
         for (int i = 0; i < 400; i++)
         {
             Item item = items[i];
@@ -433,6 +671,8 @@ internal static class EntityAndLightingFastPathPatch
 
             drawItem(self, item, i);
         }
+
+        return true;
     }
 
     // =========================================================================
@@ -507,13 +747,23 @@ internal static class EntityAndLightingFastPathPatch
         {
             MethodInfo? drawProjs = typeof(Main).GetMethod("DrawProjectiles", AnyFlags, null, Type.EmptyTypes, null);
             MethodInfo? drawProj = typeof(Main).GetMethod("DrawProj", AnyFlags, null, new[] { typeof(int) }, null);
-            if (drawProjs is null || drawProj is null || HasExternalHooks(drawProjs))
+            MethodInfo? fastProjs = typeof(EntityAndLightingFastPathPatch).GetMethod(
+                nameof(TryFastDrawProjectiles), AnyFlags, null, new[] { typeof(Main) }, null);
+            if (drawProjs is null || drawProj is null || fastProjs is null)
             {
                 return false;
             }
 
             _drawProj = (DrawProjDelegate)Delegate.CreateDelegate(typeof(DrawProjDelegate), drawProj);
-            created.Add(new Hook(drawProjs, (MainNoArgHook)OnDrawProjectiles, order));
+            // EndOfChain ILHook so mod On_Main.DrawProjectiles detours (e.g. Luminance PrimitivePixelationSystem) run cleanly.
+            GuardedHookResult res = IlConflictGuard.TryInstallFastPathILHook(
+                "EntityLight.DrawProjectilesFast", drawProjs, fastProjs, config: order);
+            if (res.Hook is null)
+            {
+                return false;
+            }
+
+            created.Add(res.Hook);
             return true;
         }
         catch (Exception ex)
@@ -523,8 +773,14 @@ internal static class EntityAndLightingFastPathPatch
         }
     }
 
-    private static void OnDrawProjectiles(MainNoArgOrig orig, Main self)
+    private static bool TryFastDrawProjectiles(Main self)
     {
+        DrawProjDelegate? drawProj = _drawProj;
+        if (drawProj is null)
+        {
+            return false;
+        }
+
         PlayerInput.SetZoom_MouseInWorld();
         Main.spriteBatch.Begin(
             SpriteSortMode.Deferred,
@@ -539,7 +795,6 @@ internal static class EntityAndLightingFastPathPatch
         Main.CurrentDrawnEntityShader = 0;
 
         Projectile[] projectiles = Main.projectile;
-        DrawProjDelegate drawProj = _drawProj!;
         bool ignoreErrors = Main.ignoreErrors;
         int shadedCount = 0;
 
@@ -592,6 +847,7 @@ internal static class EntityAndLightingFastPathPatch
         Main.CurrentDrawnEntityShader = 0;
         Main.spriteBatch.End();
         TimeLogger.DetailedDrawTime(20);
+        return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -625,6 +881,8 @@ internal static class EntityAndLightingFastPathPatch
     private static void ResetState()
     {
         _waveMaskGeneration = 0;
+        _dustVisualCullEnabled = false;
+        _firstFreeDustHint = 0;
         Array.Clear(_shadedDustShaders, 0, _shadedDustShaders.Length);
     }
 

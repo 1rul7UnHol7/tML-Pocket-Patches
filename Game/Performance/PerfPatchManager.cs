@@ -366,6 +366,11 @@ public static class PerfPatchManager
         {
             RegisterModHook(hook);
         }
+
+        foreach (IDisposable hook in LuminancePerfPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
     }
 
     internal static void RegisterModHook(IDisposable hook)

@@ -151,6 +151,60 @@ public static class IlConflictGuard
         }
     }
 
+    public static GuardedHookResult TryInstallFastPathILHook(
+        string patchName,
+        MethodBase? target,
+        MethodInfo fastPath,
+        DetourConfig? config = null)
+    {
+        ArgumentNullException.ThrowIfNull(fastPath);
+        if (!fastPath.IsStatic)
+        {
+            throw new ArgumentException("Fast-path replacement method must be static.", nameof(fastPath));
+        }
+
+        return TryInstallILHook(
+            patchName,
+            target,
+            il =>
+            {
+                if (target is not MethodInfo targetMethod || il.Instrs.Count == 0)
+                {
+                    return false;
+                }
+
+                int expectedArgs = targetMethod.GetParameters().Length + (targetMethod.IsStatic ? 0 : 1);
+                if (fastPath.GetParameters().Length != expectedArgs)
+                {
+                    return false;
+                }
+
+                bool isVoidFallback = targetMethod.ReturnType == typeof(void) && fastPath.ReturnType == typeof(bool);
+                bool isDirectReplace = targetMethod.ReturnType == fastPath.ReturnType;
+                if (!isVoidFallback && !isDirectReplace)
+                {
+                    return false;
+                }
+
+                Instruction originalFirst = il.Instrs[0];
+                var cursor = new ILCursor(il);
+                for (int i = 0; i < expectedArgs; i++)
+                {
+                    cursor.Emit(OpCodes.Ldarg, i);
+                }
+
+                cursor.Emit(OpCodes.Call, il.Import(fastPath));
+                if (isVoidFallback)
+                {
+                    cursor.Emit(OpCodes.Brfalse, originalFirst);
+                }
+
+                cursor.Emit(OpCodes.Ret);
+                return true;
+            },
+            config: config);
+    }
+
     public static bool HasExpectedPattern(ILContext il, params Func<Instruction, bool>[] sequentialPredicates)
     {
         ArgumentNullException.ThrowIfNull(il);

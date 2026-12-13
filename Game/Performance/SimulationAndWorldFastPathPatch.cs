@@ -43,11 +43,6 @@ internal static class SimulationAndWorldFastPathPatch
     private delegate void CombineNearbyOrig(Item self, int myItemIndex);
     private delegate void CombineNearbyHook(CombineNearbyOrig orig, Item self, int myItemIndex);
 
-    private delegate void ArmorApplyOrig(ArmorShaderData self, Entity? entity, DrawData? drawData);
-    private delegate void ArmorApplyHook(ArmorApplyOrig orig, ArmorShaderData self, Entity? entity, DrawData? drawData);
-    private delegate void ScreenApplyOrig(ScreenShaderData self);
-    private delegate void ScreenApplyHook(ScreenApplyOrig orig, ScreenShaderData self);
-
     private delegate void VoidOrig();
     private delegate void VoidHook(VoidOrig orig);
     private delegate void AskEatOrig(Vector2 worldPosition, int duration);
@@ -58,9 +53,6 @@ internal static class SimulationAndWorldFastPathPatch
 
     private delegate void PressurePlateOrig(Player player);
     private delegate void PressurePlateHook(PressurePlateOrig orig, Player player);
-
-    private delegate void MainNoArgOrig(Main self);
-    private delegate void MainNoArgHook(MainNoArgOrig orig, Main self);
 
     // ---- #43 ArmorShaderData & ScreenShaderData parameter caches ----
     private sealed class ArmorParamCache
@@ -291,7 +283,9 @@ internal static class SimulationAndWorldFastPathPatch
             Type armorType = typeof(ArmorShaderData);
             MethodInfo? armorApply = armorType.GetMethod(
                 nameof(ArmorShaderData.Apply), AnyFlags, null, new[] { typeof(Entity), typeof(DrawData?) }, null);
-            if (armorApply is not null && !HasExternalHooks(armorApply) &&
+            MethodInfo? armorFast = typeof(SimulationAndWorldFastPathPatch).GetMethod(
+                nameof(TryFastArmorShaderApply), AnyFlags, null, new[] { typeof(ArmorShaderData), typeof(Entity), typeof(DrawData?) }, null);
+            if (armorApply is not null && armorFast is not null &&
                 armorType.GetField("_uColor", AnyFlags) is not null &&
                 armorType.GetField("_uSecondaryColor", AnyFlags) is not null &&
                 armorType.GetField("_uSaturation", AnyFlags) is not null &&
@@ -299,14 +293,21 @@ internal static class SimulationAndWorldFastPathPatch
                 armorType.GetField("_uImage", AnyFlags) is not null &&
                 armorType.GetField("_uTargetPosition", AnyFlags) is not null)
             {
-                created.Add(new Hook(armorApply, (ArmorApplyHook)OnArmorShaderApply, order));
-                count++;
+                GuardedHookResult res = IlConflictGuard.TryInstallFastPathILHook(
+                    "SimWorld.ArmorShaderApplyFast", armorApply, armorFast, config: order);
+                if (res.Hook is not null)
+                {
+                    created.Add(res.Hook);
+                    count++;
+                }
             }
 
             Type screenType = typeof(ScreenShaderData);
             MethodInfo? screenApply = screenType.GetMethod(
                 nameof(ScreenShaderData.Apply), AnyFlags, null, Type.EmptyTypes, null);
-            if (screenApply is not null && !HasExternalHooks(screenApply) &&
+            MethodInfo? screenFast = typeof(SimulationAndWorldFastPathPatch).GetMethod(
+                nameof(TryFastScreenShaderApply), AnyFlags, null, new[] { typeof(ScreenShaderData) }, null);
+            if (screenApply is not null && screenFast is not null &&
                 screenType.GetField("_uColor", AnyFlags) is not null &&
                 screenType.GetField("_uSecondaryColor", AnyFlags) is not null &&
                 screenType.GetField("_uIntensity", AnyFlags) is not null &&
@@ -319,8 +320,13 @@ internal static class SimulationAndWorldFastPathPatch
                 screenType.GetField("_samplerStates", AnyFlags) is not null &&
                 screenType.GetField("_imageScales", AnyFlags) is not null)
             {
-                created.Add(new Hook(screenApply, (ScreenApplyHook)OnScreenShaderApply, order));
-                count++;
+                GuardedHookResult res = IlConflictGuard.TryInstallFastPathILHook(
+                    "SimWorld.ScreenShaderApplyFast", screenApply, screenFast, config: order);
+                if (res.Hook is not null)
+                {
+                    created.Add(res.Hook);
+                    count++;
+                }
             }
         }
         catch (Exception ex)
@@ -331,13 +337,12 @@ internal static class SimulationAndWorldFastPathPatch
         return count;
     }
 
-    private static void OnArmorShaderApply(ArmorApplyOrig orig, ArmorShaderData self, Entity? entity, DrawData? drawData)
+    private static bool TryFastArmorShaderApply(ArmorShaderData self, Entity? entity, DrawData? drawData)
     {
         Effect? shader = self.Shader;
         if (shader is null)
         {
-            orig(self, entity, drawData);
-            return;
+            return false;
         }
 
         ArmorParamCache p = ArmorParamCaches.GetValue(shader, static e => new ArmorParamCache(e));
@@ -391,15 +396,15 @@ internal static class SimulationAndWorldFastPathPatch
         }
 
         self.Apply();
+        return true;
     }
 
-    private static void OnScreenShaderApply(ScreenApplyOrig orig, ScreenShaderData self)
+    private static bool TryFastScreenShaderApply(ScreenShaderData self)
     {
         Effect? shader = self.Shader;
-        if (shader is null)
+        if (shader is null || _baseShaderDataApply is null)
         {
-            orig(self);
-            return;
+            return false;
         }
 
         ScreenParamCache p = ScreenParamCaches.GetValue(shader, static e => new ScreenParamCache(e));
@@ -461,7 +466,8 @@ internal static class SimulationAndWorldFastPathPatch
             }
         }
 
-        _baseShaderDataApply!(self);
+        _baseShaderDataApply(self);
+        return true;
     }
 
     // =========================================================================
@@ -747,12 +753,21 @@ internal static class SimulationAndWorldFastPathPatch
         try
         {
             MethodInfo? drawSurfaceBg = typeof(Main).GetMethod("DrawSurfaceBG", AnyFlags, null, Type.EmptyTypes, null);
-            if (drawSurfaceBg is null || HasExternalHooks(drawSurfaceBg))
+            MethodInfo? trySkip = typeof(SimulationAndWorldFastPathPatch).GetMethod(
+                nameof(TrySkipDrawSurfaceBG), AnyFlags, null, new[] { typeof(Main) }, null);
+            if (drawSurfaceBg is null || trySkip is null)
             {
                 return false;
             }
 
-            created.Add(new Hook(drawSurfaceBg, (MainNoArgHook)OnDrawSurfaceBG, order));
+            GuardedHookResult res = IlConflictGuard.TryInstallFastPathILHook(
+                "SimWorld.DrawSurfaceBgSkip", drawSurfaceBg, trySkip, config: order);
+            if (res.Hook is null)
+            {
+                return false;
+            }
+
+            created.Add(res.Hook);
             return true;
         }
         catch (Exception ex)
@@ -762,20 +777,13 @@ internal static class SimulationAndWorldFastPathPatch
         }
     }
 
-    private static void OnDrawSurfaceBG(MainNoArgOrig orig, Main self)
-    {
-        if (!Main.gameMenu &&
-            !Main.remixWorld &&
-            !WorldGen.remixWorldGen &&
-            Main.invasionType != 4 &&
-            Main.shimmerAlpha == 0f &&
-            (double)Main.screenPosition.Y > Main.worldSurface * 16.0 + 400.0)
-        {
-            return;
-        }
-
-        orig(self);
-    }
+    private static bool TrySkipDrawSurfaceBG(Main self) =>
+        !Main.gameMenu &&
+        !Main.remixWorld &&
+        !WorldGen.remixWorldGen &&
+        Main.invasionType != 4 &&
+        Main.shimmerAlpha == 0f &&
+        (double)Main.screenPosition.Y > Main.worldSurface * 16.0 + 400.0;
 
     // ---- Helpers & cleanup ------------------------------------------------------------------
 
