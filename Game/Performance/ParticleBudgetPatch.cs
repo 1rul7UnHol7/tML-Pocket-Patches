@@ -410,7 +410,7 @@ public static class ParticleBudgetPatch
             }
 
             if (particle is ABasicParticle basic &&
-                !IsPointWithinPaddedBounds(basic.LocalPosition, vLeft, vTop, vWidth, vHeight, _lowEndMargins ? LowEndDustCullMargin : DefaultDustCullMargin))
+                !IsPointWithinPaddedBounds(basic.LocalPosition + self.Settings.AnchorPosition, vLeft, vTop, vWidth, vHeight, _lowEndMargins ? LowEndDustCullMargin : DefaultDustCullMargin))
             {
                 continue;
             }

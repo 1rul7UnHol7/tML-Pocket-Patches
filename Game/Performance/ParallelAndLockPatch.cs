@@ -1008,7 +1008,7 @@ public static class ParallelAndLockPatch
             return true;
         }
 
-        if (proj.minion || proj.sentry || proj.bobber)
+        if (proj.minion || proj.sentry || proj.bobber || proj.hide)
         {
             return true;
         }
@@ -1231,7 +1231,7 @@ public static class ParallelAndLockPatch
 
             if (particle is ABasicParticle basic &&
                 !ParticleBudgetPatch.IsPointWithinPaddedBounds(
-                    basic.LocalPosition,
+                    basic.LocalPosition + self.Settings.AnchorPosition,
                     vLeft,
                     vTop,
                     vWidth,

@@ -79,12 +79,6 @@ internal static partial class EngineFastPathPatch
     private delegate void LiquidDrawNormalHook(LiquidDrawNormalOrig orig, LiquidRenderer self, SpriteBatch spriteBatch, Vector2 drawOffset, int waterStyle, float globalAlpha, bool isBackgroundDraw);
     private delegate void LiquidDrawShimmerOrig(LiquidRenderer self, SpriteBatch spriteBatch, Vector2 drawOffset, bool isBackgroundDraw);
     private delegate void LiquidDrawShimmerHook(LiquidDrawShimmerOrig orig, LiquidRenderer self, SpriteBatch spriteBatch, Vector2 drawOffset, bool isBackgroundDraw);
-    private delegate void TimeLoggerVoidOrig();
-    private delegate void TimeLoggerVoidHook(TimeLoggerVoidOrig orig);
-    private delegate void TimeLoggerIntOrig(int index);
-    private delegate void TimeLoggerIntHook(TimeLoggerIntOrig orig, int index);
-    private delegate void TimeLoggerIntDoubleOrig(int index, double timeElapsed);
-    private delegate void TimeLoggerIntDoubleHook(TimeLoggerIntDoubleOrig orig, int index, double timeElapsed);
 
     private readonly struct MapHeadCacheKey : IEquatable<MapHeadCacheKey>
     {
@@ -1261,43 +1255,60 @@ internal static partial class EngineFastPathPatch
         _getTimeLoggerCurrentlyLogging = EmitStaticBoolGetter(currentlyLogging);
         _getTimeLoggerStartNext = EmitStaticBoolGetter(startNext);
 
-        group.Add(new Hook(PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.NewDrawFrame)), (TimeLoggerVoidHook)OnTimeLoggerVoid, order));
-        group.Add(new Hook(PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.EndDrawFrame)), (TimeLoggerVoidHook)OnTimeLoggerVoid, order));
-        group.Add(new Hook(PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.DetailedDrawReset)), (TimeLoggerVoidHook)OnTimeLoggerVoid, order));
-        group.Add(new Hook(PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.DetailedDrawTime), typeof(int)), (TimeLoggerIntHook)OnTimeLoggerInt, order));
-        group.Add(new Hook(PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.DrawTime), typeof(int), typeof(double)), (TimeLoggerIntDoubleHook)OnTimeLoggerIntDouble, order));
-        group.Add(new Hook(PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.RenderTime), typeof(int), typeof(double)), (TimeLoggerIntDoubleHook)OnTimeLoggerIntDouble, order));
-        group.Add(new Hook(PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.LightingTime), typeof(int), typeof(double)), (TimeLoggerIntDoubleHook)OnTimeLoggerIntDouble, order));
+        // Install as EndOfChain ILHooks so every mod On_TimeLogger detour (including no-config
+        // hooks such as NoxusBoss DetailedDrawTime VFX) runs before our idle early-return, while
+        // vanilla TimeLogger's Stopwatch syscalls are still skipped when idle.
+        TryAddTimeLoggerIdleILHook(group, "TimeLogger.NewDrawFrameIdle", PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.NewDrawFrame)), order);
+        TryAddTimeLoggerIdleILHook(group, "TimeLogger.EndDrawFrameIdle", PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.EndDrawFrame)), order);
+        TryAddTimeLoggerIdleILHook(group, "TimeLogger.DetailedDrawResetIdle", PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.DetailedDrawReset)), order);
+        TryAddTimeLoggerIdleILHook(group, "TimeLogger.DetailedDrawTimeIdle", PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.DetailedDrawTime), typeof(int)), order);
+        TryAddTimeLoggerIdleILHook(group, "TimeLogger.DrawTimeIdle", PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.DrawTime), typeof(int), typeof(double)), order);
+        TryAddTimeLoggerIdleILHook(group, "TimeLogger.RenderTimeIdle", PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.RenderTime), typeof(int), typeof(double)), order);
+        TryAddTimeLoggerIdleILHook(group, "TimeLogger.LightingTimeIdle", PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.LightingTime), typeof(int), typeof(double)), order);
+    }
+
+    private static void TryAddTimeLoggerIdleILHook(
+        List<IDisposable> group,
+        string patchName,
+        MethodInfo target,
+        DetourConfig order)
+    {
+        GuardedHookResult res = IlConflictGuard.TryInstallILHook(
+            patchName,
+            target,
+            TryApplyTimeLoggerIdleSkip,
+            config: order);
+        if (res.Hook is not null)
+        {
+            group.Add(res.Hook);
+        }
+    }
+
+    private static bool TryApplyTimeLoggerIdleSkip(ILContext il)
+    {
+        if (il.Instrs.Count == 0)
+        {
+            return false;
+        }
+
+        MethodInfo? isNeeded = typeof(EngineFastPathPatch).GetMethod(nameof(IsTimeLoggerNeeded), AnyMember);
+        if (isNeeded is null)
+        {
+            return false;
+        }
+
+        Mono.Cecil.Cil.Instruction first = il.Instrs[0];
+        var cursor = new ILCursor(il);
+        cursor.Emit(CecilOpCodes.Call, il.Import(isNeeded));
+        cursor.Emit(CecilOpCodes.Brtrue, first);
+        cursor.Emit(CecilOpCodes.Ret);
+        return true;
     }
 
     private static bool IsTimeLoggerNeeded() =>
         Main.showFrameRate ||
         (_getTimeLoggerCurrentlyLogging is not null && _getTimeLoggerCurrentlyLogging()) ||
         (_getTimeLoggerStartNext is not null && _getTimeLoggerStartNext());
-
-    private static void OnTimeLoggerVoid(TimeLoggerVoidOrig orig)
-    {
-        if (IsTimeLoggerNeeded())
-        {
-            orig();
-        }
-    }
-
-    private static void OnTimeLoggerInt(TimeLoggerIntOrig orig, int index)
-    {
-        if (IsTimeLoggerNeeded())
-        {
-            orig(index);
-        }
-    }
-
-    private static void OnTimeLoggerIntDouble(TimeLoggerIntDoubleOrig orig, int index, double timeElapsed)
-    {
-        if (IsTimeLoggerNeeded())
-        {
-            orig(index, timeElapsed);
-        }
-    }
 
     private static void ResetTimeLoggerState()
     {

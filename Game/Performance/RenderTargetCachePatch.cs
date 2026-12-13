@@ -45,6 +45,10 @@ public static class RenderTargetCachePatch
     private static bool _bgCleanEmpty;
     private static bool _wallCleanEmpty;
     private static bool _blackCleanEmpty;
+    private static bool _allowWaterEmptySkip = true;
+    private static bool _allowBgEmptySkip = true;
+    private static bool _allowWallEmptySkip = true;
+    private static bool _allowBlackEmptySkip = true;
     private static LightMode _lastLightMode;
     private static bool _hasLastState;
     private static Vector2 _lastScreenPos;
@@ -79,6 +83,7 @@ public static class RenderTargetCachePatch
 
         _cadence = Math.Clamp(cadence, PerfConfig.MinRenderTargetCadence, PerfConfig.MaxRenderTargetCadence);
         ResetTransientState();
+        DetectExternalTargetDrawHooks();
 
         try
         {
@@ -123,7 +128,11 @@ public static class RenderTargetCachePatch
             int compositeSkips = InstallEmptyCompositeSkips(created, hookOrder);
             created.Insert(0, new StateResetDisposable());
 
-            Console.WriteLine($"[MobilePerfRenderTarget] Active: cadence={_cadence}, emptySkip=on, compositeSkip={compositeSkips}/2.");
+            Console.WriteLine(
+                $"[MobilePerfRenderTarget] Active: cadence={_cadence}, " +
+                $"emptySkip=(water:{(_allowWaterEmptySkip ? "on" : "mod")},bg:{(_allowBgEmptySkip ? "on" : "mod")}," +
+                $"wall:{(_allowWallEmptySkip ? "on" : "mod")},black:{(_allowBlackEmptySkip ? "on" : "mod")}), " +
+                $"compositeSkip={compositeSkips}/2.");
             return created;
         }
         catch
@@ -411,7 +420,7 @@ public static class RenderTargetCachePatch
 
     private static void OnRenderWater(MainNoArgOrig orig, Main main)
     {
-        if (IsForcedOrInactive())
+        if (!_allowWaterEmptySkip || IsForcedOrInactive())
         {
             _waterCleanEmpty = false;
             orig(main);
@@ -437,7 +446,7 @@ public static class RenderTargetCachePatch
 
     private static void OnRenderBackground(MainNoArgOrig orig, Main main)
     {
-        if (IsForcedOrInactive())
+        if (!_allowBgEmptySkip || IsForcedOrInactive())
         {
             _bgCleanEmpty = false;
             orig(main);
@@ -463,7 +472,7 @@ public static class RenderTargetCachePatch
 
     private static void OnRenderWalls(MainNoArgOrig orig, Main main)
     {
-        if (IsForcedOrInactive())
+        if (!_allowWallEmptySkip || IsForcedOrInactive())
         {
             _wallCleanEmpty = false;
             orig(main);
@@ -489,7 +498,7 @@ public static class RenderTargetCachePatch
 
     private static void OnRenderBlack(MainNoArgOrig orig, Main main)
     {
-        if (IsForcedOrInactive())
+        if (!_allowBlackEmptySkip || IsForcedOrInactive())
         {
             _blackCleanEmpty = false;
             orig(main);
@@ -660,9 +669,42 @@ public static class RenderTargetCachePatch
         ClearEmptyFlags();
     }
 
+    private static void DetectExternalTargetDrawHooks()
+    {
+        const BindingFlags any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        static bool Hooked(Type type, string name, params Type[] paramTypes)
+        {
+            MethodInfo? m = paramTypes.Length == 0
+                ? type.GetMethod(name, any, null, Type.EmptyTypes, null)
+                : type.GetMethod(name, any, null, paramTypes, null);
+            if (m is null) return false;
+            IlInspectionResult info = IlConflictGuard.Inspect(m);
+            return info.HasExternalDetours || info.HasExternalILHooks;
+        }
+
+        _allowWaterEmptySkip =
+            !Hooked(typeof(Main), "RenderWater") &&
+            !Hooked(typeof(Main), "DrawWaters", typeof(bool));
+        _allowBgEmptySkip =
+            !Hooked(typeof(Main), "RenderBackground") &&
+            !Hooked(typeof(Main), "DrawBackground") &&
+            !Hooked(typeof(Main), "DrawUnderworldBackground", typeof(bool)) &&
+            !Hooked(typeof(Main), "DrawBackgroundBlackFill");
+        _allowWallEmptySkip =
+            !Hooked(typeof(Main), "RenderWalls") &&
+            !Hooked(typeof(Terraria.GameContent.Drawing.WallDrawing), "DrawWalls");
+        _allowBlackEmptySkip =
+            !Hooked(typeof(Main), "RenderBlack") &&
+            !Hooked(typeof(Main), "DrawBlack", typeof(bool));
+    }
+
     private static void ResetState()
     {
         _cadence = 0;
+        _allowWaterEmptySkip = true;
+        _allowBgEmptySkip = true;
+        _allowWallEmptySkip = true;
+        _allowBlackEmptySkip = true;
         ResetTransientState();
     }
 

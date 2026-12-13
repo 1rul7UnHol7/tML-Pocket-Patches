@@ -47,10 +47,6 @@ public static class HotLoopPoolingPatch
     private delegate void DrawFpsHook(DrawFpsOrig orig, Main main);
     private delegate void DrawRainOrig(Main main);
     private delegate void DrawRainHook(DrawRainOrig orig, Main main);
-    private delegate void LightMapClearOrig(LightMap self);
-    private delegate void LightMapClearHook(LightMapClearOrig orig, LightMap self);
-    private delegate void BlurPassOrig(LightMap self);
-    private delegate void BlurPassHook(BlurPassOrig orig, LightMap self);
 
     private sealed class BlurPassWork
     {
@@ -211,15 +207,31 @@ public static class HotLoopPoolingPatch
 
             if (config.SimdLightBlur && TryEnsureLightMapAccessors())
             {
-                created.Add(new Hook(
-                    PerfPatchManager.Method(typeof(LightMap), nameof(LightMap.Clear)),
-                    (LightMapClearHook)OnLightMapClear,
-                    hookOrder));
-                created.Add(new Hook(
-                    PerfPatchManager.Method(typeof(LightMap), "BlurPass"),
-                    (BlurPassHook)OnLightMapBlurPass,
-                    hookOrder));
-                simdActive = true;
+                // Install as EndOfChain ILHooks so mod On_LightMap.BlurPass/Clear detours (e.g.
+                // NoxusBoss custom lighting) execute around our SIMD implementation instead of
+                // being bypassed by an outer detour.
+                MethodInfo lightClear = PerfPatchManager.Method(typeof(LightMap), nameof(LightMap.Clear));
+                GuardedHookResult clearRes = IlConflictGuard.TryInstallILHook(
+                    "HotLoopPooling.LightMapClearFast",
+                    lightClear,
+                    TryApplyLightMapClearFast,
+                    config: hookOrder);
+                if (clearRes.Hook is not null)
+                {
+                    created.Add(clearRes.Hook);
+                }
+
+                MethodInfo lightBlur = PerfPatchManager.Method(typeof(LightMap), "BlurPass");
+                GuardedHookResult blurRes = IlConflictGuard.TryInstallILHook(
+                    "HotLoopPooling.LightMapBlurPassSimd",
+                    lightBlur,
+                    TryApplyLightMapBlurPassSimd,
+                    config: hookOrder);
+                if (blurRes.Hook is not null)
+                {
+                    created.Add(blurRes.Hook);
+                    simdActive = true;
+                }
             }
 
             created.Insert(0, new StateResetDisposable());
@@ -961,21 +973,49 @@ public static class HotLoopPoolingPatch
             0f);
     }
 
-    private static void OnLightMapClear(LightMapClearOrig orig, LightMap self)
+    private static bool TryApplyLightMapClearFast(ILContext il) =>
+        TryEmitLightMapEarlyReturn(il, nameof(TryFastLightMapClear));
+
+    private static bool TryApplyLightMapBlurPassSimd(ILContext il) =>
+        TryEmitLightMapEarlyReturn(il, nameof(TrySimdLightMapBlurPass));
+
+    private static bool TryEmitLightMapEarlyReturn(ILContext il, string helperName)
+    {
+        if (il.Instrs.Count == 0)
+        {
+            return false;
+        }
+
+        MethodInfo? helper = typeof(HotLoopPoolingPatch).GetMethod(helperName, AnyFlags, null, new[] { typeof(LightMap) }, null);
+        if (helper is null)
+        {
+            return false;
+        }
+
+        Mono.Cecil.Cil.Instruction first = il.Instrs[0];
+        var cursor = new ILCursor(il);
+        cursor.Emit(CecilOpCodes.Ldarg_0);
+        cursor.Emit(CecilOpCodes.Call, il.Import(helper));
+        cursor.Emit(CecilOpCodes.Brfalse, first);
+        cursor.Emit(CecilOpCodes.Ret);
+        return true;
+    }
+
+    private static bool TryFastLightMapClear(LightMap self)
     {
         Vector3[]? colors = _getLightColors?.Invoke(self);
         LightMaskMode[]? mask = _getLightMask?.Invoke(self);
         if (colors is null || mask is null)
         {
-            orig(self);
-            return;
+            return false;
         }
 
         Array.Clear(colors, 0, colors.Length);
         Array.Clear(mask, 0, mask.Length);
+        return true;
     }
 
-    private static void OnLightMapBlurPass(BlurPassOrig orig, LightMap self)
+    private static bool TrySimdLightMapBlurPass(LightMap self)
     {
         Vector3[]? colors = _getLightColors?.Invoke(self);
         LightMaskMode[]? mask = _getLightMask?.Invoke(self);
@@ -988,8 +1028,7 @@ public static class HotLoopPoolingPatch
             pad < 0 || pad >= width || pad >= height ||
             width * height > colors.Length || colors.Length != mask.Length)
         {
-            orig(self);
-            return;
+            return false;
         }
 
         float air = self.LightDecayThroughAir;
@@ -1016,6 +1055,7 @@ public static class HotLoopPoolingPatch
         {
             ParallelAndLockPatch.For(0, width, BlurColumnsAction, work);
             ParallelAndLockPatch.For(0, height, BlurRowsAction, work);
+            return true;
         }
         finally
         {

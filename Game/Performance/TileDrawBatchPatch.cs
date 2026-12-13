@@ -309,6 +309,27 @@ public static class TileDrawBatchPatch
         }
     }
 
+    internal static void SetVertexDataDiscard4Arg(
+        VertexBuffer buffer,
+        VertexPositionColorTexture[] data,
+        int startIndex,
+        int elementCount,
+        SetDataOptions options)
+    {
+        if (buffer is DynamicVertexBuffer dynamicBuffer)
+        {
+            dynamicBuffer.SetData(
+                data,
+                startIndex,
+                elementCount,
+                options == SetDataOptions.None ? SetDataOptions.Discard : options);
+        }
+        else
+        {
+            buffer.SetData(data, startIndex, elementCount, options);
+        }
+    }
+
     internal static void SetIndexDataDiscard(
         IndexBuffer buffer,
         short[] data,
@@ -803,10 +824,24 @@ public static class TileDrawBatchPatch
     }
 
     internal static bool TryApplySortedVertexBufferDiscard(ILContext il) =>
-        TryReplaceBufferSetData3Arg(
+        TryReplaceBufferSetData(
             il,
             expectedTypeName: typeof(VertexBuffer).FullName!,
             altTypeName: typeof(DynamicVertexBuffer).FullName!,
+            expectedArgCount: 4,
+            replacement: PerfPatchManager.Method(
+                typeof(TileDrawBatchPatch),
+                nameof(SetVertexDataDiscard4Arg),
+                typeof(VertexBuffer),
+                typeof(VertexPositionColorTexture[]),
+                typeof(int),
+                typeof(int),
+                typeof(SetDataOptions))) ||
+        TryReplaceBufferSetData(
+            il,
+            expectedTypeName: typeof(VertexBuffer).FullName!,
+            altTypeName: typeof(DynamicVertexBuffer).FullName!,
+            expectedArgCount: 3,
             replacement: PerfPatchManager.Method(
                 typeof(TileDrawBatchPatch),
                 nameof(SetVertexDataDiscard),
@@ -816,10 +851,11 @@ public static class TileDrawBatchPatch
                 typeof(int)));
 
     internal static bool TryApplySortedIndexBufferDiscard(ILContext il) =>
-        TryReplaceBufferSetData3Arg(
+        TryReplaceBufferSetData(
             il,
             expectedTypeName: typeof(IndexBuffer).FullName!,
             altTypeName: typeof(DynamicIndexBuffer).FullName!,
+            expectedArgCount: 3,
             replacement: PerfPatchManager.Method(
                 typeof(TileDrawBatchPatch),
                 nameof(SetIndexDataDiscard),
@@ -828,10 +864,11 @@ public static class TileDrawBatchPatch
                 typeof(int),
                 typeof(int)));
 
-    private static bool TryReplaceBufferSetData3Arg(
+    private static bool TryReplaceBufferSetData(
         ILContext il,
         string expectedTypeName,
         string altTypeName,
+        int expectedArgCount,
         MethodInfo replacement)
     {
         var cursor = new ILCursor(il);
@@ -840,7 +877,7 @@ public static class TileDrawBatchPatch
                 instr => instr.OpCode == CecilOpCodes.Callvirt &&
                     instr.Operand is MethodReference mr &&
                     string.Equals(mr.Name, "SetData", StringComparison.Ordinal) &&
-                    mr.Parameters.Count == 3 &&
+                    mr.Parameters.Count == expectedArgCount &&
                     mr.DeclaringType is not null &&
                     (string.Equals(mr.DeclaringType.FullName, expectedTypeName, StringComparison.Ordinal) ||
                      string.Equals(mr.DeclaringType.FullName, altTypeName, StringComparison.Ordinal))))

@@ -51,7 +51,6 @@ internal static class GpuBandwidthFastPathPatch
 
     private delegate void DeviceResetOrig(GraphicsDevice self, PresentationParameters pp, GraphicsAdapter adapter);
     private delegate void DeviceResetHook(DeviceResetOrig orig, GraphicsDevice self, PresentationParameters pp, GraphicsAdapter adapter);
-    private delegate void DeviceNoArgOrig(GraphicsDevice self);
 
     // ---- #19 Main.DrawToMap state ----
     private static bool _hasPendingMapBounds;
@@ -92,15 +91,12 @@ internal static class GpuBandwidthFastPathPatch
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "renderTargetCount")]
     private static extern ref int DeviceRenderTargetCountRef(GraphicsDevice dev);
 
-    private static DeviceNoArgOrig? _origApplyState;
     private static GraphicsDevice? _lastRasterDevice;
     private static RasterizerState? _lastRasterState;
     private static CullMode _lastCullMode;
     private static FillMode _lastFillMode;
     private static bool _lastScissor;
     private static bool _lastMsaa;
-    private static float _lastDepthBias;
-    private static float _lastSlopeBias;
     private static bool _lastRtBound;
 
     // ---- #25 TileBatch identity index cache ----
@@ -133,7 +129,7 @@ internal static class GpuBandwidthFastPathPatch
             Console.WriteLine(
                 $"[MobilePerfGpuBw] Active: mapCoalesce={(mapOk ? "on" : "off")}, " +
                 $"filterBypass={(filterOk ? "on" : "off")}, " +
-                $"gdState={gdHooks}/3, tileSortSkip={(tbSortOk ? "on" : "off")}.");
+                $"gdState={gdHooks}/2, tileSortSkip={(tbSortOk ? "on" : "off")}.");
         }
 
         return created;
@@ -277,8 +273,14 @@ internal static class GpuBandwidthFastPathPatch
             MethodInfo? canCapture = fm.GetMethod(nameof(FilterManager.CanCapture), AnyFlags, null, Type.EmptyTypes, null);
             MethodInfo? beginCapture = fm.GetMethod(
                 nameof(FilterManager.BeginCapture), AnyFlags, null, new[] { typeof(RenderTarget2D), typeof(Color) }, null);
-            if (canCapture is null || beginCapture is null ||
-                HasExternalHooks(canCapture) || HasExternalHooks(beginCapture))
+            MethodInfo? endCapture = fm.GetMethod(
+                nameof(FilterManager.EndCapture),
+                AnyFlags,
+                null,
+                new[] { typeof(RenderTarget2D), typeof(RenderTarget2D), typeof(RenderTarget2D), typeof(Color) },
+                null);
+            if (canCapture is null || beginCapture is null || endCapture is null ||
+                HasExternalHooks(canCapture) || HasExternalHooks(beginCapture) || HasExternalHooks(endCapture))
             {
                 return false;
             }
@@ -319,6 +321,11 @@ internal static class GpuBandwidthFastPathPatch
         for (LinkedListNode<Filter>? node = filters.First; node is not null; node = node.Next)
         {
             Filter f = node.Value;
+            if (f.GetType() != typeof(Filter))
+            {
+                return true;
+            }
+
             if (f.Priority >= threshold)
             {
                 seen++;
@@ -372,57 +379,28 @@ internal static class GpuBandwidthFastPathPatch
 
             if (applyState is not null && fieldsOk)
             {
-                _origApplyState = (DeviceNoArgOrig)Delegate.CreateDelegate(typeof(DeviceNoArgOrig), applyState);
-
-                MethodInfo? drawIndexed = gdType.GetMethod(
-                    nameof(GraphicsDevice.DrawIndexedPrimitives),
-                    AnyFlags,
-                    null,
-                    new[] { typeof(PrimitiveType), typeof(int), typeof(int), typeof(int), typeof(int), typeof(int) },
-                    null);
-                if (drawIndexed is not null)
+                // Patch GraphicsDevice.ApplyState itself so ALL 9 draw paths (including generic
+                // DrawUserPrimitives<T> / DrawUserIndexedPrimitives<T>) stay synchronized and accelerated.
+                GuardedHookResult applyRes = IlConflictGuard.TryInstallILHook(
+                    "GraphicsDevice.ApplyStateFast",
+                    applyState,
+                    TryPatchApplyStateEntry,
+                    config: order);
+                if (applyRes.Hook is not null)
                 {
-                    GuardedHookResult res = IlConflictGuard.TryInstallILHook(
-                        "GraphicsDevice.DrawIndexedFastApplyState",
-                        drawIndexed,
-                        TryPatchApplyStateCalls,
-                        config: order);
-                    if (res.Hook is not null)
+                    created.Add(applyRes.Hook);
+                    count++;
+
+                    MethodInfo? resetMethod = gdType.GetMethod(
+                        nameof(GraphicsDevice.Reset),
+                        AnyFlags,
+                        null,
+                        new[] { typeof(PresentationParameters), typeof(GraphicsAdapter) },
+                        null);
+                    if (resetMethod is not null)
                     {
-                        created.Add(res.Hook);
-                        count++;
+                        created.Add(new Hook(resetMethod, (DeviceResetHook)OnDeviceReset, order));
                     }
-                }
-
-                MethodInfo? drawPrims = gdType.GetMethod(
-                    nameof(GraphicsDevice.DrawPrimitives),
-                    AnyFlags,
-                    null,
-                    new[] { typeof(PrimitiveType), typeof(int), typeof(int) },
-                    null);
-                if (drawPrims is not null)
-                {
-                    GuardedHookResult res = IlConflictGuard.TryInstallILHook(
-                        "GraphicsDevice.DrawPrimsFastApplyState",
-                        drawPrims,
-                        TryPatchApplyStateCalls,
-                        config: order);
-                    if (res.Hook is not null)
-                    {
-                        created.Add(res.Hook);
-                        count++;
-                    }
-                }
-
-                MethodInfo? resetMethod = gdType.GetMethod(
-                    nameof(GraphicsDevice.Reset),
-                    AnyFlags,
-                    null,
-                    new[] { typeof(PresentationParameters), typeof(GraphicsAdapter) },
-                    null);
-                if (resetMethod is not null)
-                {
-                    created.Add(new Hook(resetMethod, (DeviceResetHook)OnDeviceReset, order));
                 }
             }
 
@@ -458,30 +436,58 @@ internal static class GpuBandwidthFastPathPatch
         orig(self, pp, adapter);
     }
 
-    private static bool TryPatchApplyStateCalls(ILContext il)
+    private static bool TryPatchApplyStateEntry(ILContext il)
     {
-        MethodInfo? fastApply = typeof(GpuBandwidthFastPathPatch).GetMethod(nameof(FastApplyState), AnyFlags);
-        if (fastApply is null) return false;
-
-        int replaced = 0;
-        var cursor = new ILCursor(il);
-        while (cursor.TryGotoNext(MoveType.Before, i =>
-            (i.OpCode == CecilOpCodes.Call || i.OpCode == CecilOpCodes.Callvirt) &&
-            i.Operand is MethodReference mr &&
-            mr.Name == "ApplyState" &&
-            mr.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.GraphicsDevice"))
+        MethodInfo? trySkip = typeof(GpuBandwidthFastPathPatch).GetMethod(nameof(TryFastSkipApplyState), AnyFlags);
+        MethodInfo? recordApplied = typeof(GpuBandwidthFastPathPatch).GetMethod(nameof(RecordAppliedRasterizerState), AnyFlags);
+        if (trySkip is null || recordApplied is null || il.Instrs.Count == 0)
         {
-            cursor.Next.OpCode = CecilOpCodes.Call;
-            cursor.Next.Operand = il.Import(fastApply);
-            cursor.Index++;
-            replaced++;
+            return false;
         }
 
-        return replaced > 0;
+        var rets = new List<Instruction>(2);
+        for (int i = 0; i < il.Instrs.Count; i++)
+        {
+            if (il.Instrs[i].OpCode == CecilOpCodes.Ret)
+            {
+                rets.Add(il.Instrs[i]);
+            }
+        }
+
+        if (rets.Count == 0)
+        {
+            return false;
+        }
+
+        MethodReference trySkipRef = il.Import(trySkip);
+        MethodReference recordRef = il.Import(recordApplied);
+        Instruction originalFirst = il.Instrs[0];
+
+        // Mutate each original `ret` in-place to `ldarg.0` so incoming branch targets still hit RecordAppliedRasterizerState.
+        for (int i = 0; i < rets.Count; i++)
+        {
+            Instruction retInstr = rets[i];
+            int idx = il.Instrs.IndexOf(retInstr);
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            retInstr.OpCode = CecilOpCodes.Ldarg_0;
+            retInstr.Operand = null;
+            il.Instrs.Insert(idx + 1, Instruction.Create(CecilOpCodes.Call, recordRef));
+            il.Instrs.Insert(idx + 2, Instruction.Create(CecilOpCodes.Ret));
+        }
+
+        il.Instrs.Insert(0, Instruction.Create(CecilOpCodes.Ldarg_0));
+        il.Instrs.Insert(1, Instruction.Create(CecilOpCodes.Call, trySkipRef));
+        il.Instrs.Insert(2, Instruction.Create(CecilOpCodes.Brfalse, originalFirst));
+        il.Instrs.Insert(3, Instruction.Create(CecilOpCodes.Ret));
+        return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void FastApplyState(GraphicsDevice dev)
+    private static bool TryFastSkipApplyState(GraphicsDevice dev)
     {
         if (ReferenceEquals(DeviceCurrentBlendRef(dev), DeviceNextBlendRef(dev)) &&
             ReferenceEquals(DeviceCurrentDepthRef(dev), DeviceNextDepthRef(dev)))
@@ -496,8 +502,8 @@ internal static class GpuBandwidthFastPathPatch
                 rs.FillMode == _lastFillMode &&
                 rs.ScissorTestEnable == _lastScissor &&
                 rs.MultiSampleAntiAlias == _lastMsaa &&
-                rs.DepthBias == _lastDepthBias &&
-                rs.SlopeScaleDepthBias == _lastSlopeBias)
+                rs.DepthBias == 0f &&
+                rs.SlopeScaleDepthBias == 0f)
             {
                 bool[] modS = DeviceModifiedSamplersRef(dev);
                 bool[] modV = DeviceModifiedVertexSamplersRef(dev);
@@ -509,16 +515,22 @@ internal static class GpuBandwidthFastPathPatch
                     uint vDirty = Unsafe.As<bool, uint>(ref modV[0]);
                     if ((sDirty | vDirty) == 0UL)
                     {
-                        return;
+                        return true;
                     }
                 }
             }
         }
 
-        _origApplyState!(dev);
+        _lastRasterDevice = null;
+        _lastRasterState = null;
+        return false;
+    }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void RecordAppliedRasterizerState(GraphicsDevice dev)
+    {
         RasterizerState? applied = dev.RasterizerState;
-        if (applied is not null)
+        if (applied is not null && applied.DepthBias == 0f && applied.SlopeScaleDepthBias == 0f)
         {
             _lastRasterDevice = dev;
             _lastRasterState = applied;
@@ -527,8 +539,6 @@ internal static class GpuBandwidthFastPathPatch
             _lastFillMode = applied.FillMode;
             _lastScissor = applied.ScissorTestEnable;
             _lastMsaa = applied.MultiSampleAntiAlias;
-            _lastDepthBias = applied.DepthBias;
-            _lastSlopeBias = applied.SlopeScaleDepthBias;
         }
         else
         {
