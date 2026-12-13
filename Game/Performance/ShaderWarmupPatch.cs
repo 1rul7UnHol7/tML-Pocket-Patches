@@ -137,7 +137,8 @@ internal static class ShaderWarmupPatch
         // Never delay gameplay once the player leaves the title menu.
         if (!Main.gameMenu)
         {
-            FinishWarmup(writeStamp: _warmedPasses > 0, reason: "entered-world");
+            // Only write the stamp if the queue actually finished; entering a world early should resume warming next launch.
+            FinishWarmup(writeStamp: PendingEffects.Count == 0 && _warmedPasses > 0, reason: "entered-world");
             return;
         }
 
@@ -540,7 +541,7 @@ internal static class ShaderWarmupPatch
     private static string ComputeEnvironmentStamp()
     {
         var sb = new StringBuilder(256);
-        sb.Append("v3|");
+        sb.Append("v4|");
         sb.Append(Environment.GetEnvironmentVariable("TML_LAUNCHER_VERSION") ?? string.Empty).Append('|');
         sb.Append(Environment.GetEnvironmentVariable("FNA3D_FORCE_DRIVER") ?? string.Empty).Append('|');
         sb.Append(Environment.GetEnvironmentVariable("FNA3D_OPENGL_DRIVER") ?? string.Empty).Append('|');
@@ -569,12 +570,71 @@ internal static class ShaderWarmupPatch
         return Convert.ToHexString(hash);
     }
 
+    private static bool HasWarmVulkanPipelineCache()
+    {
+        const long minWarmCacheBytes = 512L * 1024L;
+        const uint expectedMagic = 0x43504B56u; // "VKPC"
+        const uint minFormatVersion = 2u;
+        try
+        {
+            string? explicitPath = Environment.GetEnvironmentVariable("TML_VULKAN_PIPELINE_CACHE");
+            if (!string.IsNullOrEmpty(explicitPath))
+            {
+                return IsWarmVulkanCacheFile(explicitPath, minWarmCacheBytes, expectedMagic, minFormatVersion);
+            }
+            string? cacheDir = Environment.GetEnvironmentVariable("TML_ANDROID_CACHE");
+            if (string.IsNullOrEmpty(cacheDir) || !Directory.Exists(cacheDir))
+            {
+                return false;
+            }
+            foreach (string file in Directory.EnumerateFiles(cacheDir, "vk_pipeline_*.bin"))
+            {
+                if (IsWarmVulkanCacheFile(file, minWarmCacheBytes, expectedMagic, minFormatVersion))
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            // Fall through to re-warm if cache directory cannot be inspected.
+        }
+        return false;
+    }
+
+    private static bool IsWarmVulkanCacheFile(string path, long minBytes, uint expectedMagic, uint minVersion)
+    {
+        var info = new FileInfo(path);
+        if (!info.Exists || info.Length < minBytes)
+        {
+            return false;
+        }
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        Span<byte> header = stackalloc byte[8];
+        if (fs.Read(header) < 8)
+        {
+            return false;
+        }
+        uint magic = BitConverter.ToUInt32(header.Slice(0, 4));
+        uint version = BitConverter.ToUInt32(header.Slice(4, 4));
+        return magic == expectedMagic && version >= minVersion;
+    }
+
     private static bool StampMatches(string path, string expected)
     {
         try
         {
-            return File.Exists(path) &&
-                string.Equals(File.ReadAllText(path).Trim(), expected, StringComparison.OrdinalIgnoreCase);
+            if (!File.Exists(path) ||
+                !string.Equals(File.ReadAllText(path).Trim(), expected, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            if (IsVulkanBackend() && !HasWarmVulkanPipelineCache())
+            {
+                Console.WriteLine("[MobilePerfShaderWarmup] Vulkan pipeline cache missing/cold; re-warming shaders.");
+                return false;
+            }
+            return true;
         }
         catch
         {
