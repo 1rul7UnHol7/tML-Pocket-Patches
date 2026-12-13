@@ -51,6 +51,12 @@ public static class RenderTargetCachePatch
     private static bool _cachedShimmerActive;
     private static ViewportScan _cachedScan;
 
+    /// <summary>
+    /// Set by <c>SectionsAheadPatch</c> while pre-framing offscreen sections so offscreen
+    /// <c>WorldGen.SquareTileFrame</c>/<c>SquareWallFrame</c> calls do not mark the visible viewport dirty.
+    /// </summary>
+    internal static volatile bool SuppressOffscreenFrameDirty;
+
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
@@ -371,8 +377,11 @@ public static class RenderTargetCachePatch
 
     private static void OnSquareFrame(SquareFrameOrig orig, int i, int j, bool resetFrame)
     {
-        _worldDirty = true;
-        _hasTileRectCache = false;
+        if (!SuppressOffscreenFrameDirty)
+        {
+            _worldDirty = true;
+            _hasTileRectCache = false;
+        }
         orig(i, j, resetFrame);
     }
 
@@ -505,6 +514,7 @@ public static class RenderTargetCachePatch
         _lastLightMode = default;
         _lastScanFrameId = -1;
         _hasTileRectCache = false;
+        SuppressOffscreenFrameDirty = false;
         ClearEmptyFlags();
     }
 

@@ -1031,9 +1031,9 @@ public static class TileDrawBatchPatch
             return false;
         }
 
-        _getTileBatchGraphicsDevice = CreateInstanceFieldGetter<TileBatch, GraphicsDevice>(graphicsDeviceField);
-        _getDeviceVertexBufferBindings = CreateInstanceFieldGetter<GraphicsDevice, VertexBufferBinding[]?>(bindingsField);
-        _getDeviceVertexBufferCount = CreateInstanceFieldGetter<GraphicsDevice, int>(countField);
+        _getTileBatchGraphicsDevice = HotLoopPoolingPatch.CreateInstanceFieldGetter<TileBatch, GraphicsDevice>(graphicsDeviceField);
+        _getDeviceVertexBufferBindings = HotLoopPoolingPatch.CreateInstanceFieldGetter<GraphicsDevice, VertexBufferBinding[]?>(bindingsField);
+        _getDeviceVertexBufferCount = HotLoopPoolingPatch.CreateInstanceFieldGetter<GraphicsDevice, int>(countField);
 
         return _getTileBatchGraphicsDevice is not null &&
             _getDeviceVertexBufferBindings is not null &&
@@ -1058,34 +1058,12 @@ public static class TileDrawBatchPatch
             return false;
         }
 
-        _getHatRackPositions = CreateInstanceFieldGetter<TileDrawing, Dictionary<Point, int>>(hatRackField);
-        _getDisplayDollPositions = CreateInstanceFieldGetter<TileDrawing, Dictionary<Point, int>>(displayDollField);
-        _getSpecialsCount = CreateInstanceFieldGetter<TileDrawing, int[]>(specialsCountField);
+        _getHatRackPositions = HotLoopPoolingPatch.CreateInstanceFieldGetter<TileDrawing, Dictionary<Point, int>>(hatRackField);
+        _getDisplayDollPositions = HotLoopPoolingPatch.CreateInstanceFieldGetter<TileDrawing, Dictionary<Point, int>>(displayDollField);
+        _getSpecialsCount = HotLoopPoolingPatch.CreateInstanceFieldGetter<TileDrawing, int[]>(specialsCountField);
         return _getHatRackPositions is not null &&
             _getDisplayDollPositions is not null &&
             _getSpecialsCount is not null;
-    }
-
-    private static Func<TOwner, TField>? CreateInstanceFieldGetter<TOwner, TField>(FieldInfo field)
-    {
-        try
-        {
-            var dm = new DynamicMethod(
-                $"GetField_{typeof(TOwner).Name}_{field.Name}",
-                typeof(TField),
-                new[] { typeof(TOwner) },
-                typeof(TOwner),
-                skipVisibility: true);
-            ILGenerator il = dm.GetILGenerator();
-            il.Emit(EmitOpCodes.Ldarg_0);
-            il.Emit(EmitOpCodes.Ldfld, field);
-            il.Emit(EmitOpCodes.Ret);
-            return dm.CreateDelegate<Func<TOwner, TField>>();
-        }
-        catch
-        {
-            return null;
-        }
     }
 
     private static void ResetState()

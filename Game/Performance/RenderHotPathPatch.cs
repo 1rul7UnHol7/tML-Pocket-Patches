@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
@@ -72,6 +73,12 @@ internal static class RenderHotPathPatch
     private delegate void FontInternalDrawHook(
         FontInternalDrawOrig orig, DynamicSpriteFont self, string text, SpriteBatch spriteBatch, Vector2 startPosition, Color color,
         float rotation, Vector2 origin, ref Vector2 scale, SpriteEffects spriteEffects, float depth);
+    private delegate void PushSpriteFn(
+        SpriteBatch batch, Texture2D texture,
+        float sourceX, float sourceY, float sourceW, float sourceH,
+        float destinationX, float destinationY, float destinationW, float destinationH,
+        Color color, float originX, float originY,
+        float rotationSin, float rotationCos, float depth, byte effects);
 
     // ---- W1.4: TileBatch delegates ----
     private delegate void TileBatchInternalDrawOrig(
@@ -93,11 +100,29 @@ internal static class RenderHotPathPatch
     private delegate Texture2D TileGetTexOrig(TileDrawing self, Tile tile, int tileX, int tileY);
     private delegate Texture2D TileGetTexHook(TileGetTexOrig orig, TileDrawing self, Tile tile, int tileX, int tileY);
 
-    private sealed class AsciiFontCache
+    private struct CachedGlyph
     {
-        public readonly DynamicSpriteFont.SpriteCharacterData[] Glyphs = new DynamicSpriteFont.SpriteCharacterData[128];
-        public readonly bool[] HasGlyph = new bool[128];
-        public int Count = -1;
+        public Texture2D? Texture;
+        public Rectangle Rect;
+        public Rectangle Padding;
+        public Vector3 Kerning;
+        public float SourceX;
+        public float SourceY;
+        public float SourceW;
+        public float SourceH;
+        public float Width;
+        public float Height;
+    }
+
+    private sealed class FontGlyphTable
+    {
+        public Dictionary<char, DynamicSpriteFont.SpriteCharacterData>? Source;
+        public int Version;
+        public Dictionary<char, DynamicSpriteFont.SpriteCharacterData>? FallbackSource;
+        public int FallbackVersion;
+        public int Generation;
+        public readonly CachedGlyph[]?[] Pages = new CachedGlyph[256][];
+        public CachedGlyph Default;
     }
 
     private sealed class ShaderPassCache
@@ -108,7 +133,26 @@ internal static class RenderHotPathPatch
         public EffectPass? Pass;
     }
 
-    private static readonly ConditionalWeakTable<DynamicSpriteFont, AsciiFontCache> FontCaches = new();
+    private const int MeasureMemoSize = 1024;
+    private static readonly ConditionalWeakTable<DynamicSpriteFont, FontGlyphTable> FontTables = new();
+    private static readonly string?[] MemoText = new string?[MeasureMemoSize];
+    private static readonly DynamicSpriteFont?[] MemoFont = new DynamicSpriteFont?[MeasureMemoSize];
+    private static readonly int[] MemoGeneration = new int[MeasureMemoSize];
+    private static readonly Vector2[] MemoSize = new Vector2[MeasureMemoSize];
+    private static DynamicSpriteFont? _lastFont;
+    private static FontGlyphTable? _lastFontTable;
+    private static int _fontGenerations;
+    private static PushSpriteFn? _pushSprite;
+    private static Func<SpriteBatch, bool>? _spriteBatchBegun;
+    private static Func<Dictionary<char, DynamicSpriteFont.SpriteCharacterData>, int>? _dictVersionOf;
+    private static float _machineEpsilon = 1.1920929E-07f;
+    private static MethodBase? _fontGetCharDataMethod;
+    private static MethodBase? _spriteBatchDrawMethod;
+    private static MethodBase? _spriteBatchPushMethod;
+    private static volatile bool _fontCharDataBlocked;
+    private static volatile bool _fontPushBlocked;
+    private static bool _fontDetourEventsWired;
+
     private static readonly ConditionalWeakTable<EffectParameterCollection, Dictionary<string, EffectParameter>> ParamMaps = new();
     private static readonly ConditionalWeakTable<ShaderData, ShaderPassCache> PassCaches = new();
 
@@ -438,7 +482,8 @@ internal static class RenderHotPathPatch
     }
 
     // =========================================================================
-    // W1.3: DynamicSpriteFont 128-entry ASCII lookup & unrotated fast path
+    // W1.3: DynamicSpriteFont 256-page full-BMP glyph cache, MeasureString memo,
+    //       and direct SpriteBatch.PushSprite fast path (ItemStackFontFallback-aware)
     // =========================================================================
 
     private static int InstallDynamicSpriteFontFastPaths(List<IDisposable> created, DetourConfig order)
@@ -446,6 +491,58 @@ internal static class RenderHotPathPatch
         int count = 0;
         try
         {
+            _fontGetCharDataMethod = typeof(DynamicSpriteFont).GetMethod("GetCharacterData", AnyFlags);
+            if (_fontGetCharDataMethod is not null && HasExternalHooks(_fontGetCharDataMethod))
+            {
+                return 0;
+            }
+
+            _spriteBatchDrawMethod = typeof(SpriteBatch).GetMethod(
+                nameof(SpriteBatch.Draw),
+                new[]
+                {
+                    typeof(Texture2D), typeof(Vector2), typeof(Rectangle?), typeof(Color),
+                    typeof(float), typeof(Vector2), typeof(Vector2), typeof(SpriteEffects), typeof(float),
+                });
+            MethodInfo? pushInfo = typeof(SpriteBatch).GetMethod("PushSprite", AnyFlags);
+            _spriteBatchPushMethod = pushInfo;
+            FieldInfo? beginField = typeof(SpriteBatch).GetField("beginCalled", AnyFlags);
+
+            _pushSprite = null;
+            _spriteBatchBegun = null;
+            if (pushInfo is not null && beginField?.FieldType == typeof(bool))
+            {
+                try
+                {
+                    _pushSprite = (PushSpriteFn)Delegate.CreateDelegate(typeof(PushSpriteFn), null, pushInfo);
+                    ParameterExpression sbParam = Expression.Parameter(typeof(SpriteBatch));
+                    _spriteBatchBegun = Expression.Lambda<Func<SpriteBatch, bool>>(
+                        Expression.Field(sbParam, beginField), sbParam).Compile();
+                }
+                catch
+                {
+                    _pushSprite = null;
+                    _spriteBatchBegun = null;
+                }
+            }
+
+            if (_dictVersionOf is null)
+            {
+                FieldInfo? versionField = typeof(Dictionary<char, DynamicSpriteFont.SpriteCharacterData>)
+                    .GetField("_version", BindingFlags.Instance | BindingFlags.NonPublic);
+                if (versionField?.FieldType == typeof(int))
+                {
+                    ParameterExpression dictParam = Expression.Parameter(typeof(Dictionary<char, DynamicSpriteFont.SpriteCharacterData>));
+                    _dictVersionOf = Expression.Lambda<Func<Dictionary<char, DynamicSpriteFont.SpriteCharacterData>, int>>(
+                        Expression.Field(dictParam, versionField), dictParam).Compile();
+                }
+            }
+
+            if (typeof(MathHelper).GetField("MachineEpsilonFloat", AnyFlags)?.GetValue(null) is float eps && eps > 0f)
+            {
+                _machineEpsilon = eps;
+            }
+
             MethodInfo? measure = typeof(DynamicSpriteFont).GetMethod(
                 nameof(DynamicSpriteFont.MeasureString), AnyFlags, null, new[] { typeof(string) }, null);
             if (measure is not null && !HasExternalHooks(measure))
@@ -467,6 +564,21 @@ internal static class RenderHotPathPatch
                 created.Add(new Hook(internalDraw, (FontInternalDrawHook)OnFontInternalDraw, order));
                 count++;
             }
+
+            if (count > 0)
+            {
+                RecheckFontHooks();
+                if (!_fontDetourEventsWired)
+                {
+                    DetourManager.DetourApplied += OnFontDetourChanged;
+                    DetourManager.DetourUndone += OnFontDetourChanged;
+                    DetourManager.ILHookApplied += OnFontIlHookChanged;
+                    DetourManager.ILHookUndone += OnFontIlHookChanged;
+                    _fontDetourEventsWired = true;
+                }
+
+                created.Add(new PerfFixes.AssetMemoryPatch.CallbackDisposable(CleanupFontCache));
+            }
         }
         catch (Exception ex)
         {
@@ -476,61 +588,217 @@ internal static class RenderHotPathPatch
         return count;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static AsciiFontCache GetOrBuildAsciiCache(DynamicSpriteFont font)
+    private static void OnFontDetourChanged(DetourInfo _) => RecheckFontHooks();
+    private static void OnFontIlHookChanged(ILHookInfo _) => RecheckFontHooks();
+
+    private static void RecheckFontHooks()
     {
-        AsciiFontCache cache = FontCaches.GetOrCreateValue(font);
-        Dictionary<char, DynamicSpriteFont.SpriteCharacterData> dict = font.SpriteCharacters;
-        int dictCount = dict.Count;
-        if (Volatile.Read(ref cache.Count) != dictCount)
-        {
-            RebuildAsciiCache(cache, dict, dictCount);
-        }
-        return cache;
+        _fontCharDataBlocked = _fontGetCharDataMethod is not null && HasExternalHooks(_fontGetCharDataMethod);
+        _fontPushBlocked = (_spriteBatchDrawMethod is not null && HasExternalHooks(_spriteBatchDrawMethod)) ||
+                           (_spriteBatchPushMethod is not null && HasExternalHooks(_spriteBatchPushMethod));
     }
 
-    private static void RebuildAsciiCache(AsciiFontCache cache, Dictionary<char, DynamicSpriteFont.SpriteCharacterData> dict, int dictCount)
+    private static void CleanupFontCache()
     {
-        lock (cache)
+        if (_fontDetourEventsWired)
         {
-            if (cache.Count == dictCount)
+            DetourManager.DetourApplied -= OnFontDetourChanged;
+            DetourManager.DetourUndone -= OnFontDetourChanged;
+            DetourManager.ILHookApplied -= OnFontIlHookChanged;
+            DetourManager.ILHookUndone -= OnFontIlHookChanged;
+            _fontDetourEventsWired = false;
+        }
+
+        _lastFont = null;
+        _lastFontTable = null;
+        Array.Clear(MemoText);
+        Array.Clear(MemoFont);
+        Array.Clear(MemoGeneration);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int GetDictVersion(Dictionary<char, DynamicSpriteFont.SpriteCharacterData> dict) =>
+        _dictVersionOf is not null ? _dictVersionOf(dict) : dict.Count;
+
+    private static FontGlyphTable GetFontGlyphTable(DynamicSpriteFont font)
+    {
+        FontGlyphTable table;
+        if (Program.IsMainThread)
+        {
+            if (ReferenceEquals(font, _lastFont) && _lastFontTable is not null)
             {
-                return;
+                table = _lastFontTable;
             }
-            for (int i = 0; i < 128; i++)
+            else
             {
-                if (dict.TryGetValue((char)i, out DynamicSpriteFont.SpriteCharacterData data))
+                table = FontTables.GetOrCreateValue(font);
+                _lastFont = font;
+                _lastFontTable = table;
+            }
+        }
+        else
+        {
+            table = FontTables.GetOrCreateValue(font);
+        }
+
+        Dictionary<char, DynamicSpriteFont.SpriteCharacterData> source = font.SpriteCharacters;
+        int version = GetDictVersion(source);
+
+        Dictionary<char, DynamicSpriteFont.SpriteCharacterData>? fallbackSource = null;
+        int fallbackVersion = 0;
+        if (ReferenceEquals(font, FontAssets.ItemStack?.Value))
+        {
+            fallbackSource = FontAssets.MouseText?.Value?.SpriteCharacters;
+            if (fallbackSource is not null)
+            {
+                fallbackVersion = GetDictVersion(fallbackSource);
+            }
+        }
+
+        if (!ReferenceEquals(table.Source, source) ||
+            table.Version != version ||
+            !ReferenceEquals(table.FallbackSource, fallbackSource) ||
+            table.FallbackVersion != fallbackVersion)
+        {
+            lock (table)
+            {
+                if (!ReferenceEquals(table.Source, source) ||
+                    table.Version != version ||
+                    !ReferenceEquals(table.FallbackSource, fallbackSource) ||
+                    table.FallbackVersion != fallbackVersion)
                 {
-                    cache.Glyphs[i] = data;
-                    cache.HasGlyph[i] = true;
+                    Array.Clear(table.Pages);
+                    table.Default = MakeCachedGlyph(font.DefaultCharacterData);
+                    table.Source = source;
+                    table.Version = version;
+                    table.FallbackSource = fallbackSource;
+                    table.FallbackVersion = fallbackVersion;
+                    table.Generation = Interlocked.Increment(ref _fontGenerations);
+                }
+            }
+        }
+
+        return table;
+    }
+
+    private static CachedGlyph MakeCachedGlyph(DynamicSpriteFont.SpriteCharacterData data)
+    {
+        Rectangle rect = data.Glyph;
+        Texture2D? texture = data.Texture;
+        CachedGlyph glyph = new()
+        {
+            Texture = texture,
+            Rect = rect,
+            Padding = data.Padding,
+            Kerning = data.Kerning,
+            Width = rect.Width,
+            Height = rect.Height,
+        };
+
+        if (texture is not null && texture.Width > 0 && texture.Height > 0)
+        {
+            float invW = 1f / texture.Width;
+            float invH = 1f / texture.Height;
+            glyph.SourceX = rect.X * invW;
+            glyph.SourceY = rect.Y * invH;
+            glyph.SourceW = Math.Sign(rect.Width) * Math.Max(Math.Abs(rect.Width), _machineEpsilon) * invW;
+            glyph.SourceH = Math.Sign(rect.Height) * Math.Max(Math.Abs(rect.Height), _machineEpsilon) * invH;
+        }
+
+        return glyph;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ref CachedGlyph LookupGlyph(DynamicSpriteFont font, FontGlyphTable table, char c)
+    {
+        int pageIndex = c >> 8;
+        CachedGlyph[]? page = Volatile.Read(ref table.Pages[pageIndex]);
+        if (page is null)
+        {
+            page = BuildGlyphPage(font, table, pageIndex);
+        }
+
+        return ref page[c & 0xFF];
+    }
+
+    private static CachedGlyph[] BuildGlyphPage(DynamicSpriteFont font, FontGlyphTable table, int pageIndex)
+    {
+        lock (table)
+        {
+            CachedGlyph[]? existing = table.Pages[pageIndex];
+            if (existing is not null)
+            {
+                return existing;
+            }
+
+            var page = new CachedGlyph[256];
+            Dictionary<char, DynamicSpriteFont.SpriteCharacterData> source = table.Source ?? font.SpriteCharacters;
+            bool useItemStackFallback = ReferenceEquals(font, FontAssets.ItemStack?.Value);
+            CachedGlyph fallbackDefault = table.Default;
+            int baseChar = pageIndex << 8;
+
+            for (int i = 0; i < 256; i++)
+            {
+                char ch = (char)(baseChar | i);
+                if (source.TryGetValue(ch, out DynamicSpriteFont.SpriteCharacterData data))
+                {
+                    page[i] = MakeCachedGlyph(data);
+                }
+                else if (useItemStackFallback)
+                {
+                    // Calls the IL-hooked GetCharacterData so ItemStackFontFallback resolves CJK/Cyrillic glyphs cleanly.
+                    page[i] = MakeCachedGlyph(CallGetCharacterData(font, ch));
                 }
                 else
                 {
-                    cache.HasGlyph[i] = false;
+                    page[i] = fallbackDefault;
                 }
             }
-            Volatile.Write(ref cache.Count, dictCount);
+
+            Volatile.Write(ref table.Pages[pageIndex], page);
+            return page;
         }
     }
 
     private static Vector2 OnMeasureString(MeasureStringOrig orig, DynamicSpriteFont self, string text)
     {
-        if (self is null || text is null)
+        if (_fontCharDataBlocked || self is null || text is null)
         {
             return orig(self!, text!);
         }
 
-        int len = text.Length;
-        if (len == 0)
+        if (text.Length == 0)
         {
             return Vector2.Zero;
         }
 
-        AsciiFontCache cache = GetOrBuildAsciiCache(self);
-        DynamicSpriteFont.SpriteCharacterData[] glyphs = cache.Glyphs;
-        bool[] hasGlyph = cache.HasGlyph;
-        float charSpacing = self.CharacterSpacing;
-        int lineSpacing = self.LineSpacing;
+        FontGlyphTable table = GetFontGlyphTable(self);
+        if (Program.IsMainThread)
+        {
+            int slot = (RuntimeHelpers.GetHashCode(text) ^ RuntimeHelpers.GetHashCode(self)) & (MeasureMemoSize - 1);
+            if (ReferenceEquals(MemoText[slot], text) &&
+                ReferenceEquals(MemoFont[slot], self) &&
+                MemoGeneration[slot] == table.Generation)
+            {
+                return MemoSize[slot];
+            }
+
+            Vector2 measured = ComputeStringSize(self, table, text);
+            MemoText[slot] = text;
+            MemoFont[slot] = self;
+            MemoGeneration[slot] = table.Generation;
+            MemoSize[slot] = measured;
+            return measured;
+        }
+
+        return ComputeStringSize(self, table, text);
+    }
+
+    private static Vector2 ComputeStringSize(DynamicSpriteFont font, FontGlyphTable table, string text)
+    {
+        int len = text.Length;
+        float charSpacing = font.CharacterSpacing;
+        int lineSpacing = font.LineSpacing;
 
         float curX = 0f;
         float curY = lineSpacing;
@@ -557,11 +825,8 @@ internal static class RenderHotPathPatch
                 continue;
             }
 
-            DynamicSpriteFont.SpriteCharacterData data = (c < 128 && hasGlyph[c])
-                ? glyphs[c]
-                : CallGetCharacterData(self, c);
-
-            Vector3 kerning = data.Kerning;
+            ref CachedGlyph glyph = ref LookupGlyph(font, table, c);
+            Vector3 kerning = glyph.Kerning;
             if (firstInLine)
             {
                 kerning.X = Math.Max(kerning.X, 0f);
@@ -574,9 +839,9 @@ internal static class RenderHotPathPatch
 
             curX += kerning.X + kerning.Y;
             prevRightBear = kerning.Z;
-            if (data.Padding.Height > curY)
+            if (glyph.Padding.Height > curY)
             {
-                curY = data.Padding.Height;
+                curY = glyph.Padding.Height;
             }
         }
 
@@ -590,7 +855,7 @@ internal static class RenderHotPathPatch
         Vector2 startPosition, Color color, float rotation, Vector2 origin, ref Vector2 scale,
         SpriteEffects spriteEffects, float depth)
     {
-        if (rotation != 0f || spriteEffects != SpriteEffects.None || self is null || text is null || spriteBatch is null)
+        if (_fontCharDataBlocked || self is null || text is null || spriteBatch is null)
         {
             orig(self!, text!, spriteBatch!, startPosition, color, rotation, origin, ref scale, spriteEffects, depth);
             return;
@@ -602,28 +867,134 @@ internal static class RenderHotPathPatch
             return;
         }
 
-        AsciiFontCache cache = GetOrBuildAsciiCache(self);
-        DynamicSpriteFont.SpriteCharacterData[] glyphs = cache.Glyphs;
-        bool[] hasGlyph = cache.HasGlyph;
+        PushSpriteFn? push = !_fontPushBlocked && _spriteBatchBegun is not null && _spriteBatchBegun(spriteBatch)
+            ? _pushSprite
+            : null;
+
+        bool simpleTransform = rotation == 0f && spriteEffects == SpriteEffects.None;
+        if (!simpleTransform && push is null)
+        {
+            orig(self, text, spriteBatch, startPosition, color, rotation, origin, ref scale, spriteEffects, depth);
+            return;
+        }
+
+        FontGlyphTable table = GetFontGlyphTable(self);
         float sx = scale.X;
         float sy = scale.Y;
-        float baseX = startPosition.X - origin.X * sx;
-        float baseY = startPosition.Y - origin.Y * sy;
-        float charSpacingScaled = self.CharacterSpacing * sx;
-        float lineStepY = self.LineSpacing * sy;
 
-        float cursorX = 0f;
-        float cursorY = 0f;
-        bool firstInLine = true;
+        if (simpleTransform)
+        {
+            float baseX = startPosition.X - origin.X * sx;
+            float baseY = startPosition.Y - origin.Y * sy;
+            float charSpacingScaled = self.CharacterSpacing * sx;
+            float lineStepY = self.LineSpacing * sy;
+
+            float cursorX = 0f;
+            float cursorY = 0f;
+            bool firstInLine = true;
+
+            for (int i = 0; i < len; i++)
+            {
+                char c = text[i];
+                if (c == '\n')
+                {
+                    cursorX = 0f;
+                    cursorY += lineStepY;
+                    firstInLine = true;
+                    continue;
+                }
+                if (c == '\r')
+                {
+                    continue;
+                }
+
+                ref CachedGlyph glyph = ref LookupGlyph(self, table, c);
+                Vector3 kerning = glyph.Kerning;
+                if (firstInLine)
+                {
+                    kerning.X = Math.Max(kerning.X, 0f);
+                    firstInLine = false;
+                }
+                else
+                {
+                    cursorX += charSpacingScaled;
+                }
+
+                cursorX += kerning.X * sx;
+                float drawX = baseX + cursorX + glyph.Padding.X * sx;
+                float drawY = baseY + cursorY + glyph.Padding.Y * sy;
+
+                if (push is not null && glyph.Texture is not null && glyph.Rect.Width != 0 && glyph.Rect.Height != 0)
+                {
+                    push(
+                        spriteBatch,
+                        glyph.Texture,
+                        glyph.SourceX,
+                        glyph.SourceY,
+                        glyph.SourceW,
+                        glyph.SourceH,
+                        drawX,
+                        drawY,
+                        sx * glyph.Width,
+                        sy * glyph.Height,
+                        color,
+                        0f,
+                        0f,
+                        0f,
+                        1f,
+                        depth,
+                        0);
+                }
+                else
+                {
+                    spriteBatch.Draw(glyph.Texture, new Vector2(drawX, drawY), glyph.Rect, color, 0f, Vector2.Zero, scale, SpriteEffects.None, depth);
+                }
+
+                cursorX += (kerning.Y + kerning.Z) * sx;
+            }
+
+            return;
+        }
+
+        // Rotated and/or flipped fast path using full-BMP glyph table + PushSprite
+        Matrix matrix = Matrix.CreateTranslation(-origin.X * sx, -origin.Y * sy, 0f) * Matrix.CreateRotationZ(rotation);
+        Vector2 pen = Vector2.Zero;
+        Vector2 sign = Vector2.One;
+        bool first = true;
+        float lineStart = 0f;
+        bool flipX = (spriteEffects & SpriteEffects.FlipHorizontally) != 0;
+        bool flipY = (spriteEffects & SpriteEffects.FlipVertically) != 0;
+        int lineSpacing = self.LineSpacing;
+
+        if (spriteEffects != SpriteEffects.None)
+        {
+            Vector2 size = self.MeasureString(text);
+            if (flipX)
+            {
+                lineStart = size.X * sx;
+                sign.X = -1f;
+            }
+            if (flipY)
+            {
+                pen.Y = (size.Y - lineSpacing) * sy;
+                sign.Y = -1f;
+            }
+        }
+
+        pen.X = lineStart;
+        float sin = MathF.Sin(rotation);
+        float cos = MathF.Cos(rotation);
+        byte effects = (byte)(spriteEffects & (SpriteEffects.FlipHorizontally | SpriteEffects.FlipVertically));
+        float spacing = self.CharacterSpacing;
 
         for (int i = 0; i < len; i++)
         {
             char c = text[i];
             if (c == '\n')
             {
-                cursorX = 0f;
-                cursorY += lineStepY;
-                firstInLine = true;
+                pen.X = lineStart;
+                pen.Y += lineSpacing * sy * sign.Y;
+                first = true;
                 continue;
             }
             if (c == '\r')
@@ -631,27 +1002,60 @@ internal static class RenderHotPathPatch
                 continue;
             }
 
-            DynamicSpriteFont.SpriteCharacterData data = (c < 128 && hasGlyph[c])
-                ? glyphs[c]
-                : CallGetCharacterData(self, c);
+            ref CachedGlyph glyph = ref LookupGlyph(self, table, c);
+            Vector3 kerning = glyph.Kerning;
+            Rectangle padding = glyph.Padding;
+            if (flipX)
+            {
+                padding.X -= padding.Width;
+            }
+            if (flipY)
+            {
+                padding.Y = lineSpacing - glyph.Rect.Height - padding.Y;
+            }
 
-            Vector3 kerning = data.Kerning;
-            if (firstInLine)
+            if (first)
             {
                 kerning.X = Math.Max(kerning.X, 0f);
-                firstInLine = false;
+                first = false;
             }
             else
             {
-                cursorX += charSpacingScaled;
+                pen.X += spacing * sx * sign.X;
             }
 
-            cursorX += kerning.X * sx;
-            Vector2 pos = new Vector2(
-                baseX + cursorX + data.Padding.X * sx,
-                baseY + cursorY + data.Padding.Y * sy);
-            spriteBatch.Draw(data.Texture, pos, data.Glyph, color, 0f, Vector2.Zero, scale, SpriteEffects.None, depth);
-            cursorX += (kerning.Y + kerning.Z) * sx;
+            pen.X += kerning.X * sx * sign.X;
+            Vector2 pos = new(pen.X + padding.X * sx, pen.Y + padding.Y * sy);
+            Vector2.Transform(ref pos, ref matrix, out pos);
+            pos += startPosition;
+
+            if (glyph.Texture is not null && glyph.Rect.Width != 0 && glyph.Rect.Height != 0)
+            {
+                push!(
+                    spriteBatch,
+                    glyph.Texture,
+                    glyph.SourceX,
+                    glyph.SourceY,
+                    glyph.SourceW,
+                    glyph.SourceH,
+                    pos.X,
+                    pos.Y,
+                    sx * glyph.Width,
+                    sy * glyph.Height,
+                    color,
+                    0f,
+                    0f,
+                    sin,
+                    cos,
+                    depth,
+                    effects);
+            }
+            else
+            {
+                spriteBatch.Draw(glyph.Texture, pos, glyph.Rect, color, rotation, Vector2.Zero, scale, spriteEffects, depth);
+            }
+
+            pen.X += (kerning.Y + kerning.Z) * sx * sign.X;
         }
     }
 

@@ -7,6 +7,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.Arm;
+using System.Threading;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Mono.Cecil;
@@ -70,7 +71,7 @@ public static class HotLoopPoolingPatch
         public FastRandom Random;
     }
 
-    private static readonly BlurPassWork SharedBlurWork = new();
+    private static BlurPassWork? _pooledBlurWork = new();
     private static readonly ParallelForAction BlurColumnsAction = BlurColumnsRange;
     private static readonly ParallelForAction BlurRowsAction = BlurRowsRange;
 
@@ -996,7 +997,7 @@ public static class HotLoopPoolingPatch
         float solid = self.LightDecayThroughSolid;
         Vector3 water = self.LightDecayThroughWater;
         Vector3 honey = self.LightDecayThroughHoney;
-        BlurPassWork work = SharedBlurWork;
+        BlurPassWork work = Interlocked.Exchange(ref _pooledBlurWork, null) ?? new BlurPassWork();
         work.Colors = colors;
         work.Mask = mask;
         work.Width = width;
@@ -1021,6 +1022,7 @@ public static class HotLoopPoolingPatch
         {
             work.Colors = Array.Empty<Vector3>();
             work.Mask = Array.Empty<LightMaskMode>();
+            Interlocked.CompareExchange(ref _pooledBlurWork, work, null);
         }
     }
 
@@ -1215,7 +1217,7 @@ public static class HotLoopPoolingPatch
         }
     }
 
-    private static Func<TOwner, TField>? CreateInstanceFieldGetter<TOwner, TField>(FieldInfo field)
+    internal static Func<TOwner, TField>? CreateInstanceFieldGetter<TOwner, TField>(FieldInfo field)
     {
         try
         {
@@ -1258,8 +1260,12 @@ public static class HotLoopPoolingPatch
         _lastGfxQualityPercent = int.MinValue;
         _lastDebugWords = null;
         _cachedFpsText = string.Empty;
-        SharedBlurWork.Colors = Array.Empty<Vector3>();
-        SharedBlurWork.Mask = Array.Empty<LightMaskMode>();
+        BlurPassWork? pooled = Volatile.Read(ref _pooledBlurWork);
+        if (pooled is not null)
+        {
+            pooled.Colors = Array.Empty<Vector3>();
+            pooled.Mask = Array.Empty<LightMaskMode>();
+        }
     }
 
     private sealed class StateResetDisposable : IDisposable

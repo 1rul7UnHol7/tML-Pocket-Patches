@@ -21,8 +21,11 @@ public static class PerfPatchManager
     private delegate void LoadHook(LoadOrig orig, CancellationToken token);
     private delegate bool UnloadOrig();
     private delegate bool UnloadHook(UnloadOrig orig);
+    private delegate void VoidOrig();
+    private delegate void VoidHook(VoidOrig orig);
 
     private static readonly List<IDisposable> LifecycleHooks = new();
+    private static readonly List<IDisposable> PreLoadHooks = new();
     private static readonly List<IDisposable> ModHooks = new();
     private static readonly object SyncLock = new();
 
@@ -90,6 +93,9 @@ public static class PerfPatchManager
             var lifecycleOrder = new DetourConfig("app.com.tmlpocket.perf.suite.lifecycle", priority: 950);
             created.Add(new Hook(Method(typeof(ModContent), "Load", typeof(CancellationToken)), (LoadHook)OnModContentLoad, lifecycleOrder));
             created.Add(new Hook(Method(typeof(ModLoader), "Unload"), (UnloadHook)OnModLoaderUnload, lifecycleOrder));
+            created.Add(new Hook(Method(typeof(SystemLoader), nameof(SystemLoader.OnWorldLoad)), (VoidHook)OnSystemWorldLoad, lifecycleOrder));
+            created.Add(new Hook(Method(typeof(SystemLoader), nameof(SystemLoader.OnWorldUnload)), (VoidHook)OnSystemWorldUnload, lifecycleOrder));
+            created.Add(new Hook(Method(typeof(SystemLoader), nameof(SystemLoader.PostUpdateEverything)), (VoidHook)OnSystemPostUpdateEverything, lifecycleOrder));
 
             lock (SyncLock)
             {
@@ -121,7 +127,10 @@ public static class PerfPatchManager
 
     public static void Shutdown()
     {
+        PerfFixes.AssetMemoryPatch.BeforeModUnload();
         ClearModHooks();
+        ClearPreLoadHooks();
+        PerfFixes.AssetMemoryPatch.Shutdown();
 
         bool shutdownGc;
         List<IDisposable> toDispose;
@@ -152,7 +161,12 @@ public static class PerfPatchManager
 
     private static void OnModContentLoad(LoadOrig orig, CancellationToken token)
     {
-        OnGameThread(ClearModHooks);
+        OnGameThread(() =>
+        {
+            PerfFixes.AssetMemoryPatch.BeforeModUnload();
+            ClearModHooks();
+            ClearPreLoadHooks();
+        });
 
         if (!Main.dedServ)
         {
@@ -171,6 +185,7 @@ public static class PerfPatchManager
                 string preConfigPath = preOverridePath ?? PerfConfig.ResolveConfigPath(preBridge, Main.SavePath);
                 PerfConfig preConfig = PerfConfig.LoadOrCreate(preConfigPath, useRecommendedPreset: true);
                 ParallelAndLockPatch.SyncAssetRepositoryHooks(preConfig);
+                OnGameThread(() => InstallPreLoadPatches(preConfig));
             }
         }
 
@@ -202,14 +217,131 @@ public static class PerfPatchManager
         }
 
         SyncGcTuning(config);
-        OnGameThread(() => InstallModLifecyclePatches(config));
+        OnGameThread(() =>
+        {
+            InstallModLifecyclePatches(config);
+            if (!HasStandalonePerformanceFixesMod())
+            {
+                PerfFixes.AssetMemoryPatch.ApplyPostLoad(config);
+            }
+        });
         Console.WriteLine($"[MobilePerfSuite] ModContent.Load synced: {config.ToSummary()}.");
+    }
+
+    private static bool HasStandalonePerformanceFixesMod()
+    {
+        try
+        {
+            Mod[]? mods = ModLoader.Mods;
+            if (mods is null)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < mods.Length; i++)
+            {
+                if (string.Equals(mods[i]?.Name, "PerformanceFixes", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return false;
     }
 
     private static bool OnModLoaderUnload(UnloadOrig orig)
     {
-        OnGameThread(ClearModHooks);
-        return orig();
+        OnGameThread(() =>
+        {
+            PerfFixes.AssetMemoryPatch.BeforeModUnload();
+            ClearModHooks();
+            ClearPreLoadHooks();
+        });
+        bool result = orig();
+        PerfFixes.AssetMemoryPatch.AfterModUnload(CurrentConfig);
+        return result;
+    }
+
+    private static void OnSystemWorldLoad(VoidOrig orig)
+    {
+        orig();
+        if (!Main.dedServ)
+        {
+            PerfFixes.ModPackFixesCoordinator.OnWorldLoad();
+        }
+    }
+
+    private static void OnSystemWorldUnload(VoidOrig orig)
+    {
+        orig();
+        if (!Main.dedServ)
+        {
+            PerfFixes.TextureAheadPatch.OnWorldUnload();
+            PerfFixes.SectionsAheadPatch.OnWorldUnload();
+            PerfFixes.HighFpsFramePatch.OnWorldUnload();
+            PerfFixes.EntityReplayPatch.OnWorldUnload();
+            PerfFixes.MultiplayerPerfPatch.OnWorldUnload();
+            PerfFixes.ModPackFixesCoordinator.OnWorldUnload();
+
+            PerfConfig cfg = CurrentConfig;
+            if (!GcTuningPatch.IsInitialized)
+            {
+                if (cfg.CompactMemory)
+                {
+                    PerfFixes.AssetMemoryPatch.TrimSharedPools();
+                }
+
+                if (cfg.PoolAssetBuffers)
+                {
+                    PerfFixes.AssetMemoryPatch.TrimXnbPool();
+                }
+            }
+        }
+    }
+
+    private static void OnSystemPostUpdateEverything(VoidOrig orig)
+    {
+        orig();
+        if (!Main.dedServ)
+        {
+            PerfFixes.LazyMusicPatch.OnPostUpdateEverything();
+            PerfFixes.TextureAheadPatch.OnPostUpdateEverything();
+            PerfFixes.SectionsAheadPatch.OnPostUpdateEverything();
+            PerfFixes.MultiplayerPerfPatch.OnPostUpdateEverything();
+        }
+    }
+
+    private static void InstallPreLoadPatches(PerfConfig config)
+    {
+        if (HasStandalonePerformanceFixesMod())
+        {
+            Console.WriteLine("[MobilePerfSuite] Standalone PerformanceFixes mod detected; skipping duplicate built-in PerfFixes hooks.");
+            return;
+        }
+
+        foreach (IDisposable hook in PerfFixes.AssetMemoryPatch.InstallPreLoad(config))
+        {
+            RegisterPreLoadHook(hook);
+        }
+
+        foreach (IDisposable hook in PerfFixes.LazyTexturesPatch.InstallPreLoad(config))
+        {
+            RegisterPreLoadHook(hook);
+        }
+
+        if (PerfFixes.LazyTexturesPatch.Active)
+        {
+            var pixelHooks = new List<IDisposable>();
+            PerfFixes.LazyTexturesPatch.HookLoadedModPixelAccess(pixelHooks);
+            for (int i = 0; i < pixelHooks.Count; i++)
+            {
+                RegisterPreLoadHook(pixelHooks[i]);
+            }
+        }
     }
 
     // ModContent.Load and ModLoader.Unload run on a worker thread while the main thread still
@@ -341,6 +473,60 @@ public static class PerfPatchManager
         {
             RegisterModHook(hook);
         }
+
+        if (HasStandalonePerformanceFixesMod())
+        {
+            return;
+        }
+
+        foreach (IDisposable hook in PerfFixes.LazyMusicPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in PerfFixes.TextureAheadPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in PerfFixes.TextAndUiFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in PerfFixes.SectionsAheadPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in PerfFixes.HighFpsFramePatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in PerfFixes.EntityReplayPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in PerfFixes.MultiplayerPerfPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in PerfFixes.ModPackFixesCoordinator.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+    }
+
+    internal static void RegisterPreLoadHook(IDisposable hook)
+    {
+        ArgumentNullException.ThrowIfNull(hook);
+        lock (SyncLock)
+        {
+            PreLoadHooks.Add(hook);
+        }
     }
 
     internal static void RegisterModHook(IDisposable hook)
@@ -349,6 +535,26 @@ public static class PerfPatchManager
         lock (SyncLock)
         {
             ModHooks.Add(hook);
+        }
+    }
+
+    private static void ClearPreLoadHooks()
+    {
+        List<IDisposable> toDispose;
+        lock (SyncLock)
+        {
+            if (PreLoadHooks.Count == 0)
+            {
+                return;
+            }
+
+            toDispose = PreLoadHooks.AsEnumerable().Reverse().ToList();
+            PreLoadHooks.Clear();
+        }
+
+        foreach (IDisposable hook in toDispose)
+        {
+            hook.Dispose();
         }
     }
 
