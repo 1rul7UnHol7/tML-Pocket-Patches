@@ -3,11 +3,14 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.IO.MemoryMappedFiles;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.Arm;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 using Microsoft.Xna.Framework.Graphics;
@@ -51,12 +54,19 @@ internal static class IoAndAssetLoadFastPathPatch
 
     private const int WorldSaveStreamBufferBytes = 128 * 1024;
     private const int RandomAccessReadAheadBytes = 4096;
+    private const long MinMmapTmodBytes = 64 * 1024;
+    private const long MaxSingleMmapTmodBytes = 512L * 1024L * 1024L;
+    private const int MinCacheSkipMediaBytes = 4096;
 
     private delegate void InternalSaveWorldOrig(bool useCloudSaving, bool resetTime);
     private delegate void InternalSaveWorldHook(InternalSaveWorldOrig orig, bool useCloudSaving, bool resetTime);
 
     private delegate Stream TmodGetStreamOrig(TmodFile self, TmodFile.FileEntry entry, bool newFileStream);
     private delegate Stream TmodGetStreamHook(TmodGetStreamOrig orig, TmodFile self, TmodFile.FileEntry entry, bool newFileStream);
+    private delegate void TmodCloseOrig(TmodFile self);
+    private delegate void TmodCloseHook(TmodCloseOrig orig, TmodFile self);
+    private delegate void TmodCacheFilesOrig(TmodFile self, ISet<string>? skip);
+    private delegate void TmodCacheFilesHook(TmodCacheFilesOrig orig, TmodFile self, ISet<string>? skip);
 
     private delegate void RegisterReaderOrig(AssetReaderCollection self, IAssetReader reader, string[] extensions);
     private delegate void RegisterReaderHook(RegisterReaderOrig orig, AssetReaderCollection self, IAssetReader reader, string[] extensions);
@@ -90,12 +100,25 @@ internal static class IoAndAssetLoadFastPathPatch
     private static Action<string, bool>? _worldIoSave;
     private static Action<object>? _logTerrariaError;
 
-    // ---- #60 TmodFile accessors ----
+    // ---- #60 + Wave 8 #10 TmodFile mmap & accessors ----
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "fileStream")]
     private static extern ref FileStream? TmodFileStreamRef(TmodFile file);
 
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "fileTable")]
+    private static extern ref TmodFile.FileEntry[]? TmodFileTableRef(TmodFile file);
+
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "cachedBytes")]
     private static extern ref byte[]? EntryCachedBytesRef(TmodFile.FileEntry entry);
+
+    private static readonly object MmapLock = new();
+    private static readonly ConditionalWeakTable<TmodFile, MmapTmodBacking> TmodMmaps = new();
+    private static readonly List<WeakReference<MmapTmodBacking>> ActiveMmapRefs = new();
+    private static readonly long MaxTotalMmapBytes = IntPtr.Size >= 8 ? 2048L * 1024L * 1024L : 256L * 1024L * 1024L;
+    private static long _totalMappedBytes;
+    private static bool _mmapEnabled = true;
+
+    [DllImport("main", EntryPoint = "tml_madvise_dontneed")]
+    private static extern int NativeMadviseDontNeed(nint addr, nuint length);
 
     // ---- #61 RawImgReader accessor ----
     private static FieldInfo? _rawImgGraphicsDeviceField;
@@ -369,6 +392,7 @@ internal static class IoAndAssetLoadFastPathPatch
     {
         try
         {
+            _mmapEnabled = !string.Equals(Environment.GetEnvironmentVariable("TML_TMOD_MMAP"), "0", StringComparison.Ordinal);
             FieldInfo? fsField = typeof(TmodFile).GetField("fileStream", AnyFlags);
             FieldInfo? cachedBytesField = typeof(TmodFile.FileEntry).GetField("cachedBytes", AnyFlags);
             MethodInfo? getStream = typeof(TmodFile).GetMethod(
@@ -385,12 +409,277 @@ internal static class IoAndAssetLoadFastPathPatch
             }
 
             created.Add(new Hook(getStream, (TmodGetStreamHook)OnTmodGetStream, order));
+
+            if (_mmapEnabled)
+            {
+                MethodInfo? closeMethod = typeof(TmodFile).GetMethod("Close", AnyFlags, null, Type.EmptyTypes, null);
+                if (closeMethod is not null && !HasExternalHooks(closeMethod))
+                {
+                    created.Add(new Hook(closeMethod, (TmodCloseHook)OnTmodClose, order));
+                }
+
+                FieldInfo? fileTableField = typeof(TmodFile).GetField("fileTable", AnyFlags);
+                MethodInfo? cacheFiles = typeof(TmodFile).GetMethod(
+                    "CacheFiles", AnyFlags, null, new[] { typeof(ISet<string>) }, null);
+                if (fileTableField is not null && cacheFiles is not null && !HasExternalHooks(cacheFiles))
+                {
+                    created.Add(new Hook(cacheFiles, (TmodCacheFilesHook)OnTmodCacheFiles, order));
+                }
+            }
+
             return true;
         }
         catch (Exception ex)
         {
             Console.WriteLine($"[MobilePerfIO] tmodRandomAccess skipped: {ex.Message}");
             return false;
+        }
+    }
+
+    internal static void AdviseTmodMmapsDontNeed()
+    {
+        if (!_mmapEnabled)
+        {
+            return;
+        }
+
+        List<MmapTmodBacking>? snapshot = null;
+        lock (MmapLock)
+        {
+            for (int i = ActiveMmapRefs.Count - 1; i >= 0; i--)
+            {
+                if (ActiveMmapRefs[i].TryGetTarget(out MmapTmodBacking? b) && b.TryAddRef())
+                {
+                    snapshot ??= new List<MmapTmodBacking>();
+                    snapshot.Add(b);
+                }
+                else
+                {
+                    ActiveMmapRefs.RemoveAt(i);
+                }
+            }
+        }
+
+        if (snapshot is null)
+        {
+            return;
+        }
+
+        int advised = 0;
+        for (int i = 0; i < snapshot.Count; i++)
+        {
+            MmapTmodBacking b = snapshot[i];
+            try
+            {
+                if (b.AdviseDontNeedRange(0, b.FileLength))
+                {
+                    advised++;
+                }
+            }
+            finally
+            {
+                b.ReleaseRef();
+            }
+        }
+
+        if (advised > 0)
+        {
+            Console.WriteLine($"[MobilePerfIO] madvise(MADV_DONTNEED) reclaimed cold pages across {advised} mmap .tmod archive(s).");
+        }
+    }
+
+    private static void OnTmodClose(TmodCloseOrig orig, TmodFile self)
+    {
+        orig(self);
+        if (self is null || TmodFileStreamRef(self) is not null)
+        {
+            return;
+        }
+
+        MmapTmodBacking? toRelease = null;
+        lock (MmapLock)
+        {
+            if (TmodMmaps.TryGetValue(self, out MmapTmodBacking? existing))
+            {
+                TmodMmaps.Remove(self);
+                toRelease = existing;
+            }
+        }
+
+        toRelease?.ReleaseRef();
+    }
+
+    private static void OnTmodCacheFiles(TmodCacheFilesOrig orig, TmodFile self, ISet<string>? skip)
+    {
+        if (!_mmapEnabled || self is null)
+        {
+            orig(self!, skip);
+            return;
+        }
+
+        FileStream? baseFs = TmodFileStreamRef(self);
+        TmodFile.FileEntry[]? table = TmodFileTableRef(self);
+        if (baseFs is null || table is null || table.Length == 0)
+        {
+            orig(self, skip);
+            return;
+        }
+
+        MmapTmodBacking? backing = TryGetOrCreateMmap(self, baseFs);
+        if (backing is null)
+        {
+            orig(self, skip);
+            return;
+        }
+
+        try
+        {
+            // Keep cold binary media assets (>= 4 KiB) out of managed Entry.cachedBytes heap RAM;
+            // MmapEntryStream reads them zero-copy straight from the read-only mmap page cache.
+            baseFs.Seek(table[0].Offset, SeekOrigin.Begin);
+            for (int i = 0; i < table.Length; i++)
+            {
+                TmodFile.FileEntry entry = table[i];
+                int compLen = entry.CompressedLength;
+                bool skipMedia = compLen >= MinCacheSkipMediaBytes && IsColdMediaAssetName(entry.Name);
+                if (compLen > 131072 || skipMedia || (skip is not null && skip.Contains(entry.Name)))
+                {
+                    baseFs.Seek(compLen, SeekOrigin.Current);
+                }
+                else
+                {
+                    EntryCachedBytesRef(entry) = baseFs.ReadBytes(compLen);
+                }
+            }
+        }
+        catch
+        {
+            orig(self, skip);
+        }
+        finally
+        {
+            backing.ReleaseRef();
+        }
+    }
+
+    private static bool IsColdMediaAssetName(string? name)
+    {
+        if (string.IsNullOrEmpty(name))
+        {
+            return false;
+        }
+
+        return name.EndsWith(".rawimg", StringComparison.OrdinalIgnoreCase) ||
+               name.EndsWith(".png", StringComparison.OrdinalIgnoreCase) ||
+               name.EndsWith(".ogg", StringComparison.OrdinalIgnoreCase) ||
+               name.EndsWith(".mp3", StringComparison.OrdinalIgnoreCase) ||
+               name.EndsWith(".wav", StringComparison.OrdinalIgnoreCase) ||
+               name.EndsWith(".xnb", StringComparison.OrdinalIgnoreCase) ||
+               name.EndsWith(".fx", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool ShouldAdviseDontNeedOnDispose(TmodFile.FileEntry entry)
+    {
+        if (entry.CompressedLength >= 131072)
+        {
+            return true;
+        }
+
+        string? name = entry.Name;
+        return !string.IsNullOrEmpty(name) &&
+               (name.EndsWith(".ogg", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".mp3", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".wav", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static MmapTmodBacking? TryGetOrCreateMmap(TmodFile file, FileStream baseFs)
+    {
+        if (!_mmapEnabled)
+        {
+            return null;
+        }
+
+        lock (MmapLock)
+        {
+            if (TmodMmaps.TryGetValue(file, out MmapTmodBacking? existing))
+            {
+                if (existing.TryAddRef())
+                {
+                    return existing;
+                }
+                TmodMmaps.Remove(file);
+            }
+        }
+
+        long len;
+        try
+        {
+            len = baseFs.Length;
+        }
+        catch
+        {
+            return null;
+        }
+
+        if (len < MinMmapTmodBytes || len > MaxSingleMmapTmodBytes)
+        {
+            return null;
+        }
+
+        if (Interlocked.Read(ref _totalMappedBytes) + len > MaxTotalMmapBytes)
+        {
+            return null;
+        }
+
+        MmapTmodBacking? created = null;
+        try
+        {
+            created = MmapTmodBacking.TryCreate(baseFs, len);
+            if (created is null)
+            {
+                return null;
+            }
+
+            lock (MmapLock)
+            {
+                if (TmodMmaps.TryGetValue(file, out MmapTmodBacking? raced) && raced.TryAddRef())
+                {
+                    created.ReleaseRef();
+                    return raced;
+                }
+
+                // Table holds 1 ref, caller gets 1 ref.
+                if (!created.TryAddRef())
+                {
+                    created.ReleaseRef();
+                    return null;
+                }
+
+                TmodMmaps.AddOrUpdate(file, created);
+                ActiveMmapRefs.Add(new WeakReference<MmapTmodBacking>(created));
+                return created;
+            }
+        }
+        catch
+        {
+            created?.ReleaseRef();
+            return null;
+        }
+    }
+
+    private static void TryNativeMadviseDontNeed(nint address, long length)
+    {
+        if (!OperatingSystem.IsAndroid() || address == 0 || length <= 0)
+        {
+            return;
+        }
+
+        try
+        {
+            _ = NativeMadviseDontNeed(address, (nuint)length);
+        }
+        catch
+        {
         }
     }
 
@@ -405,6 +694,30 @@ internal static class IoAndAssetLoadFastPathPatch
         if (baseFs is null)
         {
             return orig(self, entry, newFileStream);
+        }
+
+        // Fast zero-copy mmap path: eliminates pread64 syscalls and lets OGG music stream
+        // directly from compressed file-backed page cache with MADV_DONTNEED reclamation.
+        if (_mmapEnabled && entry.Offset >= 0 && entry.CompressedLength >= 0)
+        {
+            MmapTmodBacking? backing = TryGetOrCreateMmap(self, baseFs);
+            if (backing is not null)
+            {
+                if ((long)entry.Offset + entry.CompressedLength <= backing.FileLength)
+                {
+                    Stream mmapRaw = new MmapEntryStream(
+                        backing,
+                        entry.Offset,
+                        entry.CompressedLength,
+                        ShouldAdviseDontNeedOnDispose(entry));
+                    if (entry.IsCompressed)
+                    {
+                        return new DeflateStream(mmapRaw, CompressionMode.Decompress, leaveOpen: false);
+                    }
+                    return mmapRaw;
+                }
+                backing.ReleaseRef();
+            }
         }
 
         SafeFileHandle handle = baseFs.SafeFileHandle;
@@ -438,6 +751,226 @@ internal static class IoAndAssetLoadFastPathPatch
             }
 
             return orig(self, entry, newFileStream);
+        }
+    }
+
+    internal sealed unsafe class MmapTmodBacking
+    {
+        private readonly MemoryMappedFile _mmf;
+        private readonly MemoryMappedViewAccessor _view;
+        private readonly SafeMemoryMappedViewHandle _handle;
+        public readonly byte* BasePtr;
+        public readonly long FileLength;
+        private int _refCount = 1;
+
+        private MmapTmodBacking(
+            MemoryMappedFile mmf,
+            MemoryMappedViewAccessor view,
+            SafeMemoryMappedViewHandle handle,
+            byte* basePtr,
+            long fileLength)
+        {
+            _mmf = mmf;
+            _view = view;
+            _handle = handle;
+            BasePtr = basePtr;
+            FileLength = fileLength;
+            Interlocked.Add(ref _totalMappedBytes, fileLength);
+        }
+
+        public static MmapTmodBacking? TryCreate(FileStream fs, long fileLength)
+        {
+            MemoryMappedFile? mmf = null;
+            MemoryMappedViewAccessor? view = null;
+            SafeMemoryMappedViewHandle? handle = null;
+            byte* ptr = null;
+            try
+            {
+                mmf = MemoryMappedFile.CreateFromFile(
+                    fs,
+                    mapName: null,
+                    capacity: 0,
+                    MemoryMappedFileAccess.Read,
+                    HandleInheritability.None,
+                    leaveOpen: true);
+                view = mmf.CreateViewAccessor(0, fileLength, MemoryMappedFileAccess.Read);
+                handle = view.SafeMemoryMappedViewHandle;
+                handle.AcquirePointer(ref ptr);
+                if (ptr == null)
+                {
+                    handle.ReleasePointer();
+                    view.Dispose();
+                    mmf.Dispose();
+                    return null;
+                }
+
+                return new MmapTmodBacking(mmf, view, handle, ptr + view.PointerOffset, fileLength);
+            }
+            catch
+            {
+                if (ptr != null && handle is not null)
+                {
+                    try { handle.ReleasePointer(); } catch { }
+                }
+                view?.Dispose();
+                mmf?.Dispose();
+                return null;
+            }
+        }
+
+        public bool TryAddRef()
+        {
+            while (true)
+            {
+                int current = Volatile.Read(ref _refCount);
+                if (current <= 0)
+                {
+                    return false;
+                }
+                if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
+                {
+                    return true;
+                }
+            }
+        }
+
+        public bool AdviseDontNeedRange(long offset, long length)
+        {
+            if (Volatile.Read(ref _refCount) <= 0 || offset < 0 || length <= 0 || offset + length > FileLength)
+            {
+                return false;
+            }
+
+            TryNativeMadviseDontNeed((nint)(BasePtr + offset), length);
+            return true;
+        }
+
+        public void ReleaseRef()
+        {
+            if (Interlocked.Decrement(ref _refCount) == 0)
+            {
+                DisposeCore();
+            }
+        }
+
+        private void DisposeCore()
+        {
+            Interlocked.Add(ref _totalMappedBytes, -FileLength);
+            try { _handle.ReleasePointer(); } catch { }
+            try { _view.Dispose(); } catch { }
+            try { _mmf.Dispose(); } catch { }
+            GC.SuppressFinalize(this);
+        }
+
+        ~MmapTmodBacking()
+        {
+            if (Interlocked.Exchange(ref _refCount, 0) > 0)
+            {
+                DisposeCore();
+            }
+        }
+    }
+
+    internal sealed unsafe class MmapEntryStream : Stream
+    {
+        private MmapTmodBacking? _backing;
+        private readonly byte* _slicePtr;
+        private readonly long _offset;
+        private readonly long _length;
+        private readonly bool _adviseDontNeedOnDispose;
+        private long _position;
+
+        internal MmapEntryStream(MmapTmodBacking backingWithRef, long offset, long length, bool adviseDontNeedOnDispose)
+        {
+            _backing = backingWithRef;
+            _slicePtr = backingWithRef.BasePtr + offset;
+            _offset = offset;
+            _length = length;
+            _adviseDontNeedOnDispose = adviseDontNeedOnDispose;
+        }
+
+        public override bool CanRead => _backing is not null;
+        public override bool CanSeek => _backing is not null;
+        public override bool CanWrite => false;
+        public override long Length => _length;
+
+        public override long Position
+        {
+            get => _position;
+            set
+            {
+                if (value < 0 || value > _length)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(value));
+                }
+                _position = value;
+            }
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) =>
+            Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            ObjectDisposedException.ThrowIf(_backing is null, this);
+            long remaining = _length - _position;
+            if (remaining <= 0 || buffer.IsEmpty)
+            {
+                return 0;
+            }
+
+            int toCopy = (int)Math.Min(buffer.Length, remaining);
+            new ReadOnlySpan<byte>(_slicePtr + _position, toCopy).CopyTo(buffer);
+            _position += toCopy;
+            return toCopy;
+        }
+
+        public override int ReadByte()
+        {
+            ObjectDisposedException.ThrowIf(_backing is null, this);
+            if (_position >= _length)
+            {
+                return -1;
+            }
+            return _slicePtr[_position++];
+        }
+
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            long target = origin switch
+            {
+                SeekOrigin.Begin => offset,
+                SeekOrigin.Current => _position + offset,
+                SeekOrigin.End => _length + offset,
+                _ => throw new ArgumentOutOfRangeException(nameof(origin)),
+            };
+            Position = target;
+            return target;
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        ~MmapEntryStream() => Dispose(false);
+
+        protected override void Dispose(bool disposing)
+        {
+            MmapTmodBacking? backing = Interlocked.Exchange(ref _backing, null);
+            if (backing is not null)
+            {
+                if (disposing && _adviseDontNeedOnDispose)
+                {
+                    backing.AdviseDontNeedRange(_offset, _length);
+                }
+                backing.ReleaseRef();
+            }
+
+            if (disposing)
+            {
+                GC.SuppressFinalize(this);
+            }
+            base.Dispose(disposing);
         }
     }
 

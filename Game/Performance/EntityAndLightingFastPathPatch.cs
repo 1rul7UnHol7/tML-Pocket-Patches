@@ -179,6 +179,12 @@ internal static class EntityAndLightingFastPathPatch
         Texture2D dustTex = TextureAssets.Dust.Value;
         Dust[] dusts = Main.dust;
         int limit = Math.Min(Main.maxDustToDraw, dusts.Length);
+        bool useDustIndex = ActiveEntityIndexPatch.HasDustIndex;
+        if (useDustIndex && ActiveEntityIndexPatch.ActiveDustCount == 0)
+        {
+            TimeLogger.DetailedDrawTime(24);
+            return true;
+        }
         bool visualCull = _dustVisualCullEnabled;
         int shadedCount = 0;
 
@@ -191,7 +197,9 @@ internal static class EntityAndLightingFastPathPatch
             null,
             Main.Transform);
 
-        for (int i = 0; i < limit; i++)
+        for (int i = useDustIndex ? ActiveEntityIndexPatch.NextActiveDust(-1, limit) : 0;
+             i < limit;
+             i = useDustIndex ? ActiveEntityIndexPatch.NextActiveDust(i, limit) : (i + 1))
         {
             Dust dust = dusts[i];
             if (!dust.active)
@@ -696,8 +704,16 @@ internal static class EntityAndLightingFastPathPatch
         float maxX = right + ItemCullPaddingPx;
         float maxY = bottom + ItemCullPaddingPx;
 
+        bool useItemIndex = ActiveEntityIndexPatch.HasItemIndex;
+        if (useItemIndex && ActiveEntityIndexPatch.ActiveItemCount == 0)
+        {
+            return true;
+        }
+
         Item[] items = Main.item;
-        for (int i = 0; i < 400; i++)
+        for (int i = useItemIndex ? ActiveEntityIndexPatch.NextActiveItem(-1, 400) : 0;
+             i < 400;
+             i = useItemIndex ? ActiveEntityIndexPatch.NextActiveItem(i, 400) : (i + 1))
         {
             Item item = items[i];
             if (!item.active || item.IsAir)
@@ -825,6 +841,13 @@ internal static class EntityAndLightingFastPathPatch
             return false;
         }
 
+        bool useProjIndex = ActiveEntityIndexPatch.HasProjIndex;
+        if (useProjIndex && ActiveEntityIndexPatch.ActiveProjCount == 0)
+        {
+            TimeLogger.DetailedDrawTime(20);
+            return true;
+        }
+
         PlayerInput.SetZoom_MouseInWorld();
         Main.spriteBatch.Begin(
             SpriteSortMode.Deferred,
@@ -843,7 +866,9 @@ internal static class EntityAndLightingFastPathPatch
         int shadedCount = 0;
 
         int projLimit = Math.Min(Main.maxProjectiles, Math.Min(projectiles.Length, ShadedProjIndices.Length));
-        for (int i = 0; i < projLimit; i++)
+        for (int i = useProjIndex ? ActiveEntityIndexPatch.NextActiveProjectile(-1, projLimit) : 0;
+             i < projLimit;
+             i = useProjIndex ? ActiveEntityIndexPatch.NextActiveProjectile(i, projLimit) : (i + 1))
         {
             Projectile p = projectiles[i];
             if (!p.active || p.type <= 0 || p.hide)

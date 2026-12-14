@@ -6,6 +6,7 @@ using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using MonoMod.RuntimeDetour;
 using Terraria;
+using Terraria.DataStructures;
 using Terraria.ID;
 using Terraria.ModLoader;
 using Terraria.ModLoader.Core;
@@ -78,11 +79,32 @@ internal static class EntityHookDispatchPatch
     private delegate void ProjPostDrawOrig(Projectile projectile, Color lightColor);
     private delegate void ProjPostDrawHook(ProjPostDrawOrig orig, Projectile projectile, Color lightColor);
 
+    private delegate void PlayerVoidOrig(Player player);
+    private delegate void PlayerVoidHook(PlayerVoidOrig orig, Player player);
+    private delegate void PlayerHideDrawLayersOrig(PlayerDrawSet drawInfo);
+    private delegate void PlayerHideDrawLayersHook(PlayerHideDrawLayersOrig orig, PlayerDrawSet drawInfo);
+
+    private delegate void ItemPlayerOrig(Item item, Player player);
+    private delegate void ItemPlayerHook(ItemPlayerOrig orig, Item item, Player player);
+    private delegate void ItemPlayerBoolOrig(Item item, Player player, bool hideVisual);
+    private delegate void ItemPlayerBoolHook(ItemPlayerBoolOrig orig, Item item, Player player, bool hideVisual);
+
+    private delegate void TileDrawEffectsOrig(int i, int j, int type, SpriteBatch spriteBatch, ref TileDrawInfo drawData);
+    private delegate void TileDrawEffectsHook(TileDrawEffectsOrig orig, int i, int j, int type, SpriteBatch spriteBatch, ref TileDrawInfo drawData);
+    private delegate void TileModifyLightOrig(int i, int j, int type, ref float r, ref float g, ref float b);
+    private delegate void TileModifyLightHook(TileModifyLightOrig orig, int i, int j, int type, ref float r, ref float g, ref float b);
+
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_globals")]
     private static extern ref GlobalNPC[] NpcGlobalsRef(NPC npc);
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_globals")]
     private static extern ref GlobalProjectile[] ProjGlobalsRef(Projectile projectile);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_globals")]
+    private static extern ref GlobalItem[] ItemGlobalsRef(Item item);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "modPlayers")]
+    private static extern ref ModPlayer[] PlayerModPlayersRef(Player player);
 
     private static HookEntry<GlobalNPC>[]?[]? _npcResetEffects;
     private static HookEntry<GlobalNPC>[]?[]? _npcPreAi;
@@ -100,6 +122,31 @@ internal static class EntityHookDispatchPatch
     private static HookEntry<GlobalProjectile>[]?[]? _projShouldUpdatePos;
     private static HookEntry<GlobalProjectile>[]?[]? _projPreDraw;
     private static HookEntry<GlobalProjectile>[]?[]? _projPostDraw;
+
+    // Wave 8 #12: Pre-flattened PlayerLoader, ItemLoader, & TileLoader dispatch tables
+    private static int[]? _playerResetEffects;
+    private static int[]? _playerPreUpdate;
+    private static int[]? _playerPreUpdateBuffs;
+    private static int[]? _playerPostUpdateBuffs;
+    private static int[]? _playerUpdateEquips;
+    private static int[]? _playerPostUpdateEquips;
+    private static int[]? _playerPostUpdateMisc;
+    private static int[]? _playerPostUpdateRunSpeeds;
+    private static int[]? _playerPreUpdateMovement;
+    private static int[]? _playerPostUpdate;
+    private static int[]? _playerHideDrawLayers;
+
+    private static HookEntry<GlobalItem>[]?[]? _itemUpdateInventory;
+    private static HookEntry<GlobalItem>[]?[]? _itemUpdateAccessory;
+    private static HookEntry<GlobalItem>[]?[]? _itemUpdateEquip;
+    private static HookEntry<GlobalItem>[]?[]? _itemUpdateVanity;
+    private static HookEntry<GlobalItem>[]?[]? _itemUpdateVisibleAccessory;
+    private static HookEntry<GlobalItem>[]?[]? _itemHoldItem;
+
+    private static ModTile?[]? _modTileDrawEffects;
+    private static GlobalTile[]? _globalTileDrawEffects;
+    private static ModTile?[]? _modTileModifyLight;
+    private static GlobalTile[]? _globalTileModifyLight;
 
     private static bool _cullOffscreenDrawEffects;
     private static float _drawEffectsMargin = OffscreenDrawEffectsMargin;
@@ -126,6 +173,9 @@ internal static class EntityHookDispatchPatch
         var order = new DetourConfig("app.com.tmlpocket.perf.entityhooks", priority: 903);
         int npcHooks = 0;
         int projHooks = 0;
+        int playerHooks = 0;
+        int itemHooks = 0;
+        int tileHooks = 0;
 
         try
         {
@@ -189,11 +239,103 @@ internal static class EntityHookDispatchPatch
             if (_projPostDraw is not null && TryHook(created, typeof(ProjectileLoader), nameof(ProjectileLoader.PostDraw), new[] { typeof(Projectile), typeof(Color) }, (ProjPostDrawHook)OnProjPostDraw, order))
                 projHooks++;
 
+            // ---- Wave 8 #12: PlayerLoader pre-flattened ModPlayer index dispatch ----
+            _playerResetEffects = ExtractPlayerHookIndices("HookResetEffects");
+            if (_playerResetEffects is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.ResetEffects), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerResetEffects, order))
+                playerHooks++;
+
+            _playerPreUpdate = ExtractPlayerHookIndices("HookPreUpdate");
+            if (_playerPreUpdate is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PreUpdate), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPreUpdate, order))
+                playerHooks++;
+
+            _playerPreUpdateBuffs = ExtractPlayerHookIndices("HookPreUpdateBuffs");
+            if (_playerPreUpdateBuffs is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PreUpdateBuffs), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPreUpdateBuffs, order))
+                playerHooks++;
+
+            _playerPostUpdateBuffs = ExtractPlayerHookIndices("HookPostUpdateBuffs");
+            if (_playerPostUpdateBuffs is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PostUpdateBuffs), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPostUpdateBuffs, order))
+                playerHooks++;
+
+            _playerUpdateEquips = ExtractPlayerHookIndices("HookUpdateEquips");
+            if (_playerUpdateEquips is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.UpdateEquips), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerUpdateEquips, order))
+                playerHooks++;
+
+            _playerPostUpdateEquips = ExtractPlayerHookIndices("HookPostUpdateEquips");
+            if (_playerPostUpdateEquips is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PostUpdateEquips), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPostUpdateEquips, order))
+                playerHooks++;
+
+            _playerPostUpdateMisc = ExtractPlayerHookIndices("HookPostUpdateMiscEffects");
+            if (_playerPostUpdateMisc is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PostUpdateMiscEffects), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPostUpdateMisc, order))
+                playerHooks++;
+
+            _playerPostUpdateRunSpeeds = ExtractPlayerHookIndices("HookPostUpdateRunSpeeds");
+            if (_playerPostUpdateRunSpeeds is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PostUpdateRunSpeeds), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPostUpdateRunSpeeds, order))
+                playerHooks++;
+
+            _playerPreUpdateMovement = ExtractPlayerHookIndices("HookPreUpdateMovement");
+            if (_playerPreUpdateMovement is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PreUpdateMovement), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPreUpdateMovement, order))
+                playerHooks++;
+
+            _playerPostUpdate = ExtractPlayerHookIndices("HookPostUpdate");
+            if (_playerPostUpdate is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PostUpdate), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPostUpdate, order))
+                playerHooks++;
+
+            _playerHideDrawLayers = ExtractPlayerHookIndices("HookModifyDrawLayers");
+            if (_playerHideDrawLayers is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.HideDrawLayers), new[] { typeof(PlayerDrawSet) }, (PlayerHideDrawLayersHook)OnPlayerHideDrawLayers, order))
+                playerHooks++;
+
+            // ---- Wave 8 #12: ItemLoader pre-flattened GlobalItem dispatch ----
+            if (GlobalTypeLookups<GlobalItem>.Initialized)
+            {
+                _itemUpdateInventory = BuildTable<GlobalItem>(typeof(ItemLoader), "HookUpdateInventory");
+                if (_itemUpdateInventory is not null && TryHook(created, typeof(ItemLoader), nameof(ItemLoader.UpdateInventory), new[] { typeof(Item), typeof(Player) }, (ItemPlayerHook)OnItemUpdateInventory, order))
+                    itemHooks++;
+
+                _itemUpdateAccessory = BuildTable<GlobalItem>(typeof(ItemLoader), "HookUpdateAccessory");
+                if (_itemUpdateAccessory is not null && TryHook(created, typeof(ItemLoader), nameof(ItemLoader.UpdateAccessory), new[] { typeof(Item), typeof(Player), typeof(bool) }, (ItemPlayerBoolHook)OnItemUpdateAccessory, order))
+                    itemHooks++;
+
+                _itemUpdateEquip = BuildTable<GlobalItem>(typeof(ItemLoader), "HookUpdateEquip");
+                if (_itemUpdateEquip is not null && TryHook(created, typeof(ItemLoader), nameof(ItemLoader.UpdateEquip), new[] { typeof(Item), typeof(Player) }, (ItemPlayerHook)OnItemUpdateEquip, order))
+                    itemHooks++;
+
+                _itemUpdateVanity = BuildTable<GlobalItem>(typeof(ItemLoader), "HookUpdateVanity");
+                if (_itemUpdateVanity is not null && TryHook(created, typeof(ItemLoader), nameof(ItemLoader.UpdateVanity), new[] { typeof(Item), typeof(Player) }, (ItemPlayerHook)OnItemUpdateVanity, order))
+                    itemHooks++;
+
+                _itemUpdateVisibleAccessory = BuildTable<GlobalItem>(typeof(ItemLoader), "HookUpdateVisibleAccessory");
+                if (_itemUpdateVisibleAccessory is not null && TryHook(created, typeof(ItemLoader), nameof(ItemLoader.UpdateVisibleAccessory), new[] { typeof(Item), typeof(Player), typeof(bool) }, (ItemPlayerBoolHook)OnItemUpdateVisibleAccessory, order))
+                    itemHooks++;
+
+                _itemHoldItem = BuildTable<GlobalItem>(typeof(ItemLoader), "HookHoldItem");
+                if (_itemHoldItem is not null && TryHook(created, typeof(ItemLoader), nameof(ItemLoader.HoldItem), new[] { typeof(Item), typeof(Player) }, (ItemPlayerHook)OnItemHoldItem, order))
+                    itemHooks++;
+            }
+
+            // ---- Wave 8 #12: TileLoader pre-filtered ModTile & GlobalTile dispatch ----
+            if (BuildTileTables())
+            {
+                if (TryHook(created, typeof(TileLoader), nameof(TileLoader.DrawEffects),
+                    new[] { typeof(int), typeof(int), typeof(int), typeof(SpriteBatch), typeof(TileDrawInfo).MakeByRefType() },
+                    (TileDrawEffectsHook)OnTileDrawEffects, order))
+                {
+                    tileHooks++;
+                }
+
+                if (TryHook(created, typeof(TileLoader), nameof(TileLoader.ModifyLight),
+                    new[] { typeof(int), typeof(int), typeof(int), typeof(float).MakeByRefType(), typeof(float).MakeByRefType(), typeof(float).MakeByRefType() },
+                    (TileModifyLightHook)OnTileModifyLight, order))
+                {
+                    tileHooks++;
+                }
+            }
+
             if (created.Count > 0)
             {
                 created.Insert(0, new StateResetDisposable());
                 Console.WriteLine(
                     $"[MobilePerfEntityHooks] Active: npc={npcHooks}/9, proj={projHooks}/6, " +
+                    $"player={playerHooks}/11, item={itemHooks}/6, tile={tileHooks}/2, " +
                     $"offscreenDrawEffects={(_cullOffscreenDrawEffects ? $"on({_drawEffectsMargin:F0}px)" : "off")}.");
             }
             else
@@ -234,6 +376,30 @@ internal static class EntityHookDispatchPatch
         _projShouldUpdatePos = null;
         _projPreDraw = null;
         _projPostDraw = null;
+
+        _playerResetEffects = null;
+        _playerPreUpdate = null;
+        _playerPreUpdateBuffs = null;
+        _playerPostUpdateBuffs = null;
+        _playerUpdateEquips = null;
+        _playerPostUpdateEquips = null;
+        _playerPostUpdateMisc = null;
+        _playerPostUpdateRunSpeeds = null;
+        _playerPreUpdateMovement = null;
+        _playerPostUpdate = null;
+        _playerHideDrawLayers = null;
+
+        _itemUpdateInventory = null;
+        _itemUpdateAccessory = null;
+        _itemUpdateEquip = null;
+        _itemUpdateVanity = null;
+        _itemUpdateVisibleAccessory = null;
+        _itemHoldItem = null;
+
+        _modTileDrawEffects = null;
+        _globalTileDrawEffects = null;
+        _modTileModifyLight = null;
+        _globalTileModifyLight = null;
 
         _cullOffscreenDrawEffects = false;
     }
@@ -649,6 +815,461 @@ internal static class EntityHookDispatchPatch
         for (int i = 0; i < entries.Length; i++)
         {
             ResolveGlobal(in entries[i], entityGlobals)?.PostDraw(projectile, lightColor);
+        }
+    }
+
+    // ---- PlayerLoader fast dispatchers (Wave 8 #12) ----
+
+    internal static bool HasHideDrawLayerHooks => _playerHideDrawLayers is { Length: > 0 };
+
+    private static int[]? ExtractPlayerHookIndices(string hookListFieldName)
+    {
+        FieldInfo? field = typeof(PlayerLoader).GetField(hookListFieldName, AnyFlags);
+        if (field?.GetValue(null) is not HookList<ModPlayer> hookList)
+        {
+            return null;
+        }
+
+        FieldInfo? indicesField = typeof(HookList<ModPlayer>).GetField("indices", AnyFlags);
+        return indicesField?.GetValue(hookList) as int[];
+    }
+
+    private static void OnPlayerResetEffects(PlayerVoidOrig orig, Player player)
+    {
+        int[]? indices = _playerResetEffects;
+        if (indices is null || player is null) { orig(player!); return; }
+        if (indices.Length == 0) return;
+        ModPlayer[]? modPlayers = PlayerModPlayersRef(player);
+        if (modPlayers is null) { orig(player); return; }
+        for (int i = 0; i < indices.Length; i++)
+        {
+            int idx = indices[i];
+            if ((uint)idx < (uint)modPlayers.Length)
+            {
+                try { modPlayers[idx].ResetEffects(); } catch { }
+            }
+        }
+    }
+
+    private static void OnPlayerPreUpdate(PlayerVoidOrig orig, Player player)
+    {
+        int[]? indices = _playerPreUpdate;
+        if (indices is null || player is null) { orig(player!); return; }
+        if (indices.Length == 0) return;
+        ModPlayer[]? modPlayers = PlayerModPlayersRef(player);
+        if (modPlayers is null) { orig(player); return; }
+        for (int i = 0; i < indices.Length; i++)
+        {
+            int idx = indices[i];
+            if ((uint)idx < (uint)modPlayers.Length)
+            {
+                try { modPlayers[idx].PreUpdate(); } catch { }
+            }
+        }
+    }
+
+    private static void OnPlayerPreUpdateBuffs(PlayerVoidOrig orig, Player player)
+    {
+        int[]? indices = _playerPreUpdateBuffs;
+        if (indices is null || player is null) { orig(player!); return; }
+        if (indices.Length == 0) return;
+        ModPlayer[]? modPlayers = PlayerModPlayersRef(player);
+        if (modPlayers is null) { orig(player); return; }
+        for (int i = 0; i < indices.Length; i++)
+        {
+            int idx = indices[i];
+            if ((uint)idx < (uint)modPlayers.Length)
+            {
+                try { modPlayers[idx].PreUpdateBuffs(); } catch { }
+            }
+        }
+    }
+
+    private static void OnPlayerPostUpdateBuffs(PlayerVoidOrig orig, Player player)
+    {
+        int[]? indices = _playerPostUpdateBuffs;
+        if (indices is null || player is null) { orig(player!); return; }
+        if (indices.Length == 0) return;
+        ModPlayer[]? modPlayers = PlayerModPlayersRef(player);
+        if (modPlayers is null) { orig(player); return; }
+        for (int i = 0; i < indices.Length; i++)
+        {
+            int idx = indices[i];
+            if ((uint)idx < (uint)modPlayers.Length)
+            {
+                try { modPlayers[idx].PostUpdateBuffs(); } catch { }
+            }
+        }
+    }
+
+    private static void OnPlayerUpdateEquips(PlayerVoidOrig orig, Player player)
+    {
+        int[]? indices = _playerUpdateEquips;
+        if (indices is null || player is null) { orig(player!); return; }
+        if (indices.Length == 0) return;
+        ModPlayer[]? modPlayers = PlayerModPlayersRef(player);
+        if (modPlayers is null) { orig(player); return; }
+        for (int i = 0; i < indices.Length; i++)
+        {
+            int idx = indices[i];
+            if ((uint)idx < (uint)modPlayers.Length)
+            {
+                try { modPlayers[idx].UpdateEquips(); } catch { }
+            }
+        }
+    }
+
+    private static void OnPlayerPostUpdateEquips(PlayerVoidOrig orig, Player player)
+    {
+        int[]? indices = _playerPostUpdateEquips;
+        if (indices is null || player is null) { orig(player!); return; }
+        if (indices.Length == 0) return;
+        ModPlayer[]? modPlayers = PlayerModPlayersRef(player);
+        if (modPlayers is null) { orig(player); return; }
+        for (int i = 0; i < indices.Length; i++)
+        {
+            int idx = indices[i];
+            if ((uint)idx < (uint)modPlayers.Length)
+            {
+                try { modPlayers[idx].PostUpdateEquips(); } catch { }
+            }
+        }
+    }
+
+    private static void OnPlayerPostUpdateMisc(PlayerVoidOrig orig, Player player)
+    {
+        int[]? indices = _playerPostUpdateMisc;
+        if (indices is null || player is null) { orig(player!); return; }
+        if (indices.Length == 0) return;
+        ModPlayer[]? modPlayers = PlayerModPlayersRef(player);
+        if (modPlayers is null) { orig(player); return; }
+        for (int i = 0; i < indices.Length; i++)
+        {
+            int idx = indices[i];
+            if ((uint)idx < (uint)modPlayers.Length)
+            {
+                try { modPlayers[idx].PostUpdateMiscEffects(); } catch { }
+            }
+        }
+    }
+
+    private static void OnPlayerPostUpdateRunSpeeds(PlayerVoidOrig orig, Player player)
+    {
+        int[]? indices = _playerPostUpdateRunSpeeds;
+        if (indices is null || player is null) { orig(player!); return; }
+        if (indices.Length == 0) return;
+        ModPlayer[]? modPlayers = PlayerModPlayersRef(player);
+        if (modPlayers is null) { orig(player); return; }
+        for (int i = 0; i < indices.Length; i++)
+        {
+            int idx = indices[i];
+            if ((uint)idx < (uint)modPlayers.Length)
+            {
+                try { modPlayers[idx].PostUpdateRunSpeeds(); } catch { }
+            }
+        }
+    }
+
+    private static void OnPlayerPreUpdateMovement(PlayerVoidOrig orig, Player player)
+    {
+        int[]? indices = _playerPreUpdateMovement;
+        if (indices is null || player is null) { orig(player!); return; }
+        if (indices.Length == 0) return;
+        ModPlayer[]? modPlayers = PlayerModPlayersRef(player);
+        if (modPlayers is null) { orig(player); return; }
+        for (int i = 0; i < indices.Length; i++)
+        {
+            int idx = indices[i];
+            if ((uint)idx < (uint)modPlayers.Length)
+            {
+                try { modPlayers[idx].PreUpdateMovement(); } catch { }
+            }
+        }
+    }
+
+    private static void OnPlayerPostUpdate(PlayerVoidOrig orig, Player player)
+    {
+        int[]? indices = _playerPostUpdate;
+        if (indices is null || player is null) { orig(player!); return; }
+        if (indices.Length == 0) return;
+        ModPlayer[]? modPlayers = PlayerModPlayersRef(player);
+        if (modPlayers is null) { orig(player); return; }
+        for (int i = 0; i < indices.Length; i++)
+        {
+            int idx = indices[i];
+            if ((uint)idx < (uint)modPlayers.Length)
+            {
+                try { modPlayers[idx].PostUpdate(); } catch { }
+            }
+        }
+    }
+
+    private static void OnPlayerHideDrawLayers(PlayerHideDrawLayersOrig orig, PlayerDrawSet drawInfo)
+    {
+        int[]? indices = _playerHideDrawLayers;
+        if (indices is null || drawInfo.drawPlayer is null) { orig(drawInfo); return; }
+        if (indices.Length == 0) return;
+        ModPlayer[]? modPlayers = PlayerModPlayersRef(drawInfo.drawPlayer);
+        if (modPlayers is null) { orig(drawInfo); return; }
+        for (int i = 0; i < indices.Length; i++)
+        {
+            int idx = indices[i];
+            if ((uint)idx < (uint)modPlayers.Length)
+            {
+                try { modPlayers[idx].HideDrawLayers(drawInfo); } catch { }
+            }
+        }
+    }
+
+    // ---- ItemLoader fast dispatchers (Wave 8 #12) ----
+
+    private static void OnItemUpdateInventory(ItemPlayerOrig orig, Item item, Player player)
+    {
+        if (item.IsAir) return;
+        HookEntry<GlobalItem>[]?[]? table = _itemUpdateInventory;
+        if (table is null || (uint)item.type >= (uint)table.Length)
+        {
+            orig(item, player);
+            return;
+        }
+
+        item.ModItem?.UpdateInventory(player);
+        HookEntry<GlobalItem>[]? entries = table[item.type];
+        if (entries is null) return;
+
+        GlobalItem[]? entityGlobals = ItemGlobalsRef(item);
+        for (int i = 0; i < entries.Length; i++)
+        {
+            ResolveGlobal(in entries[i], entityGlobals)?.UpdateInventory(item, player);
+        }
+    }
+
+    private static void OnItemUpdateAccessory(ItemPlayerBoolOrig orig, Item item, Player player, bool hideVisual)
+    {
+        if (item.IsAir) return;
+        HookEntry<GlobalItem>[]?[]? table = _itemUpdateAccessory;
+        if (table is null || (uint)item.type >= (uint)table.Length)
+        {
+            orig(item, player, hideVisual);
+            return;
+        }
+
+        item.ModItem?.UpdateAccessory(player, hideVisual);
+        HookEntry<GlobalItem>[]? entries = table[item.type];
+        if (entries is null) return;
+
+        GlobalItem[]? entityGlobals = ItemGlobalsRef(item);
+        for (int i = 0; i < entries.Length; i++)
+        {
+            ResolveGlobal(in entries[i], entityGlobals)?.UpdateAccessory(item, player, hideVisual);
+        }
+    }
+
+    private static void OnItemUpdateEquip(ItemPlayerOrig orig, Item item, Player player)
+    {
+        if (item.IsAir) return;
+        HookEntry<GlobalItem>[]?[]? table = _itemUpdateEquip;
+        if (table is null || (uint)item.type >= (uint)table.Length)
+        {
+            orig(item, player);
+            return;
+        }
+
+        item.ModItem?.UpdateEquip(player);
+        HookEntry<GlobalItem>[]? entries = table[item.type];
+        if (entries is null) return;
+
+        GlobalItem[]? entityGlobals = ItemGlobalsRef(item);
+        for (int i = 0; i < entries.Length; i++)
+        {
+            ResolveGlobal(in entries[i], entityGlobals)?.UpdateEquip(item, player);
+        }
+    }
+
+    private static void OnItemUpdateVanity(ItemPlayerOrig orig, Item item, Player player)
+    {
+        if (item.IsAir) return;
+        HookEntry<GlobalItem>[]?[]? table = _itemUpdateVanity;
+        if (table is null || (uint)item.type >= (uint)table.Length)
+        {
+            orig(item, player);
+            return;
+        }
+
+        item.ModItem?.UpdateVanity(player);
+        HookEntry<GlobalItem>[]? entries = table[item.type];
+        if (entries is null) return;
+
+        GlobalItem[]? entityGlobals = ItemGlobalsRef(item);
+        for (int i = 0; i < entries.Length; i++)
+        {
+            ResolveGlobal(in entries[i], entityGlobals)?.UpdateVanity(item, player);
+        }
+    }
+
+    private static void OnItemUpdateVisibleAccessory(ItemPlayerBoolOrig orig, Item item, Player player, bool hideVisual)
+    {
+        if (item.IsAir) return;
+        HookEntry<GlobalItem>[]?[]? table = _itemUpdateVisibleAccessory;
+        if (table is null || (uint)item.type >= (uint)table.Length)
+        {
+            orig(item, player, hideVisual);
+            return;
+        }
+
+        item.ModItem?.UpdateVisibleAccessory(player, hideVisual);
+        HookEntry<GlobalItem>[]? entries = table[item.type];
+        if (entries is null) return;
+
+        GlobalItem[]? entityGlobals = ItemGlobalsRef(item);
+        for (int i = 0; i < entries.Length; i++)
+        {
+            ResolveGlobal(in entries[i], entityGlobals)?.UpdateVisibleAccessory(item, player, hideVisual);
+        }
+    }
+
+    private static void OnItemHoldItem(ItemPlayerOrig orig, Item item, Player player)
+    {
+        if (item.IsAir) return;
+        HookEntry<GlobalItem>[]?[]? table = _itemHoldItem;
+        if (table is null || (uint)item.type >= (uint)table.Length)
+        {
+            orig(item, player);
+            return;
+        }
+
+        item.ModItem?.HoldItem(player);
+        HookEntry<GlobalItem>[]? entries = table[item.type];
+        if (entries is null) return;
+
+        GlobalItem[]? entityGlobals = ItemGlobalsRef(item);
+        for (int i = 0; i < entries.Length; i++)
+        {
+            ResolveGlobal(in entries[i], entityGlobals)?.HoldItem(item, player);
+        }
+    }
+
+    // ---- TileLoader fast dispatchers (Wave 8 #12) ----
+
+    private static bool BuildTileTables()
+    {
+        int tileCount = TileLoader.TileCount;
+        if (tileCount <= 0)
+        {
+            return false;
+        }
+
+        var drawTable = new ModTile?[tileCount];
+        var lightTable = new ModTile?[tileCount];
+
+        Type[] drawSig = { typeof(int), typeof(int), typeof(SpriteBatch), typeof(TileDrawInfo).MakeByRefType() };
+        Type[] lightSig = { typeof(int), typeof(int), typeof(float).MakeByRefType(), typeof(float).MakeByRefType(), typeof(float).MakeByRefType() };
+
+        for (int t = TileID.Count; t < tileCount; t++)
+        {
+            ModTile? mt = TileLoader.GetTile(t);
+            if (mt is null) continue;
+            Type mtType = mt.GetType();
+            MethodInfo? dm = mtType.GetMethod(nameof(ModTile.DrawEffects), AnyFlags, null, drawSig, null);
+            if (dm is not null && dm.DeclaringType != typeof(ModTile))
+            {
+                drawTable[t] = mt;
+            }
+            MethodInfo? lm = mtType.GetMethod(nameof(ModBlockType.ModifyLight), AnyFlags, null, lightSig, null);
+            if (lm is not null && lm.DeclaringType != typeof(ModBlockType))
+            {
+                lightTable[t] = mt;
+            }
+        }
+
+        List<GlobalTile> gDraw = new();
+        List<GlobalTile> gLight = new();
+        Type[] gDrawSig = { typeof(int), typeof(int), typeof(int), typeof(SpriteBatch), typeof(TileDrawInfo).MakeByRefType() };
+        Type[] gLightSig = { typeof(int), typeof(int), typeof(int), typeof(float).MakeByRefType(), typeof(float).MakeByRefType(), typeof(float).MakeByRefType() };
+
+        FieldInfo? globalTilesField = typeof(TileLoader).GetField("globalTiles", AnyFlags);
+        if (globalTilesField?.GetValue(null) is not IList<GlobalTile> globalTiles)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < globalTiles.Count; i++)
+        {
+            GlobalTile gt = globalTiles[i];
+            Type gtType = gt.GetType();
+            MethodInfo? gdm = gtType.GetMethod(nameof(GlobalTile.DrawEffects), AnyFlags, null, gDrawSig, null);
+            if (gdm is not null && gdm.DeclaringType != typeof(GlobalTile))
+            {
+                gDraw.Add(gt);
+            }
+            MethodInfo? glm = gtType.GetMethod(nameof(GlobalTile.ModifyLight), AnyFlags, null, gLightSig, null);
+            if (glm is not null && glm.DeclaringType != typeof(GlobalTile))
+            {
+                gLight.Add(gt);
+            }
+        }
+
+        _modTileDrawEffects = drawTable;
+        _modTileModifyLight = lightTable;
+        _globalTileDrawEffects = gDraw.Count > 0 ? gDraw.ToArray() : null;
+        _globalTileModifyLight = gLight.Count > 0 ? gLight.ToArray() : null;
+        return true;
+    }
+
+    private static void OnTileDrawEffects(TileDrawEffectsOrig orig, int i, int j, int type, SpriteBatch spriteBatch, ref TileDrawInfo drawData)
+    {
+        ModTile?[]? modTable = _modTileDrawEffects;
+        if (modTable is null)
+        {
+            orig(i, j, type, spriteBatch, ref drawData);
+            return;
+        }
+
+        if ((uint)type < (uint)modTable.Length)
+        {
+            modTable[type]?.DrawEffects(i, j, spriteBatch, ref drawData);
+        }
+
+        GlobalTile[]? globals = _globalTileDrawEffects;
+        if (globals is null)
+        {
+            return;
+        }
+
+        for (int k = 0; k < globals.Length; k++)
+        {
+            globals[k].DrawEffects(i, j, type, spriteBatch, ref drawData);
+        }
+    }
+
+    private static void OnTileModifyLight(TileModifyLightOrig orig, int i, int j, int type, ref float r, ref float g, ref float b)
+    {
+        if ((uint)type >= (uint)Main.tileLighted.Length || !Main.tileLighted[type])
+        {
+            return;
+        }
+
+        ModTile?[]? modTable = _modTileModifyLight;
+        if (modTable is null)
+        {
+            orig(i, j, type, ref r, ref g, ref b);
+            return;
+        }
+
+        if ((uint)type < (uint)modTable.Length)
+        {
+            modTable[type]?.ModifyLight(i, j, ref r, ref g, ref b);
+        }
+
+        GlobalTile[]? globals = _globalTileModifyLight;
+        if (globals is null)
+        {
+            return;
+        }
+
+        for (int k = 0; k < globals.Length; k++)
+        {
+            globals[k].ModifyLight(i, j, type, ref r, ref g, ref b);
         }
     }
 

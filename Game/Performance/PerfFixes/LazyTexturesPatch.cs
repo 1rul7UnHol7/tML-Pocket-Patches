@@ -8,6 +8,7 @@ using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
@@ -41,13 +42,32 @@ internal static class LazyTexturesPatch
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
     private const int StripBytes = 1048576;
+    private const int TouchRingMask = 63;
+    private const int EvictSweepIntervalTicks = 120;
+    private const int MaxEvictChecksPerSweep = 24;
+    private const int MaxEvictionsPerSweep = 8;
+    private const int MinEvictablePixels = 4096; // >= 64x64 (skip tiny hot UI icons)
 
     private sealed class Entry
     {
         public required Asset<Texture2D> Asset;
         public required Texture2D StandIn;
         public required AssetRepository Repository;
+        public int Width;
+        public int Height;
+        public int EstimatedBytes;
+        public int LastUsedFrame;
+        public IntPtr LoadedHandle;
+        public Texture2D? LoadedTexture;
+        public bool Evictable;
+        public bool IsLoadedInVram;
         public bool Failed;
+    }
+
+    private struct TouchSlot
+    {
+        public IntPtr Handle;
+        public Entry? Entry;
     }
 
     private delegate void PointerOrig(Texture2D self, int level, Rectangle? rect, IntPtr data, int length);
@@ -71,6 +91,10 @@ internal static class LazyTexturesPatch
     };
 
     private static readonly Dictionary<Texture, Entry> StandIns = new(ReferenceEqualityComparer.Instance);
+    private static readonly ConditionalWeakTable<Texture, Entry> EvictedAliases = new();
+    private static readonly Dictionary<IntPtr, Entry> LoadedByHandle = new();
+    private static readonly List<Entry> LoadedEntries = new();
+    private static readonly TouchSlot[] TouchRing = new TouchSlot[TouchRingMask + 1];
     private static readonly Dictionary<AssetRepository, Mod> RepositoryOwner = new(ReferenceEqualityComparer.Instance);
     private static readonly object Gate = new();
 
@@ -93,6 +117,15 @@ internal static class LazyTexturesPatch
     private static GraphicsDevice? _device;
     private static byte[]? _strip;
     private static bool _astcEnabled;
+    private static bool _lruEvictionEnabled;
+    private static long _vramBudgetBytes;
+    private static int _evictIdleTicks;
+    private static long _loadedEstimatedBytes;
+    private static volatile int _loadedCount;
+    private static int _frameCounter;
+    private static int _evictCursor;
+    private static int _totalEvictions;
+    private static bool _evictingInternal;
 
     internal static bool Active { get; private set; }
 
@@ -116,6 +149,14 @@ internal static class LazyTexturesPatch
 
         _device = device;
         _astcEnabled = string.Equals(Environment.GetEnvironmentVariable("TML_TEXTURE_MEMORY_SAVING"), "1", StringComparison.Ordinal);
+        _lruEvictionEnabled = !string.Equals(Environment.GetEnvironmentVariable("TML_LAZY_VRAM_LRU"), "0", StringComparison.Ordinal);
+        long totalRam = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        bool lowRam = config.LowEndCullMargins || (totalRam > 0 && totalRam <= 4500L * 1024L * 1024L);
+        _vramBudgetBytes = lowRam ? 96L * 1024L * 1024L : 192L * 1024L * 1024L;
+        _evictIdleTicks = lowRam ? 1800 : 3600;
+        _frameCounter = 0;
+        _evictCursor = 0;
+        _totalEvictions = 0;
 
         try
         {
@@ -315,7 +356,7 @@ internal static class LazyTexturesPatch
         if (pointer is not null)
         {
             created.Add(new Hook(pointer, (PointerHook)((orig, self, level, rect, data, length) =>
-                orig(Real(self), level, rect, data, length))));
+                orig(RealForMutation(self), level, rect, data, length))));
         }
 
         foreach (string name in new[] { "SaveAsPng", "SaveAsJpeg" })
@@ -345,17 +386,27 @@ internal static class LazyTexturesPatch
 
     private static void OnTextureDispose(TextureDisposeBoolOrig orig, Texture self, bool disposing)
     {
-        if (self is not null &&
-            _sentinelHandle != IntPtr.Zero &&
-            !ReferenceEquals(self, _sentinelTexture) &&
-            TextureHandleRef(self) == _sentinelHandle)
+        if (self is not null)
         {
-            lock (Gate)
+            IntPtr handle = TextureHandleRef(self);
+            if (_sentinelHandle != IntPtr.Zero &&
+                !ReferenceEquals(self, _sentinelTexture) &&
+                handle == _sentinelHandle)
             {
-                if (StandIns.ContainsKey(self))
+                bool isStandIn;
+                lock (Gate)
+                {
+                    isStandIn = StandIns.ContainsKey(self);
+                }
+
+                if (isStandIn || EvictedAliases.TryGetValue(self, out _))
                 {
                     return;
                 }
+            }
+            else if (!_evictingInternal && handle != IntPtr.Zero && _loadedCount > 0)
+            {
+                UntrackDisposedHandle(handle, self);
             }
         }
 
@@ -409,8 +460,18 @@ internal static class LazyTexturesPatch
             }
 
             Texture? tex = textures[i];
-            if (tex is null || TextureHandleRef(tex) != _sentinelHandle)
+            if (tex is null)
             {
+                continue;
+            }
+
+            IntPtr handle = TextureHandleRef(tex);
+            if (handle != _sentinelHandle)
+            {
+                if (_loadedCount > 0 && handle != IntPtr.Zero)
+                {
+                    TouchLoadedHandle(handle);
+                }
                 continue;
             }
 
@@ -439,10 +500,12 @@ internal static class LazyTexturesPatch
         Entry? entry;
         lock (Gate)
         {
-            if (!StandIns.TryGetValue(texture, out entry))
-            {
-                return texture;
-            }
+            StandIns.TryGetValue(texture, out entry);
+        }
+
+        if (entry is null && !EvictedAliases.TryGetValue(texture, out entry))
+        {
+            return texture;
         }
 
         if (entry.Failed)
@@ -453,6 +516,7 @@ internal static class LazyTexturesPatch
         Texture2D? current = entry.Asset.Value;
         if (current is not null && !ReferenceEquals(current, entry.StandIn) && !current.IsDisposed)
         {
+            entry.LastUsedFrame = _frameCounter;
             return current;
         }
 
@@ -539,12 +603,34 @@ internal static class LazyTexturesPatch
         return Bind(texture) as Texture2D ?? texture;
     }
 
+    internal static Texture2D RealForMutation(Texture2D texture)
+    {
+        if (texture is null)
+        {
+            return texture!;
+        }
+
+        Texture2D resolved = Bind(texture) as Texture2D ?? texture;
+        IntPtr handle = TextureHandleRef(resolved);
+        if (handle != IntPtr.Zero && _loadedCount > 0)
+        {
+            lock (Gate)
+            {
+                if (LoadedByHandle.TryGetValue(handle, out Entry? entry))
+                {
+                    entry.Evictable = false;
+                }
+            }
+        }
+        return resolved;
+    }
+
     public static void GetData1<T>(Texture2D t, T[] data) where T : struct => Real(t).GetData(data);
     public static void GetData3<T>(Texture2D t, T[] data, int start, int count) where T : struct => Real(t).GetData(data, start, count);
     public static void GetData5<T>(Texture2D t, int level, Rectangle? rect, T[] data, int start, int count) where T : struct => Real(t).GetData(level, rect, data, start, count);
-    public static void SetData1<T>(Texture2D t, T[] data) where T : struct => Real(t).SetData(data);
-    public static void SetData3<T>(Texture2D t, T[] data, int start, int count) where T : struct => Real(t).SetData(data, start, count);
-    public static void SetData5<T>(Texture2D t, int level, Rectangle? rect, T[] data, int start, int count) where T : struct => Real(t).SetData(level, rect, data, start, count);
+    public static void SetData1<T>(Texture2D t, T[] data) where T : struct => RealForMutation(t).SetData(data);
+    public static void SetData3<T>(Texture2D t, T[] data, int start, int count) where T : struct => RealForMutation(t).SetData(data, start, count);
+    public static void SetData5<T>(Texture2D t, int level, Rectangle? rect, T[] data, int start, int count) where T : struct => RealForMutation(t).SetData(level, rect, data, start, count);
 
     private static Asset<Texture2D>? TryDefer(string name)
     {
@@ -575,6 +661,10 @@ internal static class LazyTexturesPatch
             Asset = asset,
             StandIn = standIn,
             Repository = mod.Assets,
+            Width = width,
+            Height = height,
+            EstimatedBytes = EstimateVramBytes(width, height),
+            Evictable = (long)width * height >= MinEvictablePixels,
         };
 
         SubmitMethod!.Invoke(asset, new object[] { standIn, mod.RootContentSource });
@@ -680,6 +770,7 @@ internal static class LazyTexturesPatch
             Texture2D? real = entry.Asset.Value;
             if (entry.Asset.IsLoaded && real is not null && !ReferenceEquals(real, entry.StandIn) && !real.IsDisposed)
             {
+                MarkLoaded(entry, real);
                 return real;
             }
         }
@@ -902,6 +993,366 @@ internal static class LazyTexturesPatch
         list.Clear();
     }
 
+    internal static void OnPostUpdateEverything()
+    {
+        if (!Active || !_lruEvictionEnabled)
+        {
+            return;
+        }
+
+        int frame = ++_frameCounter;
+        if ((frame % EvictSweepIntervalTicks) != 0 || _loadedCount == 0 || Main.gameMenu)
+        {
+            return;
+        }
+
+        if (Volatile.Read(ref _loadedEstimatedBytes) <= _vramBudgetBytes)
+        {
+            return;
+        }
+
+        SweepColdTextures(_evictIdleTicks, MaxEvictChecksPerSweep, MaxEvictionsPerSweep);
+    }
+
+    internal static void OnWorldUnload()
+    {
+        if (!Active || !_lruEvictionEnabled || _loadedCount == 0)
+        {
+            return;
+        }
+
+        if (Program.IsMainThread)
+        {
+            int evicted = SweepColdTextures(idleThresholdTicks: 180, maxChecks: LoadedEntries.Count, maxEvictions: 256);
+            if (evicted > 0)
+            {
+                Console.WriteLine($"[MobilePerfLazyTex] World unload LRU evicted {evicted} cold texture(s) (live={_loadedEstimatedBytes / (1024L * 1024L)} MiB).");
+            }
+        }
+    }
+
+    internal static void OnMemoryTrim(bool critical)
+    {
+        if (!Active || !_lruEvictionEnabled || _loadedCount == 0 || !Program.IsMainThread)
+        {
+            return;
+        }
+
+        int idleThreshold = critical ? 300 : 900;
+        int maxEvictions = critical ? 96 : 32;
+        int evicted = SweepColdTextures(idleThreshold, maxChecks: Math.Min(LoadedEntries.Count, 256), maxEvictions: maxEvictions);
+        if (evicted > 0)
+        {
+            Console.WriteLine($"[MobilePerfLazyTex] Memory trim LRU evicted {evicted} cold texture(s) (live={_loadedEstimatedBytes / (1024L * 1024L)} MiB).");
+        }
+    }
+
+    private static int EstimateVramBytes(int width, int height)
+    {
+        long pixels = (long)width * height;
+        if (pixels <= 0)
+        {
+            return 1024;
+        }
+
+        long bytes;
+        if (!_astcEnabled)
+        {
+            bytes = pixels * 4L;
+        }
+        else
+        {
+            int maxDim = Math.Max(width, height);
+            if (pixels <= 16384L || maxDim <= 128)
+            {
+                bytes = pixels; // ASTC 4x4: 8 bpp = 1 B/px
+            }
+            else if (pixels >= 524288L && maxDim >= 1024)
+            {
+                bytes = (pixels + 3L) / 4L; // ASTC 8x8: 2 bpp = 0.25 B/px
+            }
+            else
+            {
+                bytes = (pixels * 4L + 8L) / 9L; // ASTC 6x6: 3.56 bpp
+            }
+        }
+
+        return (int)Math.Clamp(bytes, 1024L, int.MaxValue);
+    }
+
+    private static void MarkLoaded(Entry entry, Texture2D real)
+    {
+        IntPtr handle = TextureHandleRef(real);
+        if (handle == IntPtr.Zero || handle == _sentinelHandle)
+        {
+            return;
+        }
+
+        entry.LastUsedFrame = _frameCounter;
+        if (entry.IsLoadedInVram && entry.LoadedHandle == handle)
+        {
+            return;
+        }
+
+        lock (Gate)
+        {
+            if (entry.IsLoadedInVram)
+            {
+                if (entry.LoadedHandle != IntPtr.Zero)
+                {
+                    LoadedByHandle.Remove(entry.LoadedHandle);
+                }
+            }
+            else
+            {
+                LoadedEntries.Add(entry);
+                _loadedEstimatedBytes += entry.EstimatedBytes;
+            }
+
+            entry.IsLoadedInVram = true;
+            entry.LoadedHandle = handle;
+            entry.LoadedTexture = real;
+            LoadedByHandle[handle] = entry;
+            _loadedCount = LoadedEntries.Count;
+        }
+
+        int ringSlot = HashHandle(handle);
+        TouchRing[ringSlot].Handle = handle;
+        TouchRing[ringSlot].Entry = entry;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int HashHandle(IntPtr handle)
+    {
+        ulong h = (ulong)handle.ToInt64();
+        return (int)(((h >> 4) ^ (h >> 11)) & TouchRingMask);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void TouchLoadedHandle(IntPtr handle)
+    {
+        int slot = HashHandle(handle);
+        ref TouchSlot cached = ref TouchRing[slot];
+        if (cached.Handle == handle && cached.Entry is Entry hit)
+        {
+            hit.LastUsedFrame = _frameCounter;
+            return;
+        }
+
+        Entry? found;
+        lock (Gate)
+        {
+            LoadedByHandle.TryGetValue(handle, out found);
+        }
+
+        if (found is not null)
+        {
+            found.LastUsedFrame = _frameCounter;
+            cached.Handle = handle;
+            cached.Entry = found;
+        }
+    }
+
+    private static void UntrackDisposedHandle(IntPtr handle, Texture self)
+    {
+        lock (Gate)
+        {
+            if (!LoadedByHandle.TryGetValue(handle, out Entry? entry) || !ReferenceEquals(entry.LoadedTexture, self))
+            {
+                return;
+            }
+
+            LoadedByHandle.Remove(handle);
+            LoadedEntries.Remove(entry);
+            _loadedEstimatedBytes = Math.Max(0, _loadedEstimatedBytes - entry.EstimatedBytes);
+            entry.IsLoadedInVram = false;
+            entry.LoadedHandle = IntPtr.Zero;
+            entry.LoadedTexture = null;
+            _loadedCount = LoadedEntries.Count;
+        }
+
+        int slot = HashHandle(handle);
+        if (TouchRing[slot].Handle == handle)
+        {
+            TouchRing[slot].Handle = IntPtr.Zero;
+            TouchRing[slot].Entry = null;
+        }
+    }
+
+    private static int SweepColdTextures(int idleThresholdTicks, int maxChecks, int maxEvictions)
+    {
+        GraphicsDevice? gd = _device;
+        if (gd is null || !Program.IsMainThread || _sentinelHandle == IntPtr.Zero || maxChecks <= 0 || maxEvictions <= 0)
+        {
+            return 0;
+        }
+
+        Span<IntPtr> boundHandles = stackalloc IntPtr[20];
+        int boundCount = CollectBoundHandles(gd, boundHandles);
+
+        int evicted = 0;
+        int now = _frameCounter;
+        for (int check = 0; check < maxChecks && evicted < maxEvictions; check++)
+        {
+            Entry? candidate = null;
+            lock (Gate)
+            {
+                int count = LoadedEntries.Count;
+                if (count == 0)
+                {
+                    break;
+                }
+
+                if (_evictCursor >= count)
+                {
+                    _evictCursor = 0;
+                }
+
+                candidate = LoadedEntries[_evictCursor++];
+            }
+
+            if (candidate is null || !candidate.Evictable || !candidate.IsLoadedInVram)
+            {
+                continue;
+            }
+
+            if (now - candidate.LastUsedFrame < idleThresholdTicks)
+            {
+                continue;
+            }
+
+            IntPtr handle = candidate.LoadedHandle;
+            if (handle == IntPtr.Zero || IsHandleBound(handle, boundHandles.Slice(0, boundCount)))
+            {
+                continue;
+            }
+
+            if (TryEvictEntry(candidate))
+            {
+                evicted++;
+            }
+        }
+
+        _totalEvictions += evicted;
+        return evicted;
+    }
+
+    private static int CollectBoundHandles(GraphicsDevice gd, Span<IntPtr> dest)
+    {
+        int n = 0;
+        try
+        {
+            TextureCollection ps = gd.Textures;
+            for (int i = 0; i < 16 && n < dest.Length; i++)
+            {
+                Texture? t = ps[i];
+                if (t is not null)
+                {
+                    IntPtr h = TextureHandleRef(t);
+                    if (h != IntPtr.Zero && h != _sentinelHandle)
+                    {
+                        dest[n++] = h;
+                    }
+                }
+            }
+
+            TextureCollection vs = gd.VertexTextures;
+            for (int i = 0; i < 4 && n < dest.Length; i++)
+            {
+                Texture? t = vs[i];
+                if (t is not null)
+                {
+                    IntPtr h = TextureHandleRef(t);
+                    if (h != IntPtr.Zero && h != _sentinelHandle)
+                    {
+                        dest[n++] = h;
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return n;
+    }
+
+    private static bool IsHandleBound(IntPtr handle, ReadOnlySpan<IntPtr> bound)
+    {
+        for (int i = 0; i < bound.Length; i++)
+        {
+            if (bound[i] == handle)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TryEvictEntry(Entry entry)
+    {
+        lock (entry)
+        {
+            Texture2D? real = entry.LoadedTexture;
+            if (!entry.IsLoadedInVram || !entry.Evictable || real is null || real.IsDisposed ||
+                !ReferenceEquals(entry.Asset.Value, real))
+            {
+                return false;
+            }
+
+            IntPtr oldHandle = entry.LoadedHandle;
+            lock (Gate)
+            {
+                if (oldHandle != IntPtr.Zero)
+                {
+                    LoadedByHandle.Remove(oldHandle);
+                }
+
+                LoadedEntries.Remove(entry);
+                _loadedEstimatedBytes = Math.Max(0, _loadedEstimatedBytes - entry.EstimatedBytes);
+                entry.IsLoadedInVram = false;
+                entry.LoadedHandle = IntPtr.Zero;
+                entry.LoadedTexture = null;
+                _loadedCount = LoadedEntries.Count;
+            }
+
+            if (oldHandle != IntPtr.Zero)
+            {
+                int slot = HashHandle(oldHandle);
+                if (TouchRing[slot].Handle == oldHandle)
+                {
+                    TouchRing[slot].Handle = IntPtr.Zero;
+                    TouchRing[slot].Entry = null;
+                }
+            }
+
+            try
+            {
+                _evictingInternal = true;
+                // SubmitLoadedContent calls real.Dispose() (freeing VRAM & native ASTC original)
+                // and swaps entry.Asset.Value back to entry.StandIn preserving Width/Height.
+                SubmitMethod!.Invoke(entry.Asset, new object[] { entry.StandIn, entry.Asset.Source });
+                SetWaitMethod!.Invoke(entry.Asset, new object[] { (Action)(() => Resolve(entry)) });
+
+                // Protect any mod that cached `real` directly: re-arm it as a weak sentinel alias
+                // so drawing or reading it seamlessly reloads from .ta4/.ta6/.ta8 disk cache.
+                TextureHandleRef(real) = _sentinelHandle;
+                DisposedField?.SetValue(real, false);
+                GC.SuppressFinalize(real);
+                EvictedAliases.AddOrUpdate(real, entry);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                _evictingInternal = false;
+            }
+        }
+    }
+
     private static void Reset()
     {
         Active = false;
@@ -919,7 +1370,14 @@ internal static class LazyTexturesPatch
                 }
             }
             StandIns.Clear();
+            EvictedAliases.Clear();
+            LoadedByHandle.Clear();
+            LoadedEntries.Clear();
+            Array.Clear(TouchRing, 0, TouchRing.Length);
             RepositoryOwner.Clear();
+            _loadedEstimatedBytes = 0;
+            _loadedCount = 0;
+            _evictCursor = 0;
         }
         _device = null;
         _strip = null;

@@ -227,6 +227,7 @@ public static class PerfPatchManager
             }
             if (!ShaderWarmupPatch.IsOrbitStageActive)
             {
+                IoAndAssetLoadFastPathPatch.AdviseTmodMmapsDontNeed();
                 bridge?.PurgeNativeMemory(aggressive: false);
             }
         });
@@ -292,6 +293,10 @@ public static class PerfPatchManager
             PerfFixes.EntityReplayPatch.OnWorldUnload();
             PerfFixes.MultiplayerPerfPatch.OnWorldUnload();
             PerfFixes.ModPackFixesCoordinator.OnWorldUnload();
+            PerfFixes.LazyTexturesPatch.OnWorldUnload();
+            IoAndAssetLoadFastPathPatch.AdviseTmodMmapsDontNeed();
+            ActiveEntityIndexPatch.OnWorldUnload();
+            HudStringCachePatch.OnWorldUnload();
             SpatialGridAndRecipePatch.OnWorldUnload();
 
             PerfConfig cfg = CurrentConfig;
@@ -323,6 +328,7 @@ public static class PerfPatchManager
         if (!Main.dedServ)
         {
             PerfFixes.LazyMusicPatch.OnPostUpdateEverything();
+            PerfFixes.LazyTexturesPatch.OnPostUpdateEverything();
             PerfFixes.TextureAheadPatch.OnPostUpdateEverything();
             PerfFixes.SectionsAheadPatch.OnPostUpdateEverything();
             PerfFixes.MultiplayerPerfPatch.OnPostUpdateEverything();
@@ -538,6 +544,21 @@ public static class PerfPatchManager
         }
 
         foreach (IDisposable hook in SpatialGridAndRecipePatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in ActiveEntityIndexPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in PlayerDrawLayerCachePatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in HudStringCachePatch.Install(config))
         {
             RegisterModHook(hook);
         }
