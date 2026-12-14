@@ -1,17 +1,13 @@
 using System;
 using System.Buffers;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
-using System.IO.MemoryMappedFiles;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.Arm;
-using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 using Microsoft.Xna.Framework.Graphics;
@@ -53,22 +49,14 @@ internal static class IoAndAssetLoadFastPathPatch
     private const BindingFlags AnyFlags =
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
-    private const int WorldSaveStreamBufferBytes = 256 * 1024;
-    private const int WorldSaveMaxQueuedChunks = 4;
+    private const int WorldSaveStreamBufferBytes = 128 * 1024;
     private const int RandomAccessReadAheadBytes = 4096;
-    private const long MinMmapTmodBytes = 64 * 1024;
-    private const long MaxSingleMmapTmodBytes = 512L * 1024L * 1024L;
-    private const int MinCacheSkipMediaBytes = 4096;
 
     private delegate void InternalSaveWorldOrig(bool useCloudSaving, bool resetTime);
     private delegate void InternalSaveWorldHook(InternalSaveWorldOrig orig, bool useCloudSaving, bool resetTime);
 
     private delegate Stream TmodGetStreamOrig(TmodFile self, TmodFile.FileEntry entry, bool newFileStream);
     private delegate Stream TmodGetStreamHook(TmodGetStreamOrig orig, TmodFile self, TmodFile.FileEntry entry, bool newFileStream);
-    private delegate void TmodCloseOrig(TmodFile self);
-    private delegate void TmodCloseHook(TmodCloseOrig orig, TmodFile self);
-    private delegate void TmodCacheFilesOrig(TmodFile self, ISet<string>? skip);
-    private delegate void TmodCacheFilesHook(TmodCacheFilesOrig orig, TmodFile self, ISet<string>? skip);
 
     private delegate void RegisterReaderOrig(AssetReaderCollection self, IAssetReader reader, string[] extensions);
     private delegate void RegisterReaderHook(RegisterReaderOrig orig, AssetReaderCollection self, IAssetReader reader, string[] extensions);
@@ -79,9 +67,6 @@ internal static class IoAndAssetLoadFastPathPatch
     private delegate void LoadModTranslationsOrig(GameCulture culture);
     private delegate void LoadModTranslationsHook(LoadModTranslationsOrig orig, GameCulture culture);
     private delegate List<(string key, string value)> LoadSingleModTranslationsDelegate(TmodFile tModFile, GameCulture culture);
-
-    private delegate void TagIoToStreamOrig(TagCompound root, Stream stream, bool compress);
-    private delegate void TagIoToStreamHook(TagIoToStreamOrig orig, TagCompound root, Stream stream, bool compress);
 
     private static LoadSingleModTranslationsDelegate? _loadSingleModTranslations;
 
@@ -105,28 +90,12 @@ internal static class IoAndAssetLoadFastPathPatch
     private static Action<string, bool>? _worldIoSave;
     private static Action<object>? _logTerrariaError;
 
-    // ---- #60 + Wave 8 #10 TmodFile mmap & accessors ----
+    // ---- #60 TmodFile accessors ----
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "fileStream")]
     private static extern ref FileStream? TmodFileStreamRef(TmodFile file);
 
-    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "fileTable")]
-    private static extern ref TmodFile.FileEntry[]? TmodFileTableRef(TmodFile file);
-
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "cachedBytes")]
     private static extern ref byte[]? EntryCachedBytesRef(TmodFile.FileEntry entry);
-
-    private static readonly object MmapLock = new();
-    private static readonly ConditionalWeakTable<TmodFile, MmapTmodBacking> TmodMmaps = new();
-    private static readonly List<WeakReference<MmapTmodBacking>> ActiveMmapRefs = new();
-    private static readonly long MaxTotalMmapBytes = IntPtr.Size >= 8 ? 2048L * 1024L * 1024L : 256L * 1024L * 1024L;
-    private static long _totalMappedBytes;
-    private static bool _mmapEnabled = true;
-    private static bool _lowRamMmapSkip;
-
-    internal static bool IsLowRamMmapMode => _lowRamMmapSkip;
-
-    [DllImport("main", EntryPoint = "tml_madvise_dontneed")]
-    private static extern int NativeMadviseDontNeed(nint addr, nuint length);
 
     // ---- #61 RawImgReader accessor ----
     private static FieldInfo? _rawImgGraphicsDeviceField;
@@ -137,7 +106,6 @@ internal static class IoAndAssetLoadFastPathPatch
         var order = new DetourConfig("app.com.tmlpocket.perf.iofast", priority: 910);
 
         bool worldSaveOk = TryInstallWorldSaveStream(created, order);
-        bool fastGzipTagIoOk = TryInstallFastTagIoGzip(created, order);
         bool tmodRandomAccessOk = TryInstallTmodRandomAccess(created, order);
         bool rawImgPoolOk = TryInstallRawImgPooling(created, order);
         bool pngSimdOk = TryInstallPngPreMultiplySimd(created, order);
@@ -146,9 +114,8 @@ internal static class IoAndAssetLoadFastPathPatch
         if (created.Count > 0)
         {
             Console.WriteLine(
-                $"[MobilePerfIO] Active: streamWorldSave={(worldSaveOk ? "on:chunked-async" : "off")}, " +
-                $"nativeTagGzip={(fastGzipTagIoOk ? "on" : "off")}, " +
-                $"tmodRandomAccess={(tmodRandomAccessOk ? "on:mmap" : "off")}, " +
+                $"[MobilePerfIO] Active: streamWorldSave={(worldSaveOk ? "on" : "off")}, " +
+                $"tmodRandomAccess={(tmodRandomAccessOk ? "on" : "off")}, " +
                 $"pooledRawImg={(rawImgPoolOk ? "on" : "off")}, " +
                 $"pngPremulSimd={(pngSimdOk ? (AdvSimd.IsSupported ? "on:neon" : "on:scalar-nodiv") : "off")}, " +
                 $"parallelLoc={(parallelLocOk ? "on" : "off")}.");
@@ -293,19 +260,15 @@ internal static class IoAndAssetLoadFastPathPatch
         try
         {
             ClearReadOnlyAttribute(tmpPath);
-            // Wave 9 #21: Pooled double-buffered async chunk writer drains 256 KiB chunks to
-            // flash concurrently on a background thread while SaveWorld_Version2 serializes tiles,
-            // draining automatically before the final header-pointer Seek back to offset 0.
-            bool useChunkedAsync = !string.Equals(
-                Environment.GetEnvironmentVariable("TML_ASYNC_CHUNKED_SAVE"), "0", StringComparison.Ordinal);
-            using (var rawStream = new FileStream(
+            // Stream directly to a temporary file instead of growing a 7->14->28 MiB MemoryStream,
+            // calling ToArray(), and reading/rewriting full-world byte[] copies through the LOH.
+            using (var writeStream = new FileStream(
                 tmpPath,
                 FileMode.Create,
                 FileAccess.Write,
                 FileShare.None,
-                useChunkedAsync ? 4096 : WorldSaveStreamBufferBytes,
+                WorldSaveStreamBufferBytes,
                 FileOptions.SequentialScan))
-            using (Stream writeStream = useChunkedAsync ? new ChunkedAsyncFileWriteStream(rawStream) : rawStream)
             using (var writer = new BinaryWriter(writeStream))
             {
                 WorldFile.SaveWorld_Version2(writer);
@@ -365,265 +328,6 @@ internal static class IoAndAssetLoadFastPathPatch
         }
     }
 
-    private static bool TryInstallFastTagIoGzip(List<IDisposable> created, DetourConfig order)
-    {
-        try
-        {
-            if (string.Equals(Environment.GetEnvironmentVariable("TML_NATIVE_TAGIO_GZIP"), "0", StringComparison.Ordinal))
-            {
-                return false;
-            }
-
-            MethodInfo? toStream = typeof(TagIO).GetMethod(
-                nameof(TagIO.ToStream),
-                AnyFlags,
-                null,
-                new[] { typeof(TagCompound), typeof(Stream), typeof(bool) },
-                null);
-            if (toStream is null || HasExternalHooks(toStream))
-            {
-                return false;
-            }
-
-            created.Add(new Hook(toStream, (TagIoToStreamHook)OnTagIoToStream, order));
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[MobilePerfIO] nativeTagGzip skipped: {ex.Message}");
-            return false;
-        }
-    }
-
-    private static void OnTagIoToStream(TagIoToStreamOrig orig, TagCompound root, Stream stream, bool compress)
-    {
-        if (!compress || root is null || stream is null)
-        {
-            orig(root!, stream!, compress);
-            return;
-        }
-
-        // Native CoreCLR zlib (CompressionLevel.Fastest) replaces pure-C# Ionic.Zlib.GZipStream
-        // with standard RFC 1952 GZip output at 3-5x higher throughput on mobile CPUs.
-        using var gzip = new GZipStream(stream, CompressionLevel.Fastest, leaveOpen: true);
-        using var buffered = new BufferedStream(gzip, 64 * 1024);
-        orig(root, buffered, false);
-        buffered.Flush();
-    }
-
-    /// <summary>
-    /// Pooled seek-compatible asynchronous chunk writer: fills 256 KiB <see cref="ArrayPool{T}"/>
-    /// buffers during sequential world serialization while a background worker drains completed
-    /// chunks to flash, automatically draining before any non-append <see cref="Seek"/>.
-    /// </summary>
-    internal sealed class ChunkedAsyncFileWriteStream : Stream
-    {
-        private readonly FileStream _inner;
-        private readonly BlockingCollection<(byte[] Buffer, int Count)> _queue;
-        private readonly Task _writerTask;
-        private byte[]? _currentBuf;
-        private int _currentPos;
-        private long _logicalPos;
-        private long _logicalLen;
-        private Exception? _writerError;
-        private bool _asyncDrained;
-        private bool _disposed;
-
-        internal ChunkedAsyncFileWriteStream(FileStream inner)
-        {
-            _inner = inner;
-            _queue = new BlockingCollection<(byte[], int)>(WorldSaveMaxQueuedChunks);
-            _currentBuf = ArrayPool<byte>.Shared.Rent(WorldSaveStreamBufferBytes);
-            _writerTask = Task.Factory.StartNew(
-                DrainLoop,
-                CancellationToken.None,
-                TaskCreationOptions.LongRunning,
-                TaskScheduler.Default);
-        }
-
-        private void DrainLoop()
-        {
-            try
-            {
-                foreach (var (buf, count) in _queue.GetConsumingEnumerable())
-                {
-                    try
-                    {
-                        if (count > 0)
-                        {
-                            _inner.Write(buf, 0, count);
-                        }
-                    }
-                    finally
-                    {
-                        ArrayPool<byte>.Shared.Return(buf);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _writerError = ex;
-            }
-        }
-
-        public override bool CanRead => false;
-        public override bool CanSeek => true;
-        public override bool CanWrite => !_disposed;
-        public override long Length => _asyncDrained ? _inner.Length : _logicalLen;
-
-        public override long Position
-        {
-            get => _asyncDrained ? _inner.Position : _logicalPos;
-            set => Seek(value, SeekOrigin.Begin);
-        }
-
-        private void ThrowIfWriterFailed()
-        {
-            if (_writerError is not null)
-            {
-                throw new IOException("Async world save writer failed.", _writerError);
-            }
-        }
-
-        private void EnqueueCurrentChunk()
-        {
-            if (_currentBuf is null || _currentPos == 0)
-            {
-                return;
-            }
-
-            ThrowIfWriterFailed();
-            _queue.Add((_currentBuf, _currentPos));
-            _currentBuf = ArrayPool<byte>.Shared.Rent(WorldSaveStreamBufferBytes);
-            _currentPos = 0;
-        }
-
-        private void TransitionToDirectMode()
-        {
-            if (_asyncDrained)
-            {
-                return;
-            }
-
-            if (_currentBuf is not null && _currentPos > 0)
-            {
-                _queue.Add((_currentBuf, _currentPos));
-                _currentBuf = null;
-                _currentPos = 0;
-            }
-            else if (_currentBuf is not null)
-            {
-                ArrayPool<byte>.Shared.Return(_currentBuf);
-                _currentBuf = null;
-            }
-
-            _queue.CompleteAdding();
-            _writerTask.GetAwaiter().GetResult();
-            _asyncDrained = true;
-            ThrowIfWriterFailed();
-        }
-
-        public override void Write(byte[] buffer, int offset, int count) =>
-            Write(buffer.AsSpan(offset, count));
-
-        public override void Write(ReadOnlySpan<byte> buffer)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_asyncDrained)
-            {
-                _inner.Write(buffer);
-                return;
-            }
-
-            ThrowIfWriterFailed();
-            while (!buffer.IsEmpty)
-            {
-                int space = WorldSaveStreamBufferBytes - _currentPos;
-                int take = Math.Min(space, buffer.Length);
-                buffer.Slice(0, take).CopyTo(_currentBuf.AsSpan(_currentPos, take));
-                _currentPos += take;
-                _logicalPos += take;
-                if (_logicalPos > _logicalLen)
-                {
-                    _logicalLen = _logicalPos;
-                }
-                buffer = buffer.Slice(take);
-                if (_currentPos == WorldSaveStreamBufferBytes)
-                {
-                    EnqueueCurrentChunk();
-                }
-            }
-        }
-
-        public override void WriteByte(byte value)
-        {
-            if (!_asyncDrained && _currentBuf is not null && _currentPos < WorldSaveStreamBufferBytes)
-            {
-                _currentBuf[_currentPos++] = value;
-                _logicalPos++;
-                if (_logicalPos > _logicalLen)
-                {
-                    _logicalLen = _logicalPos;
-                }
-                if (_currentPos == WorldSaveStreamBufferBytes)
-                {
-                    EnqueueCurrentChunk();
-                }
-                return;
-            }
-
-            Span<byte> b = stackalloc byte[1] { value };
-            Write(b);
-        }
-
-        public override long Seek(long offset, SeekOrigin origin)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            TransitionToDirectMode();
-            return _inner.Seek(offset, origin);
-        }
-
-        public override void Flush()
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            TransitionToDirectMode();
-            _inner.Flush();
-        }
-
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override void SetLength(long value)
-        {
-            TransitionToDirectMode();
-            _inner.SetLength(value);
-        }
-
-        protected override void Dispose(bool disposing)
-        {
-            if (!_disposed)
-            {
-                _disposed = true;
-                if (disposing)
-                {
-                    try
-                    {
-                        TransitionToDirectMode();
-                        _inner.Flush();
-                    }
-                    finally
-                    {
-                        if (_currentBuf is not null)
-                        {
-                            ArrayPool<byte>.Shared.Return(_currentBuf);
-                            _currentBuf = null;
-                        }
-                        _queue.Dispose();
-                    }
-                }
-            }
-            base.Dispose(disposing);
-        }
-    }
-
     private static void ClearReadOnlyAttribute(string path)
     {
         try
@@ -665,7 +369,6 @@ internal static class IoAndAssetLoadFastPathPatch
     {
         try
         {
-            _mmapEnabled = !string.Equals(Environment.GetEnvironmentVariable("TML_TMOD_MMAP"), "0", StringComparison.Ordinal);
             FieldInfo? fsField = typeof(TmodFile).GetField("fileStream", AnyFlags);
             FieldInfo? cachedBytesField = typeof(TmodFile.FileEntry).GetField("cachedBytes", AnyFlags);
             MethodInfo? getStream = typeof(TmodFile).GetMethod(
@@ -682,24 +385,6 @@ internal static class IoAndAssetLoadFastPathPatch
             }
 
             created.Add(new Hook(getStream, (TmodGetStreamHook)OnTmodGetStream, order));
-
-            if (_mmapEnabled)
-            {
-                MethodInfo? closeMethod = typeof(TmodFile).GetMethod("Close", AnyFlags, null, Type.EmptyTypes, null);
-                if (closeMethod is not null && !HasExternalHooks(closeMethod))
-                {
-                    created.Add(new Hook(closeMethod, (TmodCloseHook)OnTmodClose, order));
-                }
-
-                FieldInfo? fileTableField = typeof(TmodFile).GetField("fileTable", AnyFlags);
-                MethodInfo? cacheFiles = typeof(TmodFile).GetMethod(
-                    "CacheFiles", AnyFlags, null, new[] { typeof(ISet<string>) }, null);
-                if (fileTableField is not null && cacheFiles is not null && !HasExternalHooks(cacheFiles))
-                {
-                    created.Add(new Hook(cacheFiles, (TmodCacheFilesHook)OnTmodCacheFiles, order));
-                }
-            }
-
             return true;
         }
         catch (Exception ex)
@@ -709,330 +394,15 @@ internal static class IoAndAssetLoadFastPathPatch
         }
     }
 
-    internal static void AdviseTmodMmapsDontNeed()
-    {
-        if (!_mmapEnabled)
-        {
-            return;
-        }
-
-        List<MmapTmodBacking>? snapshot = null;
-        lock (MmapLock)
-        {
-            for (int i = ActiveMmapRefs.Count - 1; i >= 0; i--)
-            {
-                if (ActiveMmapRefs[i].TryGetTarget(out MmapTmodBacking? b) && b.TryAddRef())
-                {
-                    snapshot ??= new List<MmapTmodBacking>();
-                    snapshot.Add(b);
-                }
-                else
-                {
-                    ActiveMmapRefs.RemoveAt(i);
-                }
-            }
-        }
-
-        if (snapshot is null)
-        {
-            return;
-        }
-
-        int advised = 0;
-        for (int i = 0; i < snapshot.Count; i++)
-        {
-            MmapTmodBacking b = snapshot[i];
-            try
-            {
-                if (b.AdviseDontNeedRange(0, b.FileLength))
-                {
-                    advised++;
-                }
-            }
-            finally
-            {
-                b.ReleaseRef();
-            }
-        }
-
-        if (advised > 0)
-        {
-            Console.WriteLine($"[MobilePerfIO] madvise(MADV_DONTNEED) reclaimed cold pages across {advised} mmap .tmod archive(s).");
-        }
-    }
-
-    private static void OnTmodClose(TmodCloseOrig orig, TmodFile self)
-    {
-        orig(self);
-        if (self is null || TmodFileStreamRef(self) is not null)
-        {
-            return;
-        }
-
-        MmapTmodBacking? toRelease = null;
-        lock (MmapLock)
-        {
-            if (TmodMmaps.TryGetValue(self, out MmapTmodBacking? existing))
-            {
-                TmodMmaps.Remove(self);
-                toRelease = existing;
-            }
-        }
-
-        toRelease?.ReleaseRef();
-    }
-
-    private static unsafe void OnTmodCacheFiles(TmodCacheFilesOrig orig, TmodFile self, ISet<string>? skip)
-    {
-        if (!_mmapEnabled || self is null)
-        {
-            orig(self!, skip);
-            return;
-        }
-
-        FileStream? baseFs = TmodFileStreamRef(self);
-        TmodFile.FileEntry[]? table = TmodFileTableRef(self);
-        if (baseFs is null || table is null || table.Length == 0)
-        {
-            orig(self, skip);
-            return;
-        }
-
-        MmapTmodBacking? backing = TryGetOrCreateMmap(self, baseFs);
-        if (backing is null)
-        {
-            orig(self, skip);
-            return;
-        }
-
-        try
-        {
-            long totalRam = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
-            string? skipMediaEnv = Environment.GetEnvironmentVariable("TML_MMAP_SKIP_MEDIA");
-            bool skipColdMedia = string.Equals(skipMediaEnv, "1", StringComparison.Ordinal) ||
-                (!string.Equals(skipMediaEnv, "0", StringComparison.Ordinal) &&
-                 ((totalRam > 0 && totalRam <= 5120L * 1024L * 1024L) || IntPtr.Size < 8));
-            _lowRamMmapSkip = skipColdMedia;
-
-            // Copy cached small entries directly from the mmap view (zero Seek/ReadBytes syscalls).
-            // On high-RAM 64-bit devices keep <= 128 KiB textures/shaders/xnb in managed cachedBytes
-            // to match sequential baseline Phase Load speed and avoid random flash page faults.
-            long fileLen = backing.FileLength;
-            long endOffset = table[0].Offset;
-            for (int i = 0; i < table.Length; i++)
-            {
-                TmodFile.FileEntry entry = table[i];
-                int compLen = entry.CompressedLength;
-                long entryEnd = (long)entry.Offset + compLen;
-                if (entryEnd > endOffset)
-                {
-                    endOffset = entryEnd;
-                }
-
-                bool skipMedia = compLen >= MinCacheSkipMediaBytes &&
-                    (skipColdMedia ? IsColdMediaAssetName(entry.Name) : IsAudioAssetName(entry.Name));
-                if (compLen > 131072 || skipMedia || (skip is not null && skip.Contains(entry.Name)))
-                {
-                    continue;
-                }
-
-                if (compLen <= 0)
-                {
-                    EntryCachedBytesRef(entry) = Array.Empty<byte>();
-                }
-                else if (entry.Offset >= 0 && entryEnd <= fileLen)
-                {
-                    EntryCachedBytesRef(entry) = new ReadOnlySpan<byte>(backing.BasePtr + entry.Offset, compLen).ToArray();
-                }
-                else
-                {
-                    baseFs.Seek(entry.Offset, SeekOrigin.Begin);
-                    EntryCachedBytesRef(entry) = baseFs.ReadBytes(compLen);
-                }
-            }
-
-            if (endOffset >= 0 && endOffset <= fileLen)
-            {
-                baseFs.Seek(endOffset, SeekOrigin.Begin);
-            }
-        }
-        catch
-        {
-            orig(self, skip);
-        }
-        finally
-        {
-            backing.ReleaseRef();
-        }
-    }
-
-    private static bool IsAudioAssetName(string? name)
-    {
-        if (string.IsNullOrEmpty(name))
-        {
-            return false;
-        }
-
-        return name.EndsWith(".ogg", StringComparison.OrdinalIgnoreCase) ||
-               name.EndsWith(".mp3", StringComparison.OrdinalIgnoreCase) ||
-               name.EndsWith(".wav", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool IsColdMediaAssetName(string? name)
-    {
-        if (string.IsNullOrEmpty(name))
-        {
-            return false;
-        }
-
-        return name.EndsWith(".rawimg", StringComparison.OrdinalIgnoreCase) ||
-               name.EndsWith(".png", StringComparison.OrdinalIgnoreCase) ||
-               name.EndsWith(".ogg", StringComparison.OrdinalIgnoreCase) ||
-               name.EndsWith(".mp3", StringComparison.OrdinalIgnoreCase) ||
-               name.EndsWith(".wav", StringComparison.OrdinalIgnoreCase) ||
-               name.EndsWith(".xnb", StringComparison.OrdinalIgnoreCase) ||
-               name.EndsWith(".fx", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool ShouldAdviseDontNeedOnDispose(TmodFile.FileEntry entry)
-    {
-        if (IsAudioAssetName(entry.Name))
-        {
-            return true;
-        }
-
-        return _lowRamMmapSkip && entry.CompressedLength >= 131072;
-    }
-
-    private static MmapTmodBacking? TryGetOrCreateMmap(TmodFile file, FileStream baseFs)
-    {
-        if (!_mmapEnabled)
-        {
-            return null;
-        }
-
-        lock (MmapLock)
-        {
-            if (TmodMmaps.TryGetValue(file, out MmapTmodBacking? existing))
-            {
-                if (existing.TryAddRef())
-                {
-                    return existing;
-                }
-                TmodMmaps.Remove(file);
-            }
-        }
-
-        long len;
-        try
-        {
-            len = baseFs.Length;
-        }
-        catch
-        {
-            return null;
-        }
-
-        if (len < MinMmapTmodBytes || len > MaxSingleMmapTmodBytes)
-        {
-            return null;
-        }
-
-        if (Interlocked.Read(ref _totalMappedBytes) + len > MaxTotalMmapBytes)
-        {
-            return null;
-        }
-
-        MmapTmodBacking? created = null;
-        try
-        {
-            created = MmapTmodBacking.TryCreate(baseFs, len);
-            if (created is null)
-            {
-                return null;
-            }
-
-            lock (MmapLock)
-            {
-                if (TmodMmaps.TryGetValue(file, out MmapTmodBacking? raced) && raced.TryAddRef())
-                {
-                    created.ReleaseRef();
-                    return raced;
-                }
-
-                // Table holds 1 ref, caller gets 1 ref.
-                if (!created.TryAddRef())
-                {
-                    created.ReleaseRef();
-                    return null;
-                }
-
-                TmodMmaps.AddOrUpdate(file, created);
-                ActiveMmapRefs.Add(new WeakReference<MmapTmodBacking>(created));
-                return created;
-            }
-        }
-        catch
-        {
-            created?.ReleaseRef();
-            return null;
-        }
-    }
-
-    private static void TryNativeMadviseDontNeed(nint address, long length)
-    {
-        if (!OperatingSystem.IsAndroid() || address == 0 || length <= 0)
-        {
-            return;
-        }
-
-        try
-        {
-            _ = NativeMadviseDontNeed(address, (nuint)length);
-        }
-        catch
-        {
-        }
-    }
-
     private static Stream OnTmodGetStream(TmodGetStreamOrig orig, TmodFile self, TmodFile.FileEntry entry, bool newFileStream)
     {
-        if (self is null || entry is null || EntryCachedBytesRef(entry) is not null)
+        if (!newFileStream || self is null || entry is null || EntryCachedBytesRef(entry) is not null)
         {
             return orig(self!, entry!, newFileStream);
         }
 
         FileStream? baseFs = TmodFileStreamRef(self);
         if (baseFs is null)
-        {
-            return orig(self, entry, newFileStream);
-        }
-
-        // Fast zero-copy mmap path: serves both newFileStream=true and newFileStream=false
-        // without touching baseFs position/locks or issuing pread64 syscalls.
-        if (_mmapEnabled && entry.Offset >= 0 && entry.CompressedLength >= 0)
-        {
-            MmapTmodBacking? backing = TryGetOrCreateMmap(self, baseFs);
-            if (backing is not null)
-            {
-                if ((long)entry.Offset + entry.CompressedLength <= backing.FileLength)
-                {
-                    Stream mmapRaw = new MmapEntryStream(
-                        backing,
-                        entry.Offset,
-                        entry.CompressedLength,
-                        ShouldAdviseDontNeedOnDispose(entry));
-                    if (entry.IsCompressed)
-                    {
-                        return new DeflateStream(mmapRaw, CompressionMode.Decompress, leaveOpen: false);
-                    }
-                    return mmapRaw;
-                }
-                backing.ReleaseRef();
-            }
-        }
-
-        if (!newFileStream)
         {
             return orig(self, entry, newFileStream);
         }
@@ -1068,220 +438,6 @@ internal static class IoAndAssetLoadFastPathPatch
             }
 
             return orig(self, entry, newFileStream);
-        }
-    }
-
-    internal sealed unsafe class MmapTmodBacking
-    {
-        private readonly MemoryMappedFile _mmf;
-        private readonly MemoryMappedViewAccessor _view;
-        private readonly SafeMemoryMappedViewHandle _handle;
-        public readonly byte* BasePtr;
-        public readonly long FileLength;
-        private int _refCount = 1;
-
-        private MmapTmodBacking(
-            MemoryMappedFile mmf,
-            MemoryMappedViewAccessor view,
-            SafeMemoryMappedViewHandle handle,
-            byte* basePtr,
-            long fileLength)
-        {
-            _mmf = mmf;
-            _view = view;
-            _handle = handle;
-            BasePtr = basePtr;
-            FileLength = fileLength;
-            Interlocked.Add(ref _totalMappedBytes, fileLength);
-        }
-
-        public static MmapTmodBacking? TryCreate(FileStream fs, long fileLength)
-        {
-            MemoryMappedFile? mmf = null;
-            MemoryMappedViewAccessor? view = null;
-            SafeMemoryMappedViewHandle? handle = null;
-            byte* ptr = null;
-            try
-            {
-                mmf = MemoryMappedFile.CreateFromFile(
-                    fs,
-                    mapName: null,
-                    capacity: 0,
-                    MemoryMappedFileAccess.Read,
-                    HandleInheritability.None,
-                    leaveOpen: true);
-                view = mmf.CreateViewAccessor(0, fileLength, MemoryMappedFileAccess.Read);
-                handle = view.SafeMemoryMappedViewHandle;
-                handle.AcquirePointer(ref ptr);
-                if (ptr == null)
-                {
-                    handle.ReleasePointer();
-                    view.Dispose();
-                    mmf.Dispose();
-                    return null;
-                }
-
-                return new MmapTmodBacking(mmf, view, handle, ptr + view.PointerOffset, fileLength);
-            }
-            catch
-            {
-                if (ptr != null && handle is not null)
-                {
-                    try { handle.ReleasePointer(); } catch { }
-                }
-                view?.Dispose();
-                mmf?.Dispose();
-                return null;
-            }
-        }
-
-        public bool TryAddRef()
-        {
-            while (true)
-            {
-                int current = Volatile.Read(ref _refCount);
-                if (current <= 0)
-                {
-                    return false;
-                }
-                if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
-                {
-                    return true;
-                }
-            }
-        }
-
-        public bool AdviseDontNeedRange(long offset, long length)
-        {
-            if (Volatile.Read(ref _refCount) <= 0 || offset < 0 || length <= 0 || offset + length > FileLength)
-            {
-                return false;
-            }
-
-            TryNativeMadviseDontNeed((nint)(BasePtr + offset), length);
-            return true;
-        }
-
-        public void ReleaseRef()
-        {
-            if (Interlocked.Decrement(ref _refCount) == 0)
-            {
-                DisposeCore();
-            }
-        }
-
-        private void DisposeCore()
-        {
-            Interlocked.Add(ref _totalMappedBytes, -FileLength);
-            try { _handle.ReleasePointer(); } catch { }
-            try { _view.Dispose(); } catch { }
-            try { _mmf.Dispose(); } catch { }
-            GC.SuppressFinalize(this);
-        }
-
-        ~MmapTmodBacking()
-        {
-            if (Interlocked.Exchange(ref _refCount, 0) > 0)
-            {
-                DisposeCore();
-            }
-        }
-    }
-
-    internal sealed unsafe class MmapEntryStream : Stream
-    {
-        private MmapTmodBacking? _backing;
-        private readonly byte* _slicePtr;
-        private readonly long _offset;
-        private readonly long _length;
-        private readonly bool _adviseDontNeedOnDispose;
-        private long _position;
-
-        internal MmapEntryStream(MmapTmodBacking backingWithRef, long offset, long length, bool adviseDontNeedOnDispose)
-        {
-            _backing = backingWithRef;
-            _slicePtr = backingWithRef.BasePtr + offset;
-            _offset = offset;
-            _length = length;
-            _adviseDontNeedOnDispose = adviseDontNeedOnDispose;
-        }
-
-        public override bool CanRead => _backing is not null;
-        public override bool CanSeek => _backing is not null;
-        public override bool CanWrite => false;
-        public override long Length => _length;
-
-        public override long Position
-        {
-            get => _position;
-            set
-            {
-                if (value < 0 || value > _length)
-                {
-                    throw new ArgumentOutOfRangeException(nameof(value));
-                }
-                _position = value;
-            }
-        }
-
-        public override int Read(byte[] buffer, int offset, int count) =>
-            Read(buffer.AsSpan(offset, count));
-
-        public override int Read(Span<byte> buffer)
-        {
-            ObjectDisposedException.ThrowIf(_backing is null, this);
-            long remaining = _length - _position;
-            if (remaining <= 0 || buffer.IsEmpty)
-            {
-                return 0;
-            }
-
-            int toCopy = (int)Math.Min(buffer.Length, remaining);
-            new ReadOnlySpan<byte>(_slicePtr + _position, toCopy).CopyTo(buffer);
-            _position += toCopy;
-            return toCopy;
-        }
-
-        public override int ReadByte()
-        {
-            ObjectDisposedException.ThrowIf(_backing is null, this);
-            if (_position >= _length)
-            {
-                return -1;
-            }
-            return _slicePtr[_position++];
-        }
-
-        public override long Seek(long offset, SeekOrigin origin)
-        {
-            long target = origin switch
-            {
-                SeekOrigin.Begin => offset,
-                SeekOrigin.Current => _position + offset,
-                SeekOrigin.End => _length + offset,
-                _ => throw new ArgumentOutOfRangeException(nameof(origin)),
-            };
-            Position = target;
-            return target;
-        }
-
-        public override void Flush() => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-
-        protected override void Dispose(bool disposing)
-        {
-            MmapTmodBacking? backing = Interlocked.Exchange(ref _backing, null);
-            if (backing is not null)
-            {
-                if (disposing && _adviseDontNeedOnDispose)
-                {
-                    backing.AdviseDontNeedRange(_offset, _length);
-                }
-                backing.ReleaseRef();
-            }
-
-            base.Dispose(disposing);
         }
     }
 

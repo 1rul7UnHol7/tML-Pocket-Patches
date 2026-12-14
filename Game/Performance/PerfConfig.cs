@@ -105,12 +105,6 @@ public sealed class PerfConfig
 
     public bool HideOtherPlayersAttacks { get; init; }
 
-    /// <summary>
-    /// Opt-in smart dynamic world resolution scaling (100% -> 92% -> 85% -> 78%) with
-    /// FidelityFX-style CAS sharpening and native-resolution UI/HUD (off by default).
-    /// </summary>
-    public bool DynamicResolutionScale { get; init; }
-
     public string EffectiveThermalStepDownMode =>
         NormalizeThermalMode(ThermalStepDownMode, ThermalAutoStepDown ? ThermalModeOn : ThermalModeOff);
 
@@ -420,7 +414,6 @@ public sealed class PerfConfig
                 SmoothOtherPlayers = ReadBool(fields, nameof(SmoothOtherPlayers), extendedBaseline.SmoothOtherPlayers),
                 WeakPcMode = ReadBool(fields, nameof(WeakPcMode), extendedBaseline.WeakPcMode),
                 HideOtherPlayersAttacks = ReadBool(fields, nameof(HideOtherPlayersAttacks), extendedBaseline.HideOtherPlayersAttacks),
-                DynamicResolutionScale = ReadBool(fields, nameof(DynamicResolutionScale), false),
             };
         }
         catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or NotSupportedException)
@@ -445,7 +438,6 @@ public sealed class PerfConfig
         $"assetCache={OnOff(AssetLookupCache)}, " +
         $"visualDrawCull={OnOff(OffscreenVisualDrawCulling)}, " +
         $"lowEndMargins={OnOff(LowEndCullMargins)}, " +
-        $"drs={OnOff(DynamicResolutionScale)}, " +
         $"thermalStep={EffectiveThermalStepDownMode}, " +
         $"compactMem={OnOff(CompactMemory)}, " +
         $"assetBuf={OnOff(PoolAssetBuffers)}, " +

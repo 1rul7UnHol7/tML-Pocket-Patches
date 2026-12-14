@@ -771,8 +771,6 @@ internal static class ShaderWarmupPatch
             EmitOrbitFinished(bridge, wasReload);
         }
 
-        bridge?.PurgeNativeMemory(aggressive: false);
-
         Console.WriteLine(
             $"[MobilePerfShaderWarmup] Done ({reason}): effects={_warmedEffects} (lazyLoaded={_lazyLoadedCount}), passes={_warmedPasses}, " +
             $"skipped={_skippedPasses}, frames={_warmupFrames}, time={_totalWarmupMs}ms.");

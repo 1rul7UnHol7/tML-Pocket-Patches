@@ -1326,15 +1326,8 @@ internal static class LuminancePerfPatch
             return true;
         }
 
-        // Smoothen == true: try worker-precomputed pure-math ribbon first when offsetFunc is null.
+        // Smoothen == true: single pass into _trailScratch (replaces per-draw `new List<Vector2>()`).
         Delegate? offsetFunc = _getPrimSettingsOffsetFunc!(settings);
-        if (offsetFunc is null && positions is Vector2[] rawArr &&
-            PipelinedLightingAndTrailPatch.TryConsumeOrTrackSmoothedTrail(rawArr, pointsToCreate, screenPos, mainPos, out short precomputedCount))
-        {
-            _setPrimPositionsIndex!(precomputedCount);
-            return true;
-        }
-
         Func<Delegate, float, Vector2>? invokeOffset = _invokeOffsetFunc;
         int totalInput = positions is ICollection<Vector2> col ? col.Count : CountEnumerable(positions);
         int validCount = 0;
@@ -1381,9 +1374,25 @@ internal static class LuminancePerfPatch
             return false;
         }
 
-        int outCount = PipelinedLightingAndTrailPatch.ComputeCatmullRomSimd(_trailScratch, validCount, pointsToCreate, mainPos);
-        _setPrimPositionsIndex!((short)outCount);
-        return outCount > 2;
+        short outIdx = 1;
+        float lastIndexF = validCount - 1f;
+        for (int i = 0; i < pointsToCreate; i++)
+        {
+            float t = (float)i / pointsToCreate;
+            float scaled = t * lastIndexF;
+            float amount = scaled % 1f;
+            int idx = (int)scaled;
+            Vector2 v1 = _trailScratch[idx];
+            Vector2 v2 = _trailScratch[idx + 1];
+            Vector2 v0 = idx > 0 ? _trailScratch[idx - 1] : v1 * 2f - v2;
+            Vector2 v3 = idx < validCount - 2 ? _trailScratch[idx + 2] : v2 * 2f - v1;
+            mainPos[outIdx++] = Vector2.CatmullRom(v0, v1, v2, v3, amount);
+        }
+
+        mainPos[0] = _trailScratch[0];
+        mainPos[outIdx++] = _trailScratch[validCount - 1];
+        _setPrimPositionsIndex!(outIdx);
+        return true;
     }
 
     private static int CopyNonZeroPositions(IEnumerable<Vector2> positions, ref Vector2[] dst)

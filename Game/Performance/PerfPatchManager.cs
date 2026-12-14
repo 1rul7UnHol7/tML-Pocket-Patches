@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using MobileLauncher.Bootstrap.Platform;
@@ -35,61 +34,6 @@ public static class PerfPatchManager
     private static bool _suiteEnabled;
     private static bool _gcTuningOwnedBySuite;
     private static PerfConfig _currentConfig = PerfConfig.CreateDefault();
-
-    [DllImport("main", EntryPoint = "tml_monomod_jit_set_fast_path")]
-    private static extern void NativeSetMonoModJitFastPath(int enabled);
-
-    private static void TrySetMonoModJitFastPath(bool enabled)
-    {
-        if (!OperatingSystem.IsAndroid() ||
-            string.Equals(Environment.GetEnvironmentVariable("TML_MONOMOD_JIT_FASTPATH"), "0", StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        try
-        {
-            NativeSetMonoModJitFastPath(enabled ? 1 : 0);
-        }
-        catch
-        {
-        }
-    }
-
-    private static void ConfigureLowRamThreadPool()
-    {
-        if (string.Equals(Environment.GetEnvironmentVariable("TML_LOW_RAM_THREADPOOL"), "0", StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        long totalRam = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
-        bool lowRam = string.Equals(Environment.GetEnvironmentVariable("TML_LOW_RAM_THREADPOOL"), "1", StringComparison.Ordinal) ||
-                      (totalRam > 0 && totalRam <= 5120L * 1024L * 1024L) ||
-                      IntPtr.Size < 8;
-        if (!lowRam)
-        {
-            return;
-        }
-
-        try
-        {
-            int maxWorkers = Math.Clamp(Environment.ProcessorCount, 4, 8);
-            const int maxIo = 8;
-            ThreadPool.GetMinThreads(out int minWorkers, out int minIo);
-            if (minWorkers > maxWorkers || minIo > maxIo)
-            {
-                ThreadPool.SetMinThreads(Math.Min(minWorkers, maxWorkers), Math.Min(minIo, maxIo));
-            }
-            if (ThreadPool.SetMaxThreads(maxWorkers, maxIo))
-            {
-                Console.WriteLine($"[MobilePerfSuite] Low-RAM ThreadPool capped (workers={maxWorkers}, io={maxIo}).");
-            }
-        }
-        catch
-        {
-        }
-    }
 
     public static PerfConfig CurrentConfig
     {
@@ -164,7 +108,6 @@ public static class PerfPatchManager
             }
 
             SyncGcTuning(config);
-            ConfigureLowRamThreadPool();
             ParallelAndLockPatch.SyncAssetRepositoryHooks(config);
             Console.WriteLine($"[MobilePerfSuite] Ready: config={configPath}; {config.ToSummary()}.");
             return 0;
@@ -218,7 +161,6 @@ public static class PerfPatchManager
 
     private static void OnModContentLoad(LoadOrig orig, CancellationToken token)
     {
-        TrySetMonoModJitFastPath(false);
         OnGameThread(() =>
         {
             PerfFixes.AssetMemoryPatch.BeforeModUnload();
@@ -244,11 +186,6 @@ public static class PerfPatchManager
                 string preConfigPath = preOverridePath ?? PerfConfig.ResolveConfigPath(preBridge, Main.SavePath);
                 PerfConfig preConfig = PerfConfig.LoadOrCreate(preConfigPath, useRecommendedPreset: true);
                 ParallelAndLockPatch.SyncAssetRepositoryHooks(preConfig);
-                if (!HasStandalonePerformanceFixesMod())
-                {
-                    // Run IL metadata scanning on worker threads before marshaling hook installation to the game thread.
-                    PerfFixes.LazyTexturesPatch.PrefetchModCode(preConfig);
-                }
                 OnGameThread(() => InstallPreLoadPatches(preConfig));
             }
         }
@@ -288,15 +225,6 @@ public static class PerfPatchManager
             {
                 PerfFixes.AssetMemoryPatch.ApplyPostLoad(config);
             }
-            if (!ShaderWarmupPatch.IsOrbitStageActive)
-            {
-                if (IoAndAssetLoadFastPathPatch.IsLowRamMmapMode)
-                {
-                    IoAndAssetLoadFastPathPatch.AdviseTmodMmapsDontNeed();
-                }
-                bridge?.PurgeNativeMemory(aggressive: false);
-            }
-            TrySetMonoModJitFastPath(true);
         });
         Console.WriteLine($"[MobilePerfSuite] ModContent.Load synced: {config.ToSummary()}.");
     }
@@ -328,7 +256,6 @@ public static class PerfPatchManager
 
     private static bool OnModLoaderUnload(UnloadOrig orig)
     {
-        TrySetMonoModJitFastPath(false);
         OnGameThread(() =>
         {
             PerfFixes.AssetMemoryPatch.BeforeModUnload();
@@ -347,7 +274,6 @@ public static class PerfPatchManager
         if (!Main.dedServ)
         {
             PerfFixes.ModPackFixesCoordinator.OnWorldLoad();
-            SimdDustAndLiquidPatch.OnWorldLoad();
         }
     }
 
@@ -362,15 +288,6 @@ public static class PerfPatchManager
             PerfFixes.EntityReplayPatch.OnWorldUnload();
             PerfFixes.MultiplayerPerfPatch.OnWorldUnload();
             PerfFixes.ModPackFixesCoordinator.OnWorldUnload();
-            PerfFixes.LazyTexturesPatch.OnWorldUnload();
-            IoAndAssetLoadFastPathPatch.AdviseTmodMmapsDontNeed();
-            ActiveEntityIndexPatch.OnWorldUnload();
-            HudStringCachePatch.OnWorldUnload();
-            AudioFastPathPatch.OnWorldUnload();
-            SpatialGridAndRecipePatch.OnWorldUnload();
-            SimdDustAndLiquidPatch.OnWorldUnload();
-            PipelinedLightingAndTrailPatch.OnWorldUnload();
-            PersistentJitWarmupPatch.OnWorldUnload();
 
             PerfConfig cfg = CurrentConfig;
             if (!GcTuningPatch.IsInitialized)
@@ -384,13 +301,6 @@ public static class PerfPatchManager
                 {
                     PerfFixes.AssetMemoryPatch.TrimXnbPool();
                 }
-
-                IAndroidBridge? bridge;
-                lock (SyncLock)
-                {
-                    bridge = _bridge;
-                }
-                bridge?.PurgeNativeMemory(aggressive: false);
             }
         }
     }
@@ -401,7 +311,6 @@ public static class PerfPatchManager
         if (!Main.dedServ)
         {
             PerfFixes.LazyMusicPatch.OnPostUpdateEverything();
-            PerfFixes.LazyTexturesPatch.OnPostUpdateEverything();
             PerfFixes.TextureAheadPatch.OnPostUpdateEverything();
             PerfFixes.SectionsAheadPatch.OnPostUpdateEverything();
             PerfFixes.MultiplayerPerfPatch.OnPostUpdateEverything();
@@ -616,62 +525,7 @@ public static class PerfPatchManager
             RegisterModHook(hook);
         }
 
-        foreach (IDisposable hook in SpatialGridAndRecipePatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
-        foreach (IDisposable hook in ActiveEntityIndexPatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
-        foreach (IDisposable hook in PlayerDrawLayerCachePatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
-        foreach (IDisposable hook in HudStringCachePatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
         foreach (IDisposable hook in AsyncAudioDecodePatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
-        foreach (IDisposable hook in AudioFastPathPatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
-        foreach (IDisposable hook in SimdDustAndLiquidPatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
-        foreach (IDisposable hook in PipelinedLightingAndTrailPatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
-        foreach (IDisposable hook in Fna3dNativeBridgePatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
-        foreach (IDisposable hook in InstancedSpriteBatchPatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
-        foreach (IDisposable hook in DirtyStripTileTargetPatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
-        foreach (IDisposable hook in DynamicResolutionPatch.Install(config))
         {
             RegisterModHook(hook);
         }
@@ -680,52 +534,47 @@ public static class PerfPatchManager
         {
             RegisterModHook(hook);
         }
-
-        if (!HasStandalonePerformanceFixesMod())
+        if (HasStandalonePerformanceFixesMod())
         {
-            foreach (IDisposable hook in PerfFixes.LazyMusicPatch.Install(config))
-            {
-                RegisterModHook(hook);
-            }
-
-            foreach (IDisposable hook in PerfFixes.TextureAheadPatch.Install(config))
-            {
-                RegisterModHook(hook);
-            }
-
-            foreach (IDisposable hook in PerfFixes.TextAndUiFastPathPatch.Install(config))
-            {
-                RegisterModHook(hook);
-            }
-
-            foreach (IDisposable hook in PerfFixes.SectionsAheadPatch.Install(config))
-            {
-                RegisterModHook(hook);
-            }
-
-            foreach (IDisposable hook in PerfFixes.HighFpsFramePatch.Install(config))
-            {
-                RegisterModHook(hook);
-            }
-
-            foreach (IDisposable hook in PerfFixes.EntityReplayPatch.Install(config))
-            {
-                RegisterModHook(hook);
-            }
-
-            foreach (IDisposable hook in PerfFixes.MultiplayerPerfPatch.Install(config))
-            {
-                RegisterModHook(hook);
-            }
-
-            foreach (IDisposable hook in PerfFixes.ModPackFixesCoordinator.Install(config))
-            {
-                RegisterModHook(hook);
-            }
+            return;
         }
 
-        // Install last so background PrepareMethod never races MonoMod detour installation.
-        foreach (IDisposable hook in PersistentJitWarmupPatch.Install(config))
+        foreach (IDisposable hook in PerfFixes.LazyMusicPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in PerfFixes.TextureAheadPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in PerfFixes.TextAndUiFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in PerfFixes.SectionsAheadPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in PerfFixes.HighFpsFramePatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in PerfFixes.EntityReplayPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in PerfFixes.MultiplayerPerfPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in PerfFixes.ModPackFixesCoordinator.Install(config))
         {
             RegisterModHook(hook);
         }

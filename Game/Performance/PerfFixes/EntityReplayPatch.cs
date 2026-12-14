@@ -565,7 +565,6 @@ internal static class EntityReplayPatch
 
     private static Span<VertexPositionColorTexture> VerticesOf(SpriteBatch batch)
     {
-        InstancedSpriteBatchPatch.DemoteIfInstanced(batch);
         Array array = _vertexInfo!(batch);
         return MemoryMarshal.CreateSpan(
             ref Unsafe.As<byte, VertexPositionColorTexture>(ref MemoryMarshal.GetArrayDataReference(array)),

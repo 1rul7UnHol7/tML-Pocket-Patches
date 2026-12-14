@@ -2,8 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
-using System.Runtime.Intrinsics;
-using System.Runtime.Intrinsics.Arm;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Mono.Cecil;
@@ -181,12 +179,6 @@ internal static class EntityAndLightingFastPathPatch
         Texture2D dustTex = TextureAssets.Dust.Value;
         Dust[] dusts = Main.dust;
         int limit = Math.Min(Main.maxDustToDraw, dusts.Length);
-        bool useDustIndex = ActiveEntityIndexPatch.HasDustIndex;
-        if (useDustIndex && ActiveEntityIndexPatch.ActiveDustCount == 0)
-        {
-            TimeLogger.DetailedDrawTime(24);
-            return true;
-        }
         bool visualCull = _dustVisualCullEnabled;
         int shadedCount = 0;
 
@@ -199,93 +191,48 @@ internal static class EntityAndLightingFastPathPatch
             null,
             Main.Transform);
 
-        if (Vector128.IsHardwareAccelerated)
+        for (int i = 0; i < limit; i++)
         {
-            Vector128<int> vMinX4 = Vector128.Create(minX - 4);
-            Vector128<int> vMaxX = Vector128.Create(maxX);
-            Vector128<int> vMinY4 = Vector128.Create(minY - 4);
-            Vector128<int> vMaxY = Vector128.Create(maxY);
-
-            int cur = useDustIndex ? ActiveEntityIndexPatch.NextActiveDust(-1, limit) : 0;
-            while (cur < limit)
+            Dust dust = dusts[i];
+            if (!dust.active)
             {
-                int i0 = cur;
-                Dust d0 = dusts[i0];
-                cur = useDustIndex ? ActiveEntityIndexPatch.NextActiveDust(i0, limit) : (i0 + 1);
-                if (!d0.active)
-                {
-                    continue;
-                }
-
-                // Gather up to 4 active dusts for a single SIMD 4-wide viewport bounds test.
-                int i1 = -1, i2 = -1, i3 = -1;
-                Dust? d1 = null, d2 = null, d3 = null;
-                while (cur < limit && d1 is null)
-                {
-                    int idx = cur;
-                    cur = useDustIndex ? ActiveEntityIndexPatch.NextActiveDust(idx, limit) : (idx + 1);
-                    if (dusts[idx].active) { i1 = idx; d1 = dusts[idx]; }
-                }
-                while (cur < limit && d2 is null)
-                {
-                    int idx = cur;
-                    cur = useDustIndex ? ActiveEntityIndexPatch.NextActiveDust(idx, limit) : (idx + 1);
-                    if (dusts[idx].active) { i2 = idx; d2 = dusts[idx]; }
-                }
-                while (cur < limit && d3 is null)
-                {
-                    int idx = cur;
-                    cur = useDustIndex ? ActiveEntityIndexPatch.NextActiveDust(idx, limit) : (idx + 1);
-                    if (dusts[idx].active) { i3 = idx; d3 = dusts[idx]; }
-                }
-
-                if (d3 is not null)
-                {
-                    Vector128<float> fx = Vector128.Create(d0.position.X, d1!.position.X, d2!.position.X, d3.position.X);
-                    Vector128<float> fy = Vector128.Create(d0.position.Y, d1.position.Y, d2.position.Y, d3.position.Y);
-                    Vector128<int> ix = AdvSimd.IsSupported ? AdvSimd.ConvertToInt32RoundToZero(fx) : Vector128.ConvertToInt32(fx);
-                    Vector128<int> iy = AdvSimd.IsSupported ? AdvSimd.ConvertToInt32RoundToZero(fy) : Vector128.ConvertToInt32(fy);
-                    Vector128<int> oob =
-                        Vector128.LessThanOrEqual(ix, vMinX4) |
-                        Vector128.GreaterThanOrEqual(ix, vMaxX) |
-                        Vector128.LessThanOrEqual(iy, vMinY4) |
-                        Vector128.GreaterThanOrEqual(iy, vMaxY);
-
-                    uint mask = oob.ExtractMostSignificantBits();
-                    if ((mask & 1u) != 0u) { d0.active = false; if (i0 < _firstFreeDustHint) _firstFreeDustHint = i0; }
-                    else EmitOrBucketDust(sb, dustTex, d0, i0, screenPosition, visualCull, ref shadedCount);
-
-                    if ((mask & 2u) != 0u) { d1.active = false; if (i1 < _firstFreeDustHint) _firstFreeDustHint = i1; }
-                    else EmitOrBucketDust(sb, dustTex, d1, i1, screenPosition, visualCull, ref shadedCount);
-
-                    if ((mask & 4u) != 0u) { d2.active = false; if (i2 < _firstFreeDustHint) _firstFreeDustHint = i2; }
-                    else EmitOrBucketDust(sb, dustTex, d2, i2, screenPosition, visualCull, ref shadedCount);
-
-                    if ((mask & 8u) != 0u) { d3.active = false; if (i3 < _firstFreeDustHint) _firstFreeDustHint = i3; }
-                    else EmitOrBucketDust(sb, dustTex, d3, i3, screenPosition, visualCull, ref shadedCount);
-                }
-                else
-                {
-                    ProcessSingleDustBounds(sb, dustTex, d0, i0, minX, minY, maxX, maxY, screenPosition, visualCull, ref shadedCount);
-                    if (d1 is not null) ProcessSingleDustBounds(sb, dustTex, d1, i1, minX, minY, maxX, maxY, screenPosition, visualCull, ref shadedCount);
-                    if (d2 is not null) ProcessSingleDustBounds(sb, dustTex, d2, i2, minX, minY, maxX, maxY, screenPosition, visualCull, ref shadedCount);
-                }
+                continue;
             }
-        }
-        else
-        {
-            for (int i = useDustIndex ? ActiveEntityIndexPatch.NextActiveDust(-1, limit) : 0;
-                 i < limit;
-                 i = useDustIndex ? ActiveEntityIndexPatch.NextActiveDust(i, limit) : (i + 1))
+
+            int dx = (int)dust.position.X;
+            int dy = (int)dust.position.Y;
+            if (dx + 4 <= minX || dx >= maxX || dy + 4 <= minY || dy >= maxY)
             {
-                Dust dust = dusts[i];
-                if (!dust.active)
+                dust.active = false;
+                if (i < _firstFreeDustHint)
                 {
-                    continue;
+                    _firstFreeDustHint = i;
+                }
+                continue;
+            }
+
+            if (visualCull && !ParallelAndLockPatch.ShouldDrawDust(dust))
+            {
+                continue;
+            }
+
+            ArmorShaderData? shader = dust.shader;
+            if (shader is not null)
+            {
+                if (shadedCount >= _shadedDustIndices.Length)
+                {
+                    int nextCap = _shadedDustIndices.Length * 2;
+                    Array.Resize(ref _shadedDustIndices, nextCap);
+                    Array.Resize(ref _shadedDustShaders, nextCap);
                 }
 
-                ProcessSingleDustBounds(sb, dustTex, dust, i, minX, minY, maxX, maxY, screenPosition, visualCull, ref shadedCount);
+                _shadedDustIndices[shadedCount] = i;
+                _shadedDustShaders[shadedCount] = shader;
+                shadedCount++;
+                continue;
             }
+
+            DrawSingleDust(sb, dustTex, dust, screenPosition);
         }
 
         sb.End();
@@ -341,56 +288,6 @@ internal static class EntityAndLightingFastPathPatch
         Main.pixelShader.CurrentTechnique.Passes[0].Apply();
         TimeLogger.DetailedDrawTime(25);
         return true;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void ProcessSingleDustBounds(
-        SpriteBatch sb, Texture2D dustTex, Dust dust, int idx,
-        int minX, int minY, int maxX, int maxY,
-        Vector2 screenPosition, bool visualCull, ref int shadedCount)
-    {
-        int dx = (int)dust.position.X;
-        int dy = (int)dust.position.Y;
-        if (dx + 4 <= minX || dx >= maxX || dy + 4 <= minY || dy >= maxY)
-        {
-            dust.active = false;
-            if (idx < _firstFreeDustHint)
-            {
-                _firstFreeDustHint = idx;
-            }
-            return;
-        }
-
-        EmitOrBucketDust(sb, dustTex, dust, idx, screenPosition, visualCull, ref shadedCount);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void EmitOrBucketDust(
-        SpriteBatch sb, Texture2D dustTex, Dust dust, int idx,
-        Vector2 screenPosition, bool visualCull, ref int shadedCount)
-    {
-        if (visualCull && !ParallelAndLockPatch.ShouldDrawDust(dust))
-        {
-            return;
-        }
-
-        ArmorShaderData? shader = dust.shader;
-        if (shader is not null)
-        {
-            if (shadedCount >= _shadedDustIndices.Length)
-            {
-                int nextCap = _shadedDustIndices.Length * 2;
-                Array.Resize(ref _shadedDustIndices, nextCap);
-                Array.Resize(ref _shadedDustShaders, nextCap);
-            }
-
-            _shadedDustIndices[shadedCount] = idx;
-            _shadedDustShaders[shadedCount] = shader;
-            shadedCount++;
-            return;
-        }
-
-        DrawSingleDust(sb, dustTex, dust, screenPosition);
     }
 
     // =========================================================================
@@ -799,16 +696,8 @@ internal static class EntityAndLightingFastPathPatch
         float maxX = right + ItemCullPaddingPx;
         float maxY = bottom + ItemCullPaddingPx;
 
-        bool useItemIndex = ActiveEntityIndexPatch.HasItemIndex;
-        if (useItemIndex && ActiveEntityIndexPatch.ActiveItemCount == 0)
-        {
-            return true;
-        }
-
         Item[] items = Main.item;
-        for (int i = useItemIndex ? ActiveEntityIndexPatch.NextActiveItem(-1, 400) : 0;
-             i < 400;
-             i = useItemIndex ? ActiveEntityIndexPatch.NextActiveItem(i, 400) : (i + 1))
+        for (int i = 0; i < 400; i++)
         {
             Item item = items[i];
             if (!item.active || item.IsAir)
@@ -936,13 +825,6 @@ internal static class EntityAndLightingFastPathPatch
             return false;
         }
 
-        bool useProjIndex = ActiveEntityIndexPatch.HasProjIndex;
-        if (useProjIndex && ActiveEntityIndexPatch.ActiveProjCount == 0)
-        {
-            TimeLogger.DetailedDrawTime(20);
-            return true;
-        }
-
         PlayerInput.SetZoom_MouseInWorld();
         Main.spriteBatch.Begin(
             SpriteSortMode.Deferred,
@@ -961,9 +843,7 @@ internal static class EntityAndLightingFastPathPatch
         int shadedCount = 0;
 
         int projLimit = Math.Min(Main.maxProjectiles, Math.Min(projectiles.Length, ShadedProjIndices.Length));
-        for (int i = useProjIndex ? ActiveEntityIndexPatch.NextActiveProjectile(-1, projLimit) : 0;
-             i < projLimit;
-             i = useProjIndex ? ActiveEntityIndexPatch.NextActiveProjectile(i, projLimit) : (i + 1))
+        for (int i = 0; i < projLimit; i++)
         {
             Projectile p = projectiles[i];
             if (!p.active || p.type <= 0 || p.hide)

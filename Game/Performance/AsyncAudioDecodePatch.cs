@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using System.Threading;
 using Microsoft.Xna.Framework.Audio;
 using MonoMod.RuntimeDetour;
@@ -230,28 +229,8 @@ internal static class AsyncAudioDecodePatch
         }
     }
 
-    [DllImport("main", EntryPoint = "tml_pin_background_thread_little")]
-    private static extern int NativePinBackgroundThreadLittle([MarshalAs(UnmanagedType.LPUTF8Str)] string label, int niceValue);
-
-    private static void TryPinWorkerToLittleCores()
-    {
-        if (!OperatingSystem.IsAndroid())
-        {
-            return;
-        }
-        try
-        {
-            _ = NativePinBackgroundThreadLittle("tml-ogg-decode", 4);
-        }
-        catch
-        {
-            // Non-Android / standalone test host fallback.
-        }
-    }
-
     private static void WorkerLoop()
     {
-        TryPinWorkerToLittleCores();
         TrackDecodeState[] snapshot = Array.Empty<TrackDecodeState>();
         while (!_stopping)
         {

@@ -1069,68 +1069,6 @@ public static class HotLoopPoolingPatch
         }
     }
 
-    private static BlurPassWork? _workerBlurWork = new();
-
-    /// <summary>
-    /// Runs a single NEON/Vector128 <see cref="LightMap"/> blur pass inline on the calling thread
-    /// (used by the dedicated Wave 10 <c>tml-light-blur</c> worker so it never steals ThreadPool
-    /// cores from the main render thread).
-    /// </summary>
-    internal static bool TrySimdLightMapBlurPassInline(LightMap self)
-    {
-        if (!TryEnsureLightMapAccessors())
-        {
-            return false;
-        }
-
-        Vector3[]? colors = _getLightColors?.Invoke(self);
-        LightMaskMode[]? mask = _getLightMask?.Invoke(self);
-        int width = self.Width;
-        int height = self.Height;
-        int pad = self.NonVisiblePadding;
-
-        if (colors is null || mask is null || _getLightRandom is null ||
-            width <= 0 || height <= 0 ||
-            pad < 0 || pad >= width || pad >= height ||
-            width * height > colors.Length || colors.Length != mask.Length)
-        {
-            return false;
-        }
-
-        float air = self.LightDecayThroughAir;
-        float solid = self.LightDecayThroughSolid;
-        Vector3 water = self.LightDecayThroughWater;
-        Vector3 honey = self.LightDecayThroughHoney;
-        BlurPassWork work = Interlocked.Exchange(ref _workerBlurWork, null) ?? new BlurPassWork();
-        work.Colors = colors;
-        work.Mask = mask;
-        work.Width = width;
-        work.Height = height;
-        work.NonVisiblePadding = pad;
-        work.AirDecayScalar = air;
-        work.SolidDecayScalar = solid;
-        work.WaterDecayScalar = water;
-        work.HoneyDecayScalar = honey;
-        work.AirDecay = Vector128.Create(air);
-        work.SolidDecay = Vector128.Create(solid);
-        work.WaterDecay = Vector128.Create(water.X, water.Y, water.Z, 0f);
-        work.HoneyDecay = Vector128.Create(honey.X, honey.Y, honey.Z, 0f);
-        work.Random = _getLightRandom(self);
-
-        try
-        {
-            BlurColumnsRange(0, width, work);
-            BlurRowsRange(0, height, work);
-            return true;
-        }
-        finally
-        {
-            work.Colors = Array.Empty<Vector3>();
-            work.Mask = Array.Empty<LightMaskMode>();
-            Interlocked.CompareExchange(ref _workerBlurWork, work, null);
-        }
-    }
-
     private static bool TryInstallUiTextureAvailableCache(List<IDisposable> created, DetourConfig hookOrder)
     {
         Type? assetsType = FindLoadedType("MobileJoystick.UiTextureAssets");
@@ -1370,12 +1308,6 @@ public static class HotLoopPoolingPatch
         {
             pooled.Colors = Array.Empty<Vector3>();
             pooled.Mask = Array.Empty<LightMaskMode>();
-        }
-        BlurPassWork? workerPooled = Volatile.Read(ref _workerBlurWork);
-        if (workerPooled is not null)
-        {
-            workerPooled.Colors = Array.Empty<Vector3>();
-            workerPooled.Mask = Array.Empty<LightMaskMode>();
         }
     }
 

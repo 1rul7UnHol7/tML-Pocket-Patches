@@ -494,7 +494,6 @@ internal static class GcTuningPatch
         if (critical)
         {
             RenderTargetCachePatch.ReleaseIdleCachedTargetsHint();
-            PerfFixes.LazyTexturesPatch.OnMemoryTrim(critical: true);
             bool safeToCompact = Main.gameMenu || Main.gamePaused;
             if (safeToCompact)
             {
@@ -508,13 +507,10 @@ internal static class GcTuningPatch
         }
         else
         {
-            PerfFixes.LazyTexturesPatch.OnMemoryTrim(critical: false);
             RequestSafeBoundaryCollect($"android-trim-{trimLevel}", force: true, compact: false);
         }
 
         long afterMiB = GC.GetTotalMemory(false) / (1024L * 1024L);
-        IoAndAssetLoadFastPathPatch.AdviseTmodMmapsDontNeed();
-        bridge.PurgeNativeMemory(aggressive: critical);
         Console.WriteLine($"[MobilePerfGC] Android onTrimMemory(level={trimLevel}): heap {beforeMiB}->{afterMiB} MiB.");
     }
 
@@ -587,7 +583,6 @@ internal static class GcTuningPatch
             GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
             GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
             Volatile.Write(ref _lastCollectHeapBytes, GC.GetTotalMemory(false));
-            _bridge?.PurgeNativeMemory(aggressive: false);
             Console.WriteLine($"[MobilePerfGC] Triggered blocking compacting Gen2+LOH collect ({reason}); latency={GCSettings.LatencyMode}.");
             return;
         }

@@ -115,7 +115,6 @@ internal static class GpuBandwidthFastPathPatch
     private static extern ref DynamicIndexBuffer? TileBatchSortedIndexBufferRef(TileBatch self);
 
     private static int _deviceResetEpoch;
-    internal static int DeviceResetEpoch => Volatile.Read(ref _deviceResetEpoch);
     private delegate int InspectBatchDrawGroupDelegate(object group, out int firstIndex, out int firstCount);
     private static readonly ConditionalWeakTable<TileBatch, TileBatchSortState> TileBatchSortStates = new();
     private static InspectBatchDrawGroupDelegate? _inspectBatchDrawGroup;
@@ -416,7 +415,7 @@ internal static class GpuBandwidthFastPathPatch
         }
     }
 
-    internal static bool HasVisibleActiveFilter(FilterManager self)
+    private static bool HasVisibleActiveFilter(FilterManager self)
     {
         if (FilterOnPostDrawRef(self) is not null)
         {
@@ -569,7 +568,6 @@ internal static class GpuBandwidthFastPathPatch
     {
         _lastRasterDevice = null;
         _lastRasterState = null;
-        Fna3dNativeBridgePatch.ResetState();
         Interlocked.Increment(ref _deviceResetEpoch);
         orig(self, pp, adapter);
     }
@@ -625,41 +623,23 @@ internal static class GpuBandwidthFastPathPatch
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static bool IsRasterizerClean(GraphicsDevice dev, RasterizerState? rs)
-    {
-        bool rtBound = DeviceRenderTargetCountRef(dev) > 0;
-        return ReferenceEquals(dev, _lastRasterDevice) &&
-            rs is not null &&
-            ReferenceEquals(rs, _lastRasterState) &&
-            rtBound == _lastRtBound &&
-            rs.CullMode == _lastCullMode &&
-            rs.FillMode == _lastFillMode &&
-            rs.ScissorTestEnable == _lastScissor &&
-            rs.MultiSampleAntiAlias == _lastMsaa &&
-            rs.DepthBias == 0f &&
-            rs.SlopeScaleDepthBias == 0f;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static void InvalidateRasterizerCache()
-    {
-        _lastRasterDevice = null;
-        _lastRasterState = null;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static void NotifyDirectDraw()
-    {
-        NotifyEntityReplayDirectDraw?.Invoke();
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool TryFastSkipApplyState(GraphicsDevice dev)
     {
         if (ReferenceEquals(DeviceCurrentBlendRef(dev), DeviceNextBlendRef(dev)) &&
             ReferenceEquals(DeviceCurrentDepthRef(dev), DeviceNextDepthRef(dev)))
         {
-            if (IsRasterizerClean(dev, dev.RasterizerState))
+            RasterizerState? rs = dev.RasterizerState;
+            bool rtBound = DeviceRenderTargetCountRef(dev) > 0;
+            if (ReferenceEquals(dev, _lastRasterDevice) &&
+                rs is not null &&
+                ReferenceEquals(rs, _lastRasterState) &&
+                rtBound == _lastRtBound &&
+                rs.CullMode == _lastCullMode &&
+                rs.FillMode == _lastFillMode &&
+                rs.ScissorTestEnable == _lastScissor &&
+                rs.MultiSampleAntiAlias == _lastMsaa &&
+                rs.DepthBias == 0f &&
+                rs.SlopeScaleDepthBias == 0f)
             {
                 bool[] modS = DeviceModifiedSamplersRef(dev);
                 bool[] modV = DeviceModifiedVertexSamplersRef(dev);
@@ -684,7 +664,7 @@ internal static class GpuBandwidthFastPathPatch
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static void RecordAppliedRasterizerState(GraphicsDevice dev)
+    private static void RecordAppliedRasterizerState(GraphicsDevice dev)
     {
         RasterizerState? applied = dev.RasterizerState;
         if (applied is not null && applied.DepthBias == 0f && applied.SlopeScaleDepthBias == 0f)
