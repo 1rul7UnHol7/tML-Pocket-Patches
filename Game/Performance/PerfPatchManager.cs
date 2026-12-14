@@ -164,6 +164,7 @@ public static class PerfPatchManager
         OnGameThread(() =>
         {
             PerfFixes.AssetMemoryPatch.BeforeModUnload();
+            SetupContentFastPathPatch.ClearGlobalCaches();
             ClearModHooks();
             ClearPreLoadHooks();
         });
@@ -228,7 +229,7 @@ public static class PerfPatchManager
         Console.WriteLine($"[MobilePerfSuite] ModContent.Load synced: {config.ToSummary()}.");
     }
 
-    private static bool HasStandalonePerformanceFixesMod()
+    internal static bool HasStandalonePerformanceFixesMod()
     {
         try
         {
@@ -258,6 +259,7 @@ public static class PerfPatchManager
         OnGameThread(() =>
         {
             PerfFixes.AssetMemoryPatch.BeforeModUnload();
+            SetupContentFastPathPatch.ClearGlobalCaches();
             ClearModHooks();
             ClearPreLoadHooks();
         });
@@ -460,6 +462,56 @@ public static class PerfPatchManager
         }
 
         foreach (IDisposable hook in RenderHotPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in LuminancePerfPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in CalamityPerfPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in NoxusBossPerfPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in InfernumPerfPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in GpuBandwidthFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in WorldRenderFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in EntityAndLightingFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in EntityHookDispatchPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in UiAndInventoryFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in SimulationAndWorldFastPathPatch.Install(config))
         {
             RegisterModHook(hook);
         }

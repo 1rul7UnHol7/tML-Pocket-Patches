@@ -70,8 +70,8 @@ public static class ParallelAndLockPatch
     private delegate void FastParallelForHook(FastParallelForOrig orig, int fromInclusive, int toExclusive, ParallelForAction callback, object? context);
     private delegate void TileLightExportOrig(TileLightScanner self, Rectangle area, LightMap outputMap, TileLightScannerOptions options);
     private delegate void TileLightExportHook(TileLightExportOrig orig, TileLightScanner self, Rectangle area, LightMap outputMap, TileLightScannerOptions options);
-    private delegate void GetTileLightDelegate(TileLightScanner self, int x, int y, out Vector3 outputColor);
     private delegate LightMaskMode GetTileMaskDelegate(TileLightScanner self, Tile tile);
+    private delegate void GetTileLightDelegate(TileLightScanner self, int x, int y, out Vector3 outputColor);
     private delegate void ApplySurfaceLightDelegate(TileLightScanner self, Tile tile, int x, int y, ref Vector3 lightColor);
     private delegate void ApplyHellLightDelegate(TileLightScanner self, Tile tile, int x, int y, ref Vector3 lightColor);
     private delegate void ApplyWallLightDelegate(TileLightScanner self, Tile tile, int x, int y, ref FastRandom localRandom, ref Vector3 lightColor);
@@ -134,7 +134,10 @@ public static class ParallelAndLockPatch
     private static Func<AssetRepository, object?>? _getAssetRequestLock;
     private static Func<bool>? _assetIsMainThread;
     private static Func<bool>? _getModLoaderIsLoading;
-    private static readonly long AssetTransferBudgetTicks = Math.Max(1L, (long)(Stopwatch.Frequency * 0.0025));
+    private static readonly long AssetTransferBudgetTicks = Math.Max(1L, (long)(Stopwatch.Frequency * 0.0020));
+    private static uint _assetTransferFrameSeq;
+    private static long _assetTransferFrameStart;
+    private static int _assetTransferFrameItems;
 
     private static Action<TileLightScanner, bool>? _setDrawInvisibleWalls;
     private static Func<TileLightScanner, FastRandom>? _getTileLightRandom;
@@ -1016,7 +1019,7 @@ public static class ParallelAndLockPatch
             return true;
         }
 
-        if (proj.minion || proj.sentry || proj.bobber)
+        if (proj.minion || proj.sentry || proj.bobber || proj.hide)
         {
             return true;
         }
@@ -1239,7 +1242,7 @@ public static class ParallelAndLockPatch
 
             if (particle is ABasicParticle basic &&
                 !ParticleBudgetPatch.IsPointWithinPaddedBounds(
-                    basic.LocalPosition,
+                    basic.LocalPosition + self.Settings.AnchorPosition,
                     vLeft,
                     vTop,
                     vWidth,
@@ -1318,6 +1321,8 @@ public static class ParallelAndLockPatch
         _getTileLightOnlyOnLiquids = false;
         _tileLightSubworldCurrentProp = null;
         _getTileMask = null;
+        _getTileLight = null;
+        _useGetTileLightDelegate = false;
         _applySurfaceLight = null;
         _applyHellLight = null;
         _applyWallLight = null;
@@ -1338,6 +1343,9 @@ public static class ParallelAndLockPatch
         _getAssetRequestLock = null;
         _assetIsMainThread = null;
         _getModLoaderIsLoading = null;
+        _assetTransferFrameSeq = 0;
+        _assetTransferFrameStart = 0;
+        _assetTransferFrameItems = 0;
         InvalidateAllAssetCaches(keepEnabled: false);
     }
 
@@ -1386,11 +1394,27 @@ public static class ParallelAndLockPatch
         }
     }
 
+    internal static bool IsGameplayTransferBudgetExhausted()
+    {
+        return _assetTransferFrameItems > 0 &&
+            _assetTransferFrameStart != 0 &&
+            Stopwatch.GetTimestamp() - _assetTransferFrameStart >= AssetTransferBudgetTicks;
+    }
+
     private static bool OnAssetRepositoryTransferCompletedAssets(TransferAssetsOrig orig, AssetRepository self)
     {
         if (self is null || self.IsDisposed || _assetIsMainThread is null || !_assetIsMainThread())
         {
             return orig(self!);
+        }
+
+        bool isLoading = _getModLoaderIsLoading is not null && _getModLoaderIsLoading();
+        bool isGameplay = !Main.dedServ && !Main.gameMenu && !Main.gamePaused && !isLoading;
+        if (isGameplay && (ReferenceEquals(self, Main.Assets) || (_drawFrameSeq != 0 && _assetTransferFrameSeq != _drawFrameSeq)))
+        {
+            _assetTransferFrameSeq = _drawFrameSeq;
+            _assetTransferFrameStart = Stopwatch.GetTimestamp();
+            _assetTransferFrameItems = 0;
         }
 
         ConcurrentQueue<Action>? queue = _getAssetTransferQueue?.Invoke(self);
@@ -1405,29 +1429,74 @@ public static class ParallelAndLockPatch
             return false;
         }
 
-        // During active gameplay, time-slice multi-item async GPU uploads (~2.5ms budget, always >= 1 item)
-        // so boss-phase asset bursts spread smoothly across frames without deadlocking TransferAllAssets().
-        if (!Main.dedServ &&
-            !Main.gameMenu &&
-            !Main.gamePaused &&
-            (_getModLoaderIsLoading is null || !_getModLoaderIsLoading()))
+        // During mod loading, release _requestLock between queued asset transfers so loader-thread
+        // AssetRepository.Request<T> calls (thousands during SetupContent) never starve behind
+        // multi-texture ASTC/GPU uploads.
+        if (isLoading)
         {
             object? reqLock = _getAssetRequestLock?.Invoke(self);
             if (reqLock is not null)
             {
                 bool transferred = false;
                 long start = Stopwatch.GetTimestamp();
-                lock (reqLock)
+                long loadSliceTicks = AssetTransferBudgetTicks * 3;
+                while (queue.TryDequeue(out Action? action))
                 {
+                    lock (reqLock)
+                    {
+                        action();
+                    }
+
+                    transferred = true;
+                    if (!queue.IsEmpty && Stopwatch.GetTimestamp() - start >= loadSliceTicks)
+                    {
+                        break;
+                    }
+                }
+
+                return transferred;
+            }
+        }
+
+        // During active gameplay, enforce a shared 2.0ms per-frame transfer budget across Main.Assets and
+        // all mods (always guaranteeing >= 1 item/frame) and never block on a contended _requestLock.
+        if (isGameplay)
+        {
+            if (IsGameplayTransferBudgetExhausted())
+            {
+                return false;
+            }
+
+            object? reqLock = _getAssetRequestLock?.Invoke(self);
+            if (reqLock is not null)
+            {
+                if (!Monitor.TryEnter(reqLock))
+                {
+                    return false;
+                }
+
+                bool transferred = false;
+                try
+                {
+                    if (_assetTransferFrameStart == 0)
+                    {
+                        _assetTransferFrameStart = Stopwatch.GetTimestamp();
+                    }
+
                     while (queue.TryDequeue(out Action? action))
                     {
                         action();
                         transferred = true;
-                        if (!queue.IsEmpty && Stopwatch.GetTimestamp() - start >= AssetTransferBudgetTicks)
+                        _assetTransferFrameItems++;
+                        if (!queue.IsEmpty && Stopwatch.GetTimestamp() - _assetTransferFrameStart >= AssetTransferBudgetTicks)
                         {
                             break;
                         }
                     }
+                }
+                finally
+                {
+                    Monitor.Exit(reqLock);
                 }
 
                 return transferred;
@@ -1519,23 +1588,6 @@ public static class ParallelAndLockPatch
                 typeof(LightMap),
                 typeof(TileLightScannerOptions));
 
-            IlInspectionResult inspection = IlConflictGuard.Inspect(exportTo);
-            if (inspection.HasExternalILHooks)
-            {
-                Console.WriteLine("[MobilePerfParallelLock] Skipped TileLightScanner.ExportTo fast path (external ILHook present).");
-                return;
-            }
-
-            foreach (string detourSource in inspection.ExternalDetourSources)
-            {
-                if (!detourSource.Contains("NoxusBoss.", StringComparison.Ordinal) &&
-                    !detourSource.Contains("HighFPSSupport.", StringComparison.Ordinal))
-                {
-                    Console.WriteLine($"[MobilePerfParallelLock] Skipped TileLightScanner.ExportTo fast path (unknown detour '{detourSource}').");
-                    return;
-                }
-            }
-
             MethodInfo? getTileLight = typeof(TileLightScanner).GetMethod(
                 "GetTileLight",
                 BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
@@ -1613,10 +1665,21 @@ public static class ParallelAndLockPatch
             MethodInfo? applyWall = typeof(TileLightScanner).GetMethod("ApplyWallLight", flags, null, new[] { typeof(Tile), typeof(int), typeof(int), typeof(FastRandom).MakeByRefType(), typeof(Vector3).MakeByRefType() }, null);
             MethodInfo? applyTile = typeof(TileLightScanner).GetMethod("ApplyTileLight", flags, null, new[] { typeof(Tile), typeof(int), typeof(int), typeof(FastRandom).MakeByRefType(), typeof(Vector3).MakeByRefType() }, null);
             MethodInfo? applyLiquid = typeof(TileLightScanner).GetMethod("ApplyLiquidLight", flags, null, new[] { typeof(Tile), typeof(Vector3).MakeByRefType() }, null);
+            MethodInfo? fastExport = typeof(ParallelAndLockPatch).GetMethod(
+                nameof(TryFastTileLightScannerExportTo),
+                BindingFlags.Static | BindingFlags.NonPublic,
+                null,
+                new[] { typeof(TileLightScanner), typeof(Rectangle), typeof(LightMap), typeof(TileLightScannerOptions) },
+                null);
 
             if (drawInvField is null || randomField is null || colorsField is null || maskField is null ||
                 getTileMask is null || applySurface is null || applyHell is null ||
-                applyWall is null || applyTile is null || applyLiquid is null)
+                applyWall is null || applyTile is null || applyLiquid is null || fastExport is null)
+            {
+                return;
+            }
+
+            if ((externalGetTileLightHook || onlyInSubworld || onlyOnLiquids) && getTileLight is null)
             {
                 return;
             }
@@ -1645,16 +1708,25 @@ public static class ParallelAndLockPatch
             _applyLiquidLight = (ApplyLiquidLightDelegate)Delegate.CreateDelegate(typeof(ApplyLiquidLightDelegate), applyLiquid);
 
             _canInlineGetTileMask = IsMethodUnhooked(getTileMask) && (lightIsBlocked is null || IsMethodUnhooked(lightIsBlocked));
-            _canFastSkipSurfaceLight = IsMethodUnhooked(applySurface);
-            _canFastSkipHellLight = IsMethodUnhooked(applyHell);
-            _canFastSkipWallLight = IsMethodUnhooked(applyWall) && TryBuildWallEmitsLightMask(out _wallEmitsLightMask);
-            _canFastSkipTileLight = IsMethodUnhooked(applyTile);
-            _canFastSkipLiquidLight = IsMethodUnhooked(applyLiquid);
+            _canFastSkipSurfaceLight = !externalGetTileLightHook && IsMethodUnhooked(applySurface);
+            _canFastSkipHellLight = !externalGetTileLightHook && IsMethodUnhooked(applyHell);
+            _canFastSkipWallLight = !externalGetTileLightHook && IsMethodUnhooked(applyWall) && TryBuildWallEmitsLightMask(out _wallEmitsLightMask);
+            _canFastSkipTileLight = !externalGetTileLightHook && IsMethodUnhooked(applyTile);
+            _canFastSkipLiquidLight = !externalGetTileLightHook && IsMethodUnhooked(applyLiquid);
             _tileLightExportActive = true;
 
-            // Low priority so NoxusBoss.TileDisablingSystem (priority 0) stays outermost and preserves FullbrightLightMap.
-            var lowOrder = new DetourConfig("app.com.tmlpocket.perf.tilelightexport", priority: -500);
-            created.Add(new Hook(exportTo, (TileLightExportHook)OnTileLightScannerExportTo, lowOrder));
+            // Install as EndOfChain ILHook so every mod On_TileLightScanner.ExportTo detour
+            // (including NoxusBoss.TileDisablingSystem FullbrightLightMap) stays outermost.
+            var hookOrder = new DetourConfig("app.com.tmlpocket.perf.tilelightexport", priority: 900);
+            GuardedHookResult res = IlConflictGuard.TryInstallFastPathILHook(
+                "ParallelLock.TileLightExportFast", exportTo, fastExport, config: hookOrder);
+            if (res.Hook is null)
+            {
+                _tileLightExportActive = false;
+                return;
+            }
+
+            created.Add(res.Hook);
             Console.WriteLine(
                 $"[MobilePerfParallelLock] TileLightScanner.ExportTo tuned fast path enabled " +
                 $"(getTileLightDelegate={_useGetTileLightDelegate}, subworldGuard={_getTileLightOnlyInSubworld}, " +
@@ -1700,8 +1772,7 @@ public static class ParallelAndLockPatch
         return (Action<TOwner, TField>)dm.CreateDelegate(typeof(Action<TOwner, TField>));
     }
 
-    private static void OnTileLightScannerExportTo(
-        TileLightExportOrig orig,
+    private static bool TryFastTileLightScannerExportTo(
         TileLightScanner self,
         Rectangle area,
         LightMap outputMap,
@@ -1718,8 +1789,7 @@ public static class ParallelAndLockPatch
             _getLightMapColors is null ||
             _getLightMapMasks is null)
         {
-            orig(self, area, outputMap, options);
-            return;
+            return false;
         }
 
         Vector3[]? colors = _getLightMapColors(outputMap);
@@ -1728,8 +1798,7 @@ public static class ParallelAndLockPatch
         int maxIdx = (area.Right - 1 - area.X) * height + (area.Bottom - area.Y);
         if (colors is null || masks is null || height <= 0 || maxIdx < 0 || maxIdx >= colors.Length || maxIdx >= masks.Length)
         {
-            orig(self, area, outputMap, options);
-            return;
+            return false;
         }
 
         _setDrawInvisibleWalls(self, options.DrawInvisibleWalls);
@@ -1803,6 +1872,8 @@ public static class ParallelAndLockPatch
             ctx.Colors = null;
             ctx.Masks = null;
         }
+
+        return true;
     }
 
     private static void ExportTileLightSlice(int start, int end, object context)

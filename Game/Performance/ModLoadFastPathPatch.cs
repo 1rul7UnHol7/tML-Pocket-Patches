@@ -52,6 +52,8 @@ internal static class ModLoadFastPathPatch
 
     private delegate void ModLoaderLoadOrig(CancellationToken token);
     private delegate void ModLoaderLoadHook(ModLoaderLoadOrig orig, CancellationToken token);
+    private delegate bool ModLoaderUnloadOrig();
+    private delegate bool ModLoaderUnloadHook(ModLoaderUnloadOrig orig);
     private delegate void ModContentLoadOrig(CancellationToken token);
     private delegate void ModContentLoadHook(ModContentLoadOrig orig, CancellationToken token);
     private delegate void LoadModContentOrig(CancellationToken token, Action<Mod> loadAction);
@@ -89,6 +91,7 @@ internal static class ModLoadFastPathPatch
     private static long _splashCompletedMs;
     private static int _modLoadSequence;
     private static int _loadStageIndex;
+    private static int _gameplayModTransferCursor;
     private static volatile bool _activeModLoading;
     private static volatile bool _jitNeedsFullPriority;
     private static Task? _pendingJitTask;
@@ -150,6 +153,7 @@ internal static class ModLoadFastPathPatch
             var created = new List<IDisposable>
             {
                 new Hook(Method(typeof(ModLoader), "Load", typeof(CancellationToken)), (ModLoaderLoadHook)OnModLoaderLoad, outerOrder),
+                new Hook(Method(typeof(ModLoader), "Unload"), (ModLoaderUnloadHook)OnModLoaderUnload, outerOrder),
                 new Hook(Method(typeof(ModContent), "Load", typeof(CancellationToken)), (ModContentLoadHook)OnModContentLoad, contentOrder),
                 new Hook(Method(typeof(ModContent), "LoadModContent", typeof(CancellationToken), typeof(Action<Mod>)), (LoadModContentHook)OnLoadModContent, outerOrder),
                 new Hook(Method(typeof(ModContent), "SetupRecipes", typeof(CancellationToken)), (SetupRecipesHook)OnSetupRecipes, outerOrder),
@@ -162,6 +166,8 @@ internal static class ModLoadFastPathPatch
                 new Hook(Method(typeof(Main), "TickLoadProcess"), (TickLoadProcessHook)OnTickLoadProcess, outerOrder),
                 new Hook(Method(typeof(Main), "DrawSplash", typeof(GameTime)), (DrawSplashHook)OnDrawSplash, outerOrder),
             };
+            created.AddRange(IoAndAssetLoadFastPathPatch.Install());
+            created.AddRange(SetupContentFastPathPatch.Install());
 
             lock (SyncLock)
             {
@@ -192,6 +198,7 @@ internal static class ModLoadFastPathPatch
         }
 
         CancelAndDrainPendingJit();
+        SetupContentFastPathPatch.ClearGlobalCaches();
 
         foreach (IDisposable hook in toDispose)
         {
@@ -222,10 +229,23 @@ internal static class ModLoadFastPathPatch
         _logInfoMethod = _loggingTmlProperty?.PropertyType.GetMethod("Info", new[] { typeof(object) });
     }
 
+    private static bool OnModLoaderUnload(ModLoaderUnloadOrig orig)
+    {
+        try
+        {
+            return orig();
+        }
+        finally
+        {
+            SetupContentFastPathPatch.ClearGlobalCaches();
+        }
+    }
+
     private static void OnModLoaderLoad(ModLoaderLoadOrig orig, CancellationToken token)
     {
         int seq = Interlocked.Increment(ref _modLoadSequence);
         _loadStageIndex = 0;
+        SetupContentFastPathPatch.ResetSessionMetrics();
         long startTs = Stopwatch.GetTimestamp();
         RecordPerfLine($"[MobilePerfLoad] ModLoader.Load #{seq} started at t={ElapsedMs(_sessionStartTimestamp)} ms.");
         _activeModLoading = true;
@@ -295,6 +315,14 @@ internal static class ModLoadFastPathPatch
         finally
         {
             RecordPerfLine($"[MobilePerfLoad] Phase {stageName} finished in {ElapsedMs(startTs)} ms (t={ElapsedMs(_sessionStartTimestamp)} ms).");
+            if (stage == 2)
+            {
+                SetupContentFastPathPatch.EmitSetupContentBreakdown();
+            }
+            else if (stage == 3)
+            {
+                SetupContentFastPathPatch.EmitTransferAllAssetsSummary();
+            }
         }
     }
 
@@ -529,7 +557,7 @@ internal static class ModLoadFastPathPatch
                         continue;
                     }
 
-                    MethodInfo[] accessors = p.GetAccessors();
+                    MethodInfo[] accessors = p.GetAccessors(nonPublic: true);
                     for (int j = 0; j < accessors.Length; j++)
                     {
                         MethodInfo acc = accessors[j];
@@ -826,12 +854,48 @@ internal static class ModLoadFastPathPatch
             return false;
         }
 
-        for (int i = 0; i < mods.Length; i++)
+        bool loading = IsModLoaderLoading();
+        if (loading)
         {
-            AssetRepository? assets = mods[i]?.Assets;
+            long sliceTicks = Math.Max(1L, (long)(Stopwatch.Frequency * 0.004));
+            for (int i = 0; i < mods.Length; i++)
+            {
+                AssetRepository? assets = mods[i]?.Assets;
+                if (assets != null && !assets.IsDisposed &&
+                    SetupContentFastPathPatch.TransferAssetsSlicedForLoad(assets, sliceTicks))
+                {
+                    transferredAny = true;
+                }
+            }
+
+            return transferredAny;
+        }
+
+        int count = mods.Length;
+        if (count == 0)
+        {
+            return false;
+        }
+
+        int start = (int)((uint)_gameplayModTransferCursor % (uint)count);
+        for (int offset = 0; offset < count; offset++)
+        {
+            int idx = (start + offset) % count;
+            if (ParallelAndLockPatch.IsGameplayTransferBudgetExhausted())
+            {
+                _gameplayModTransferCursor = idx;
+                break;
+            }
+
+            AssetRepository? assets = mods[idx]?.Assets;
             if (assets != null && !assets.IsDisposed && assets.TransferCompletedAssets())
             {
                 transferredAny = true;
+                if (ParallelAndLockPatch.IsGameplayTransferBudgetExhausted())
+                {
+                    _gameplayModTransferCursor = (idx + 1) % count;
+                    break;
+                }
             }
         }
 
@@ -922,6 +986,8 @@ internal static class ModLoadFastPathPatch
             _mainIsAsyncLoadCompleteField.GetValue(null) is bool done &&
             done;
     }
+
+    internal static void RecordExternalPerfLine(string line) => RecordPerfLine(line);
 
     private static void RecordPerfLine(string line)
     {
