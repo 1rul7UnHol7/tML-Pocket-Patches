@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using Microsoft.Xna.Framework;
 using MonoMod.RuntimeDetour;
 using Terraria;
@@ -38,6 +39,16 @@ public static class RenderTargetCachePatch
     private static bool _bgCleanEmpty;
     private static bool _wallCleanEmpty;
     private static bool _blackCleanEmpty;
+    private static bool _allowWaterEmptySkip = true;
+    private static bool _allowBgEmptySkip = true;
+    private static bool _allowWallEmptySkip = true;
+    private static bool _allowBlackEmptySkip = true;
+    private static bool _bgNeedsNonSubworldGuard;
+    private static bool _bgNeedsCalamityLayerGuard;
+    private static PropertyInfo? _subworldCurrentProp;
+    private static FieldInfo? _calamityOnBeforeAllTilesField;
+    private static FieldInfo? _calamityOnDrawLayerField;
+    private static FieldInfo? _calamityOnDrawLayerLateField;
     private static LightMode _lastLightMode;
     private static bool _hasLastState;
     private static Vector2 _lastScreenPos;
@@ -71,6 +82,7 @@ public static class RenderTargetCachePatch
 
         _cadence = Math.Clamp(cadence, PerfConfig.MinRenderTargetCadence, PerfConfig.MaxRenderTargetCadence);
         ResetTransientState();
+        DetectExternalTargetDrawHooks();
 
         try
         {
@@ -113,7 +125,8 @@ public static class RenderTargetCachePatch
                 hookOrder));
             created.Insert(0, new StateResetDisposable());
 
-            Console.WriteLine($"[MobilePerfRenderTarget] Active: cadence={_cadence}, emptySkip=on.");
+            Console.WriteLine(
+                $"[MobilePerfRenderTarget] Active: cadence={_cadence}, emptySkip(water={_allowWaterEmptySkip},bg={_allowBgEmptySkip},wall={_allowWallEmptySkip},black={_allowBlackEmptySkip}).");
             return created;
         }
         catch
@@ -267,7 +280,7 @@ public static class RenderTargetCachePatch
 
     private static void OnRenderWater(MainNoArgOrig orig, Main main)
     {
-        if (IsForcedOrInactive())
+        if (!_allowWaterEmptySkip || IsForcedOrInactive())
         {
             _waterCleanEmpty = false;
             orig(main);
@@ -293,7 +306,10 @@ public static class RenderTargetCachePatch
 
     private static void OnRenderBackground(MainNoArgOrig orig, Main main)
     {
-        if (IsForcedOrInactive())
+        if (!_allowBgEmptySkip ||
+            IsForcedOrInactive() ||
+            (_bgNeedsNonSubworldGuard && IsInsideSubworld()) ||
+            (_bgNeedsCalamityLayerGuard && HasCalamityBeforeAllTilesSubscribers()))
         {
             _bgCleanEmpty = false;
             orig(main);
@@ -319,7 +335,7 @@ public static class RenderTargetCachePatch
 
     private static void OnRenderWalls(MainNoArgOrig orig, Main main)
     {
-        if (IsForcedOrInactive())
+        if (!_allowWallEmptySkip || IsForcedOrInactive())
         {
             _wallCleanEmpty = false;
             orig(main);
@@ -345,7 +361,7 @@ public static class RenderTargetCachePatch
 
     private static void OnRenderBlack(MainNoArgOrig orig, Main main)
     {
-        if (IsForcedOrInactive())
+        if (!_allowBlackEmptySkip || IsForcedOrInactive())
         {
             _blackCleanEmpty = false;
             orig(main);
@@ -518,9 +534,149 @@ public static class RenderTargetCachePatch
         ClearEmptyFlags();
     }
 
+    private static void DetectExternalTargetDrawHooks()
+    {
+        const BindingFlags any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+        _bgNeedsNonSubworldGuard = false;
+        _bgNeedsCalamityLayerGuard = false;
+        _subworldCurrentProp = null;
+        _calamityOnBeforeAllTilesField = null;
+        _calamityOnDrawLayerField = null;
+        _calamityOnDrawLayerLateField = null;
+
+        static bool HasUnhandledHooks(Type type, string name, Func<string, bool>? allowSource, params Type[] paramTypes)
+        {
+            MethodInfo? m = paramTypes.Length == 0
+                ? type.GetMethod(name, any, null, Type.EmptyTypes, null)
+                : type.GetMethod(name, any, null, paramTypes, null);
+            if (m is null) return false;
+            IlInspectionResult info = IlConflictGuard.Inspect(m);
+            foreach (string src in info.ExternalILHookSources)
+            {
+                if (allowSource is null || !allowSource(src)) return true;
+            }
+            foreach (string src in info.ExternalDetourSources)
+            {
+                if (allowSource is null || !allowSource(src)) return true;
+            }
+            return false;
+        }
+
+        _allowWaterEmptySkip =
+            !HasUnhandledHooks(typeof(Main), "RenderWater", null) &&
+            !HasUnhandledHooks(typeof(Main), "DrawWaters",
+                static src => src.StartsWith("NoxusBoss:NoxusBoss.Core.World.TileDisabling.TileDisablingSystem.DisableWaterRendering", StringComparison.Ordinal),
+                typeof(bool));
+
+        bool AllowBgSource(string src)
+        {
+            if (src.StartsWith("NoxusBoss:NoxusBoss.Core.World.TileDisabling.TileDisablingSystem.", StringComparison.Ordinal) ||
+                src.StartsWith("NoxusBoss:NoxusBoss.Content.NPCs.Bosses.NamelessDeity.SpecificEffectManagers.NamelessDeitySkyScene.", StringComparison.Ordinal) ||
+                src.StartsWith("CalamityMod:CalamityMod.Backgrounds.SunkenSeaBurrowsBG.", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (src.StartsWith("SubworldLibrary:", StringComparison.Ordinal))
+            {
+                _bgNeedsNonSubworldGuard = true;
+                return true;
+            }
+
+            if (src.StartsWith("CalamityMod:CalamityMod.Systems.Graphic.GeneralDrawLayerSystem.", StringComparison.Ordinal))
+            {
+                _bgNeedsCalamityLayerGuard = true;
+                return true;
+            }
+
+            return false;
+        }
+
+        _allowBgEmptySkip =
+            !HasUnhandledHooks(typeof(Main), "RenderBackground", null) &&
+            !HasUnhandledHooks(typeof(Main), "DrawBackground", AllowBgSource) &&
+            !HasUnhandledHooks(typeof(Main), "DrawUnderworldBackground",
+                static src => src.StartsWith("NoxusBoss:NoxusBoss.Core.World.TileDisabling.TileDisablingSystem.", StringComparison.Ordinal),
+                typeof(bool)) &&
+            !HasUnhandledHooks(typeof(Main), "DrawBackgroundBlackFill", AllowBgSource);
+
+        if (_allowBgEmptySkip && _bgNeedsNonSubworldGuard)
+        {
+            if (Terraria.ModLoader.ModLoader.TryGetMod("SubworldLibrary", out Terraria.ModLoader.Mod? subworldMod))
+            {
+                _subworldCurrentProp = subworldMod.Code.GetType("SubworldLibrary.SubworldSystem", false)
+                    ?.GetProperty("Current", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            }
+            if (_subworldCurrentProp is null)
+            {
+                _allowBgEmptySkip = false;
+            }
+        }
+
+        if (_allowBgEmptySkip && _bgNeedsCalamityLayerGuard)
+        {
+            if (Terraria.ModLoader.ModLoader.TryGetMod("CalamityMod", out Terraria.ModLoader.Mod? calMod))
+            {
+                Type? gdl = calMod.Code.GetType("CalamityMod.Systems.Graphic.GeneralDrawLayerSystem", false);
+                const BindingFlags staticAny = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+                _calamityOnBeforeAllTilesField = gdl?.GetField("OnBeforeAllTiles", staticAny);
+                _calamityOnDrawLayerField = gdl?.GetField("OnDrawLayer", staticAny);
+                _calamityOnDrawLayerLateField = gdl?.GetField("OnDrawLayerLate", staticAny);
+            }
+            if (_calamityOnBeforeAllTilesField is null || _calamityOnDrawLayerField is null || _calamityOnDrawLayerLateField is null)
+            {
+                _allowBgEmptySkip = false;
+            }
+        }
+
+        _allowWallEmptySkip =
+            !HasUnhandledHooks(typeof(Main), "RenderWalls", null) &&
+            !HasUnhandledHooks(typeof(Terraria.GameContent.Drawing.WallDrawing), "DrawWalls",
+                static src => src.StartsWith("CalamityMod:CalamityMod.Systems.MultiVariantWallDrawingSystem.", StringComparison.Ordinal));
+
+        _allowBlackEmptySkip =
+            !HasUnhandledHooks(typeof(Main), "RenderBlack", null) &&
+            !HasUnhandledHooks(typeof(Main), "DrawBlack",
+                static src => src.StartsWith("CalamityMod:CalamityMod.BiomeManagers.SunkenSeaBiome.", StringComparison.Ordinal),
+                typeof(bool));
+    }
+
+    private static bool IsInsideSubworld()
+    {
+        PropertyInfo? prop = _subworldCurrentProp;
+        if (prop is null) return true;
+        try { return prop.GetValue(null) is not null; }
+        catch { return true; }
+    }
+
+    private static bool HasCalamityBeforeAllTilesSubscribers()
+    {
+        try
+        {
+            return _calamityOnBeforeAllTilesField?.GetValue(null) is not null ||
+                _calamityOnDrawLayerField?.GetValue(null) is not null ||
+                _calamityOnDrawLayerLateField?.GetValue(null) is not null;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
     private static void ResetState()
     {
         _cadence = 0;
+        _allowWaterEmptySkip = true;
+        _allowBgEmptySkip = true;
+        _allowWallEmptySkip = true;
+        _allowBlackEmptySkip = true;
+        _bgNeedsNonSubworldGuard = false;
+        _bgNeedsCalamityLayerGuard = false;
+        _subworldCurrentProp = null;
+        _calamityOnBeforeAllTilesField = null;
+        _calamityOnDrawLayerField = null;
+        _calamityOnDrawLayerLateField = null;
         ResetTransientState();
     }
 
