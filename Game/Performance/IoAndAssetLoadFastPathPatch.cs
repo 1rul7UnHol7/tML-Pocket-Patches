@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
@@ -52,7 +53,8 @@ internal static class IoAndAssetLoadFastPathPatch
     private const BindingFlags AnyFlags =
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
-    private const int WorldSaveStreamBufferBytes = 128 * 1024;
+    private const int WorldSaveStreamBufferBytes = 256 * 1024;
+    private const int WorldSaveMaxQueuedChunks = 4;
     private const int RandomAccessReadAheadBytes = 4096;
     private const long MinMmapTmodBytes = 64 * 1024;
     private const long MaxSingleMmapTmodBytes = 512L * 1024L * 1024L;
@@ -77,6 +79,9 @@ internal static class IoAndAssetLoadFastPathPatch
     private delegate void LoadModTranslationsOrig(GameCulture culture);
     private delegate void LoadModTranslationsHook(LoadModTranslationsOrig orig, GameCulture culture);
     private delegate List<(string key, string value)> LoadSingleModTranslationsDelegate(TmodFile tModFile, GameCulture culture);
+
+    private delegate void TagIoToStreamOrig(TagCompound root, Stream stream, bool compress);
+    private delegate void TagIoToStreamHook(TagIoToStreamOrig orig, TagCompound root, Stream stream, bool compress);
 
     private static LoadSingleModTranslationsDelegate? _loadSingleModTranslations;
 
@@ -129,6 +134,7 @@ internal static class IoAndAssetLoadFastPathPatch
         var order = new DetourConfig("app.com.tmlpocket.perf.iofast", priority: 910);
 
         bool worldSaveOk = TryInstallWorldSaveStream(created, order);
+        bool fastGzipTagIoOk = TryInstallFastTagIoGzip(created, order);
         bool tmodRandomAccessOk = TryInstallTmodRandomAccess(created, order);
         bool rawImgPoolOk = TryInstallRawImgPooling(created, order);
         bool pngSimdOk = TryInstallPngPreMultiplySimd(created, order);
@@ -137,8 +143,9 @@ internal static class IoAndAssetLoadFastPathPatch
         if (created.Count > 0)
         {
             Console.WriteLine(
-                $"[MobilePerfIO] Active: streamWorldSave={(worldSaveOk ? "on" : "off")}, " +
-                $"tmodRandomAccess={(tmodRandomAccessOk ? "on" : "off")}, " +
+                $"[MobilePerfIO] Active: streamWorldSave={(worldSaveOk ? "on:chunked-async" : "off")}, " +
+                $"nativeTagGzip={(fastGzipTagIoOk ? "on" : "off")}, " +
+                $"tmodRandomAccess={(tmodRandomAccessOk ? "on:mmap" : "off")}, " +
                 $"pooledRawImg={(rawImgPoolOk ? "on" : "off")}, " +
                 $"pngPremulSimd={(pngSimdOk ? (AdvSimd.IsSupported ? "on:neon" : "on:scalar-nodiv") : "off")}, " +
                 $"parallelLoc={(parallelLocOk ? "on" : "off")}.");
@@ -283,15 +290,19 @@ internal static class IoAndAssetLoadFastPathPatch
         try
         {
             ClearReadOnlyAttribute(tmpPath);
-            // Stream directly to a temporary file instead of growing a 7->14->28 MiB MemoryStream,
-            // calling ToArray(), and reading/rewriting full-world byte[] copies through the LOH.
-            using (var writeStream = new FileStream(
+            // Wave 9 #21: Pooled double-buffered async chunk writer drains 256 KiB chunks to
+            // flash concurrently on a background thread while SaveWorld_Version2 serializes tiles,
+            // draining automatically before the final header-pointer Seek back to offset 0.
+            bool useChunkedAsync = !string.Equals(
+                Environment.GetEnvironmentVariable("TML_ASYNC_CHUNKED_SAVE"), "0", StringComparison.Ordinal);
+            using (var rawStream = new FileStream(
                 tmpPath,
                 FileMode.Create,
                 FileAccess.Write,
                 FileShare.None,
-                WorldSaveStreamBufferBytes,
+                useChunkedAsync ? 4096 : WorldSaveStreamBufferBytes,
                 FileOptions.SequentialScan))
+            using (Stream writeStream = useChunkedAsync ? new ChunkedAsyncFileWriteStream(rawStream) : rawStream)
             using (var writer = new BinaryWriter(writeStream))
             {
                 WorldFile.SaveWorld_Version2(writer);
@@ -348,6 +359,265 @@ internal static class IoAndAssetLoadFastPathPatch
         {
             TryDeleteFile(tmpPath);
             throw;
+        }
+    }
+
+    private static bool TryInstallFastTagIoGzip(List<IDisposable> created, DetourConfig order)
+    {
+        try
+        {
+            if (string.Equals(Environment.GetEnvironmentVariable("TML_NATIVE_TAGIO_GZIP"), "0", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            MethodInfo? toStream = typeof(TagIO).GetMethod(
+                nameof(TagIO.ToStream),
+                AnyFlags,
+                null,
+                new[] { typeof(TagCompound), typeof(Stream), typeof(bool) },
+                null);
+            if (toStream is null || HasExternalHooks(toStream))
+            {
+                return false;
+            }
+
+            created.Add(new Hook(toStream, (TagIoToStreamHook)OnTagIoToStream, order));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfIO] nativeTagGzip skipped: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static void OnTagIoToStream(TagIoToStreamOrig orig, TagCompound root, Stream stream, bool compress)
+    {
+        if (!compress || root is null || stream is null)
+        {
+            orig(root!, stream!, compress);
+            return;
+        }
+
+        // Native CoreCLR zlib (CompressionLevel.Fastest) replaces pure-C# Ionic.Zlib.GZipStream
+        // with standard RFC 1952 GZip output at 3-5x higher throughput on mobile CPUs.
+        using var gzip = new GZipStream(stream, CompressionLevel.Fastest, leaveOpen: true);
+        using var buffered = new BufferedStream(gzip, 64 * 1024);
+        orig(root, buffered, false);
+        buffered.Flush();
+    }
+
+    /// <summary>
+    /// Pooled seek-compatible asynchronous chunk writer: fills 256 KiB <see cref="ArrayPool{T}"/>
+    /// buffers during sequential world serialization while a background worker drains completed
+    /// chunks to flash, automatically draining before any non-append <see cref="Seek"/>.
+    /// </summary>
+    internal sealed class ChunkedAsyncFileWriteStream : Stream
+    {
+        private readonly FileStream _inner;
+        private readonly BlockingCollection<(byte[] Buffer, int Count)> _queue;
+        private readonly Task _writerTask;
+        private byte[]? _currentBuf;
+        private int _currentPos;
+        private long _logicalPos;
+        private long _logicalLen;
+        private Exception? _writerError;
+        private bool _asyncDrained;
+        private bool _disposed;
+
+        internal ChunkedAsyncFileWriteStream(FileStream inner)
+        {
+            _inner = inner;
+            _queue = new BlockingCollection<(byte[], int)>(WorldSaveMaxQueuedChunks);
+            _currentBuf = ArrayPool<byte>.Shared.Rent(WorldSaveStreamBufferBytes);
+            _writerTask = Task.Factory.StartNew(
+                DrainLoop,
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+        }
+
+        private void DrainLoop()
+        {
+            try
+            {
+                foreach (var (buf, count) in _queue.GetConsumingEnumerable())
+                {
+                    try
+                    {
+                        if (count > 0)
+                        {
+                            _inner.Write(buf, 0, count);
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(buf);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _writerError = ex;
+            }
+        }
+
+        public override bool CanRead => false;
+        public override bool CanSeek => true;
+        public override bool CanWrite => !_disposed;
+        public override long Length => _asyncDrained ? _inner.Length : _logicalLen;
+
+        public override long Position
+        {
+            get => _asyncDrained ? _inner.Position : _logicalPos;
+            set => Seek(value, SeekOrigin.Begin);
+        }
+
+        private void ThrowIfWriterFailed()
+        {
+            if (_writerError is not null)
+            {
+                throw new IOException("Async world save writer failed.", _writerError);
+            }
+        }
+
+        private void EnqueueCurrentChunk()
+        {
+            if (_currentBuf is null || _currentPos == 0)
+            {
+                return;
+            }
+
+            ThrowIfWriterFailed();
+            _queue.Add((_currentBuf, _currentPos));
+            _currentBuf = ArrayPool<byte>.Shared.Rent(WorldSaveStreamBufferBytes);
+            _currentPos = 0;
+        }
+
+        private void TransitionToDirectMode()
+        {
+            if (_asyncDrained)
+            {
+                return;
+            }
+
+            if (_currentBuf is not null && _currentPos > 0)
+            {
+                _queue.Add((_currentBuf, _currentPos));
+                _currentBuf = null;
+                _currentPos = 0;
+            }
+            else if (_currentBuf is not null)
+            {
+                ArrayPool<byte>.Shared.Return(_currentBuf);
+                _currentBuf = null;
+            }
+
+            _queue.CompleteAdding();
+            _writerTask.GetAwaiter().GetResult();
+            _asyncDrained = true;
+            ThrowIfWriterFailed();
+        }
+
+        public override void Write(byte[] buffer, int offset, int count) =>
+            Write(buffer.AsSpan(offset, count));
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_asyncDrained)
+            {
+                _inner.Write(buffer);
+                return;
+            }
+
+            ThrowIfWriterFailed();
+            while (!buffer.IsEmpty)
+            {
+                int space = WorldSaveStreamBufferBytes - _currentPos;
+                int take = Math.Min(space, buffer.Length);
+                buffer.Slice(0, take).CopyTo(_currentBuf.AsSpan(_currentPos, take));
+                _currentPos += take;
+                _logicalPos += take;
+                if (_logicalPos > _logicalLen)
+                {
+                    _logicalLen = _logicalPos;
+                }
+                buffer = buffer.Slice(take);
+                if (_currentPos == WorldSaveStreamBufferBytes)
+                {
+                    EnqueueCurrentChunk();
+                }
+            }
+        }
+
+        public override void WriteByte(byte value)
+        {
+            if (!_asyncDrained && _currentBuf is not null && _currentPos < WorldSaveStreamBufferBytes)
+            {
+                _currentBuf[_currentPos++] = value;
+                _logicalPos++;
+                if (_logicalPos > _logicalLen)
+                {
+                    _logicalLen = _logicalPos;
+                }
+                if (_currentPos == WorldSaveStreamBufferBytes)
+                {
+                    EnqueueCurrentChunk();
+                }
+                return;
+            }
+
+            Span<byte> b = stackalloc byte[1] { value };
+            Write(b);
+        }
+
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            TransitionToDirectMode();
+            return _inner.Seek(offset, origin);
+        }
+
+        public override void Flush()
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            TransitionToDirectMode();
+            _inner.Flush();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override void SetLength(long value)
+        {
+            TransitionToDirectMode();
+            _inner.SetLength(value);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (!_disposed)
+            {
+                _disposed = true;
+                if (disposing)
+                {
+                    try
+                    {
+                        TransitionToDirectMode();
+                        _inner.Flush();
+                    }
+                    finally
+                    {
+                        if (_currentBuf is not null)
+                        {
+                            ArrayPool<byte>.Shared.Return(_currentBuf);
+                            _currentBuf = null;
+                        }
+                        _queue.Dispose();
+                    }
+                }
+            }
+            base.Dispose(disposing);
         }
     }
 

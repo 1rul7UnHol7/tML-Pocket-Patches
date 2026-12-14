@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using MobileLauncher.Bootstrap.Platform;
@@ -34,6 +35,61 @@ public static class PerfPatchManager
     private static bool _suiteEnabled;
     private static bool _gcTuningOwnedBySuite;
     private static PerfConfig _currentConfig = PerfConfig.CreateDefault();
+
+    [DllImport("main", EntryPoint = "tml_monomod_jit_set_fast_path")]
+    private static extern void NativeSetMonoModJitFastPath(int enabled);
+
+    private static void TrySetMonoModJitFastPath(bool enabled)
+    {
+        if (!OperatingSystem.IsAndroid() ||
+            string.Equals(Environment.GetEnvironmentVariable("TML_MONOMOD_JIT_FASTPATH"), "0", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        try
+        {
+            NativeSetMonoModJitFastPath(enabled ? 1 : 0);
+        }
+        catch
+        {
+        }
+    }
+
+    private static void ConfigureLowRamThreadPool()
+    {
+        if (string.Equals(Environment.GetEnvironmentVariable("TML_LOW_RAM_THREADPOOL"), "0", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        long totalRam = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        bool lowRam = string.Equals(Environment.GetEnvironmentVariable("TML_LOW_RAM_THREADPOOL"), "1", StringComparison.Ordinal) ||
+                      (totalRam > 0 && totalRam <= 5120L * 1024L * 1024L) ||
+                      IntPtr.Size < 8;
+        if (!lowRam)
+        {
+            return;
+        }
+
+        try
+        {
+            int maxWorkers = Math.Clamp(Environment.ProcessorCount, 4, 8);
+            const int maxIo = 8;
+            ThreadPool.GetMinThreads(out int minWorkers, out int minIo);
+            if (minWorkers > maxWorkers || minIo > maxIo)
+            {
+                ThreadPool.SetMinThreads(Math.Min(minWorkers, maxWorkers), Math.Min(minIo, maxIo));
+            }
+            if (ThreadPool.SetMaxThreads(maxWorkers, maxIo))
+            {
+                Console.WriteLine($"[MobilePerfSuite] Low-RAM ThreadPool capped (workers={maxWorkers}, io={maxIo}).");
+            }
+        }
+        catch
+        {
+        }
+    }
 
     public static PerfConfig CurrentConfig
     {
@@ -108,6 +164,7 @@ public static class PerfPatchManager
             }
 
             SyncGcTuning(config);
+            ConfigureLowRamThreadPool();
             ParallelAndLockPatch.SyncAssetRepositoryHooks(config);
             Console.WriteLine($"[MobilePerfSuite] Ready: config={configPath}; {config.ToSummary()}.");
             return 0;
@@ -161,6 +218,7 @@ public static class PerfPatchManager
 
     private static void OnModContentLoad(LoadOrig orig, CancellationToken token)
     {
+        TrySetMonoModJitFastPath(false);
         OnGameThread(() =>
         {
             PerfFixes.AssetMemoryPatch.BeforeModUnload();
@@ -230,6 +288,7 @@ public static class PerfPatchManager
                 IoAndAssetLoadFastPathPatch.AdviseTmodMmapsDontNeed();
                 bridge?.PurgeNativeMemory(aggressive: false);
             }
+            TrySetMonoModJitFastPath(true);
         });
         Console.WriteLine($"[MobilePerfSuite] ModContent.Load synced: {config.ToSummary()}.");
     }
@@ -261,6 +320,7 @@ public static class PerfPatchManager
 
     private static bool OnModLoaderUnload(UnloadOrig orig)
     {
+        TrySetMonoModJitFastPath(false);
         OnGameThread(() =>
         {
             PerfFixes.AssetMemoryPatch.BeforeModUnload();
@@ -297,6 +357,7 @@ public static class PerfPatchManager
             IoAndAssetLoadFastPathPatch.AdviseTmodMmapsDontNeed();
             ActiveEntityIndexPatch.OnWorldUnload();
             HudStringCachePatch.OnWorldUnload();
+            AudioFastPathPatch.OnWorldUnload();
             SpatialGridAndRecipePatch.OnWorldUnload();
 
             PerfConfig cfg = CurrentConfig;
@@ -564,6 +625,11 @@ public static class PerfPatchManager
         }
 
         foreach (IDisposable hook in AsyncAudioDecodePatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in AudioFastPathPatch.Install(config))
         {
             RegisterModHook(hook);
         }
