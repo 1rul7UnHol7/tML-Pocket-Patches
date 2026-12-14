@@ -31,8 +31,9 @@ internal sealed class FramePacer
         while (now < deadline)
         {
             double remainingMs = (deadline - now) * 1000.0 / Stopwatch.Frequency;
-            if (remainingMs >= 2) Thread.Sleep(Math.Max(1, (int)remainingMs - 1));
-            else Thread.SpinWait(64);
+            if (remainingMs >= 2.0) Thread.Sleep(Math.Max(1, (int)remainingMs - 1));
+            else if (remainingMs >= 0.4) Thread.Yield();
+            else Thread.SpinWait(16);
             now = Stopwatch.GetTimestamp();
         }
         deadline += interval;

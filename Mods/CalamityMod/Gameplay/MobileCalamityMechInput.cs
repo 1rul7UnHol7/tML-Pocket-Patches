@@ -15,8 +15,17 @@ public sealed class MobileCalamityMechInput : MobileSystem
 	private static Projectile pendingPanel;
 	private static int pendingIdentity;
 	private static Vector2 pendingOffset;
+	private static bool drawHookAttached;
 
 	private static bool HasActiveMech() => mechType > 0 && Main.LocalPlayer.ownedProjectileCounts[mechType] > 0;
+
+	private static void SyncDrawHook(bool needed)
+	{
+		if (needed == drawHookAttached) return;
+		if (needed) On_Main.DrawProj += DrawPanel;
+		else On_Main.DrawProj -= DrawPanel;
+		drawHookAttached = needed;
+	}
 
 	public override void PostSetupContent()
 	{
@@ -29,7 +38,6 @@ public sealed class MobileCalamityMechInput : MobileSystem
 			panelType = panel.Type;
 		if (ModContent.TryFind("CalamityMod", "ExoskeletonPanel", out ModProjectile exoPanel))
 			exoPanelType = exoPanel.Type;
-		if (panelType > 0 || exoPanelType > 0) On_Main.DrawProj += DrawPanel;
 	}
 
 	public override void Unload()
@@ -37,7 +45,7 @@ public sealed class MobileCalamityMechInput : MobileSystem
 		MobileJoystickInput.InputReset -= Reset;
 		MobileJoystickInput.ReadModContacts -= HandleContacts;
 		MobileWorldInteraction.InteractOnPressOnly.Remove(HasActiveMech);
-		if (panelType > 0 || exoPanelType > 0) On_Main.DrawProj -= DrawPanel;
+		SyncDrawHook(false);
 		Reset();
 		mechType = panelType = exoPanelType = 0;
 	}
@@ -46,6 +54,7 @@ public sealed class MobileCalamityMechInput : MobileSystem
 	{
 		pendingPanel = null;
 		contactId = NoContact;
+		SyncDrawHook(false);
 	}
 
 	private static bool IsLocalPanel(Projectile panel) => panel.active && panel.owner == Main.myPlayer
@@ -74,6 +83,7 @@ public sealed class MobileCalamityMechInput : MobileSystem
 		}
 		bool hasPanel = (panelType > 0 && Main.LocalPlayer.ownedProjectileCounts[panelType] > 0)
 			|| (exoPanelType > 0 && Main.LocalPlayer.ownedProjectileCounts[exoPanelType] > 0);
+		SyncDrawHook(hasPanel || pendingPanel != null);
 		if (!hasPanel || pendingPanel != null) return false;
 
 		for (int index = 0; index < contacts.Count; index++) {

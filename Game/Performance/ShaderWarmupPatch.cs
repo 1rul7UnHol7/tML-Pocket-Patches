@@ -8,10 +8,14 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
+using MobileLauncher.Bootstrap.Compatibility;
+using MobileLauncher.Bootstrap.Platform;
+using MobileLauncher.Patches.Ui;
 using MonoMod.RuntimeDetour;
 using ReLogic.Content;
 using Terraria;
@@ -34,13 +38,30 @@ internal static class ShaderWarmupPatch
     private delegate void DoDrawOrig(Main main, GameTime gameTime);
     private delegate void DoDrawHook(DoDrawOrig orig, Main main, GameTime gameTime);
 
-    private const int FrameBudgetMs = 16;
-    private const int MaxTotalElapsedMs = 5000;
-    private const int MaxEffectsToWarm = 512;
-    private const int MaxPassesToWarm = 1000;
+    private const int OrbitFrameBudgetMs = 45;
+    private const int BackgroundFrameBudgetMs = 12;
+    private const long OrbitEmitIntervalMs = 80;
+    private const long DeviceUnavailableTimeoutMs = 5000;
+    private const int ShaderStageIndex = 5;
+    private const int ShaderStageCount = 6;
+    private const int MaxTotalElapsedMs = 20000;
+    private const int MaxEffectsToWarm = 768;
+    private const int MaxPassesToWarm = 3000;
+    private const int MaxLazyShaderLoads = 384;
     private const int MaxJitPrePromoteMethods = 800;
     private const BindingFlags AnyFlags =
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+    [Flags]
+    private enum WarmupFlags
+    {
+        Standard = 0,
+        ScreenFilter = 1,
+        PrimitiveTrail = 2,
+    }
+
+    private readonly record struct WarmupItem(Effect Effect, WarmupFlags Flags, string ModId, string ModName, string ShaderName);
+    private readonly record struct LazyShaderRequest(AssetRepository Repo, Asset<Effect> Asset, WarmupFlags Flags, string ModId, string ModName, string ShaderName);
 
     private static readonly VertexPositionColorTexture[] WarmupTriangle =
     {
@@ -49,21 +70,94 @@ internal static class ShaderWarmupPatch
         new(new Vector3(-1f, 1f, 0f), Color.White, Vector2.UnitY),
     };
 
-    private static readonly Queue<Effect> PendingEffects = new();
+    private static readonly VertexPositionColor[] WarmupColorTriangle =
+    {
+        new(new Vector3(-1f, -1f, 0f), Color.White),
+        new(new Vector3(1f, -1f, 0f), Color.White),
+        new(new Vector3(-1f, 1f, 0f), Color.White),
+    };
+
+    private static readonly Queue<WarmupItem> PendingEffects = new();
+    private static readonly Queue<LazyShaderRequest> PendingLazyLoads = new();
+    private static readonly HashSet<Effect> SeenEffects = new(ReferenceEqualityComparer.Instance);
+    private static readonly SamplerState?[] SavedSamplers = new SamplerState?[4];
     private static volatile bool _done = true;
     private static bool _collected;
     private static string? _pendingStampPath;
     private static string? _pendingStampValue;
     private static RenderTarget2D? _target;
     private static Texture2D? _pixel;
+    private static int _totalQueued;
+    private static int _completedQueued;
+    private static int _lazyLoadedCount;
     private static int _warmedEffects;
     private static int _warmedPasses;
     private static int _skippedPasses;
     private static int _warmupFrames;
     private static long _totalWarmupMs;
+    private static IAndroidBridge? _bridge;
+    private static volatile bool _orbitStageArmed;
+    private static volatile bool _orbitStageActive;
+    private static volatile bool _skipRequested;
+    private static int _orbitFinishedEmitted;
+    private static bool _orbitIsReload;
+    private static readonly Action<bool>? SetStartupHoldDelegate = ResolveSetStartupHold();
+
+    private static Action<bool>? ResolveSetStartupHold()
+    {
+        try
+        {
+            MethodInfo? m = typeof(FirstFrameSignal).GetMethod(
+                "SetStartupHold",
+                BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,
+                null,
+                new[] { typeof(bool) },
+                null);
+            return m is not null ? (Action<bool>)Delegate.CreateDelegate(typeof(Action<bool>), m) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+    private static int _orbitHighestPercent;
+    private static long _lastOrbitEmitTicks;
+    private static long _deviceUnavailableSinceTicks;
+    private static int _orbitSkipHandled;
+    private static string _activeModId = string.Empty;
+    private static string _activeModName = "Terraria";
+    private static string _activeShaderName = string.Empty;
+    private static string _activePhaseLabel = "Preparing Shaders";
+    private static CancellationTokenSource? _skipListenerCts;
     private static CancellationTokenSource? _jitWarmupCts;
 
-    public static IReadOnlyList<IDisposable> Install(PerfConfig config)
+    internal static bool IsOrbitStageActive => _orbitStageActive;
+
+    internal static bool PredictColdWarmupPending()
+    {
+        if (Main.dedServ || !PerfPatchManager.IsSuiteActive)
+        {
+            return false;
+        }
+
+        string? envToggle = Environment.GetEnvironmentVariable("TML_SHADER_WARMUP");
+        if (string.Equals(envToggle, "0", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(envToggle, "false", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        try
+        {
+            return !StampMatches(ResolveStampPath(), ComputeEnvironmentStamp());
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static IReadOnlyList<IDisposable> Install(PerfConfig config, IAndroidBridge? bridge = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ResetState();
@@ -95,10 +189,17 @@ internal static class ShaderWarmupPatch
 
         try
         {
+            _bridge = bridge;
             _pendingStampPath = stampPath;
             _pendingStampValue = stampValue;
             _collected = false;
             _done = false;
+
+            if (bridge is not null && bridge is not NullAndroidBridge && ModLoadUiSyncPatch.IsSyncActive)
+            {
+                _orbitStageArmed = true;
+                SetStartupHoldDelegate?.Invoke(true);
+            }
 
             var order = new DetourConfig("app.com.tmlpocket.perf.shaderwarmup", priority: 910);
             created.Add(new StateResetDisposable());
@@ -122,6 +223,57 @@ internal static class ShaderWarmupPatch
         return created;
     }
 
+    internal static bool TryBeginOrbitStage(IAndroidBridge bridge, bool isReload)
+    {
+        if (_done || !_orbitStageArmed || bridge is NullAndroidBridge)
+        {
+            CancelOrbitStage();
+            return false;
+        }
+
+        _bridge = bridge;
+        _orbitIsReload = isReload;
+        _orbitStageActive = true;
+        _skipRequested = false;
+        _lastOrbitEmitTicks = 0;
+        _deviceUnavailableSinceTicks = 0;
+        Interlocked.Exchange(ref _orbitSkipHandled, 0);
+        Interlocked.Exchange(ref _orbitFinishedEmitted, 0);
+        _orbitHighestPercent = ModLoadUiSyncPatch.ComputeWeightedPercent(ShaderStageIndex, 0f, isReload);
+        _activeModId = string.Empty;
+        _activeModName = "Terraria";
+        _activeShaderName = string.Empty;
+        _activePhaseLabel = "Preparing Shaders";
+
+        bridge.DrainLauncherActions();
+        StartSkipListener(bridge);
+        EmitOrbitProgress(force: true);
+        return true;
+    }
+
+    internal static void CancelOrbitStage()
+    {
+        StopSkipListener();
+        _orbitStageArmed = false;
+        _orbitStageActive = false;
+        _skipRequested = false;
+        SetStartupHoldDelegate?.Invoke(false);
+    }
+
+    private static void SkipOrbitStage()
+    {
+        if (Interlocked.Exchange(ref _orbitSkipHandled, 1) != 0)
+        {
+            return;
+        }
+
+        bool wasReload = _orbitIsReload;
+        IAndroidBridge? bridge = _bridge;
+        CancelOrbitStage();
+        EmitOrbitFinished(bridge, wasReload);
+        Console.WriteLine("[MobilePerfShaderWarmup] Orbit stage skipped by user; continuing silently in background.");
+    }
+
     private static void OnMainDoDraw(DoDrawOrig orig, Main main, GameTime gameTime)
     {
         if (!_done)
@@ -134,33 +286,125 @@ internal static class ShaderWarmupPatch
 
     private static void StepWarmup()
     {
+        if (_orbitStageArmed && !_orbitStageActive)
+        {
+            if (ModLoadUiSyncPatch.IsSyncActive)
+            {
+                return;
+            }
+            CancelOrbitStage();
+        }
+
+        if (_orbitStageActive && _skipRequested)
+        {
+            SkipOrbitStage();
+            return;
+        }
+
         // Never delay gameplay once the player leaves the title menu.
         if (!Main.gameMenu)
         {
             // Only write the stamp if the queue actually finished; entering a world early should resume warming next launch.
-            FinishWarmup(writeStamp: PendingEffects.Count == 0 && _warmedPasses > 0, reason: "entered-world");
+            FinishWarmup(writeStamp: PendingEffects.Count == 0 && PendingLazyLoads.Count == 0 && _warmedPasses > 0, reason: "entered-world");
             return;
         }
 
         GraphicsDevice? device = Main.graphics?.GraphicsDevice;
         if (device == null || device.IsDisposed || device.GraphicsDeviceStatus != GraphicsDeviceStatus.Normal)
         {
+            long now = Stopwatch.GetTimestamp();
+            if (_deviceUnavailableSinceTicks == 0)
+            {
+                _deviceUnavailableSinceTicks = now;
+            }
+            else if ((now - _deviceUnavailableSinceTicks) * 1000L / Stopwatch.Frequency >= DeviceUnavailableTimeoutMs)
+            {
+                FinishWarmup(writeStamp: false, reason: "device-unavailable");
+            }
             return;
         }
+        _deviceUnavailableSinceTicks = 0;
 
         if (!_collected)
         {
-            CollectEffects();
-            _collected = true;
-            if (PendingEffects.Count == 0)
+            try
             {
-                FinishWarmup(writeStamp: true, reason: "no-effects");
+                CollectEffects();
+                _collected = true;
+                _totalQueued = PendingEffects.Count + PendingLazyLoads.Count;
+                _completedQueued = 0;
+                if (_totalQueued == 0)
+                {
+                    FinishWarmup(writeStamp: true, reason: "no-effects");
+                    return;
+                }
+
+                if (_orbitStageActive)
+                {
+                    if (PendingLazyLoads.Count > 0)
+                    {
+                        LazyShaderRequest first = PendingLazyLoads.Peek();
+                        _activeModId = first.ModId;
+                        _activeModName = first.ModName;
+                        _activeShaderName = first.ShaderName;
+                        _activePhaseLabel = "Loading Shaders";
+                    }
+                    else if (PendingEffects.Count > 0)
+                    {
+                        WarmupItem first = PendingEffects.Peek();
+                        _activeModId = first.ModId;
+                        _activeModName = first.ModName;
+                        _activeShaderName = first.ShaderName;
+                        _activePhaseLabel = "Compiling Shaders";
+                    }
+                    EmitOrbitProgress(force: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[MobilePerfShaderWarmup] Effect collection aborted cleanly: {ex.Message}");
+                FinishWarmup(writeStamp: false, reason: "collect-error");
                 return;
             }
         }
 
+        int frameBudgetMs = _orbitStageActive ? OrbitFrameBudgetMs : BackgroundFrameBudgetMs;
         var sw = Stopwatch.StartNew();
         _warmupFrames++;
+
+        // Time-slice lazy mod Asset<Effect> loads before compiling pipelines so cold boot never hits ANR.
+        while (PendingLazyLoads.Count > 0 &&
+               !(_orbitStageActive && _skipRequested) &&
+               sw.ElapsedMilliseconds < frameBudgetMs / 2 &&
+               _totalWarmupMs + sw.ElapsedMilliseconds < MaxTotalElapsedMs)
+        {
+            LazyShaderRequest req = PendingLazyLoads.Dequeue();
+            _activeModId = req.ModId;
+            _activeModName = req.ModName;
+            _activeShaderName = req.ShaderName;
+            _activePhaseLabel = "Loading Shaders";
+            try
+            {
+                Asset<Effect> loaded = req.Asset.IsLoaded
+                    ? req.Asset
+                    : (!string.IsNullOrEmpty(req.Asset.Name)
+                        ? req.Repo.Request<Effect>(req.Asset.Name, AssetRequestMode.ImmediateLoad)
+                        : req.Asset);
+                if (loaded.IsLoaded && loaded.Value is Effect fx && !fx.IsDisposed && SeenEffects.Add(fx))
+                {
+                    PendingEffects.Enqueue(new WarmupItem(fx, req.Flags, req.ModId, req.ModName, req.ShaderName));
+                    _lazyLoadedCount++;
+                }
+                else
+                {
+                    _completedQueued++;
+                }
+            }
+            catch
+            {
+                _completedQueued++;
+            }
+        }
 
         RenderTargetBinding[]? prevTargets = null;
         Viewport prevViewport = device.Viewport;
@@ -185,62 +429,47 @@ internal static class ShaderWarmupPatch
             device.RasterizerState = RasterizerState.CullNone;
             for (int s = 0; s < 4; s++)
             {
+                SavedSamplers[s] = device.SamplerStates[s];
                 device.Textures[s] = _pixel;
                 device.SamplerStates[s] = SamplerState.PointClamp;
             }
 
-            bool warmAdditive = IsVulkanBackend();
+            bool isVulkan = IsVulkanBackend();
 
             while (PendingEffects.Count > 0)
             {
-                if (sw.ElapsedMilliseconds >= FrameBudgetMs ||
+                if ((_orbitStageActive && _skipRequested) ||
+                    sw.ElapsedMilliseconds >= frameBudgetMs ||
                     _warmedPasses >= MaxPassesToWarm ||
                     _totalWarmupMs + sw.ElapsedMilliseconds >= MaxTotalElapsedMs)
                 {
                     break;
                 }
 
-                Effect effect = PendingEffects.Dequeue();
+                WarmupItem item = PendingEffects.Dequeue();
+                _completedQueued++;
+                _activeModId = item.ModId;
+                _activeModName = item.ModName;
+                _activeShaderName = item.ShaderName;
+                _activePhaseLabel = "Compiling Shaders";
+                Effect effect = item.Effect;
                 if (effect.IsDisposed)
                 {
                     continue;
                 }
 
-                EffectTechnique? technique = effect.CurrentTechnique;
-                if (technique == null)
-                {
-                    continue;
-                }
-
                 bool effectWarmed = false;
-                foreach (EffectPass pass in technique.Passes)
+                EffectTechniqueCollection? techniques = effect.Techniques;
+                if (techniques is not null && techniques.Count > 0)
                 {
-                    if (_warmedPasses >= MaxPassesToWarm)
+                    for (int t = 0; t < techniques.Count && _warmedPasses < MaxPassesToWarm; t++)
                     {
-                        break;
+                        effectWarmed |= WarmTechnique(device, techniques[t], item.Flags, isVulkan);
                     }
-
-                    try
-                    {
-                        if (warmAdditive)
-                        {
-                            device.BlendState = BlendState.AlphaBlend;
-                        }
-                        pass.Apply();
-                        device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
-                        if (warmAdditive)
-                        {
-                            device.BlendState = BlendState.Additive;
-                            device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
-                        }
-                        _warmedPasses++;
-                        effectWarmed = true;
-                    }
-                    catch
-                    {
-                        // Custom vertex declarations or mod-specific required parameters can fail safely.
-                        _skippedPasses++;
-                    }
+                }
+                else if (effect.CurrentTechnique is EffectTechnique currentTech)
+                {
+                    effectWarmed |= WarmTechnique(device, currentTech, item.Flags, isVulkan);
                 }
 
                 if (effectWarmed)
@@ -262,6 +491,11 @@ internal static class ShaderWarmupPatch
                 for (int s = 0; s < 4; s++)
                 {
                     device.Textures[s] = null;
+                    if (SavedSamplers[s] is SamplerState prevSampler)
+                    {
+                        device.SamplerStates[s] = prevSampler;
+                        SavedSamplers[s] = null;
+                    }
                 }
 
                 if (prevTargets != null && prevTargets.Length > 0)
@@ -277,6 +511,7 @@ internal static class ShaderWarmupPatch
                 device.BlendState = prevBlend;
                 device.DepthStencilState = prevDepth;
                 device.RasterizerState = prevRaster;
+                Main.pixelShader?.CurrentTechnique?.Passes[0]?.Apply();
             }
             catch
             {
@@ -286,18 +521,232 @@ internal static class ShaderWarmupPatch
 
         _totalWarmupMs += sw.ElapsedMilliseconds;
 
-        if (PendingEffects.Count == 0 ||
+        if (_orbitStageActive && _skipRequested)
+        {
+            SkipOrbitStage();
+            return;
+        }
+
+        bool queueDrained = PendingEffects.Count == 0 && PendingLazyLoads.Count == 0;
+        if (queueDrained ||
             _warmedPasses >= MaxPassesToWarm ||
             _totalWarmupMs >= MaxTotalElapsedMs)
         {
-            FinishWarmup(writeStamp: true, reason: "complete");
+            FinishWarmup(writeStamp: true, reason: queueDrained ? "complete" : "budget-cap");
+            return;
+        }
+
+        if (_orbitStageActive)
+        {
+            EmitOrbitProgress(force: false);
+        }
+    }
+
+    private static bool WarmTechnique(GraphicsDevice device, EffectTechnique? technique, WarmupFlags flags, bool isVulkan)
+    {
+        if (technique == null)
+        {
+            return false;
+        }
+
+        bool anyWarmed = false;
+        foreach (EffectPass pass in technique.Passes)
+        {
+            if (_warmedPasses >= MaxPassesToWarm)
+            {
+                break;
+            }
+
+            try
+            {
+                device.BlendState = BlendState.AlphaBlend;
+                pass.Apply();
+                device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
+
+                if (isVulkan)
+                {
+                    device.BlendState = BlendState.Additive;
+                    device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
+
+                    if ((flags & WarmupFlags.ScreenFilter) != 0)
+                    {
+                        device.BlendState = BlendState.NonPremultiplied;
+                        device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
+                        device.BlendState = BlendState.Opaque;
+                        device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
+                    }
+
+                    if ((flags & WarmupFlags.PrimitiveTrail) != 0)
+                    {
+                        device.BlendState = BlendState.AlphaBlend;
+                        device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupTriangle, 0, 1);
+                        device.BlendState = BlendState.Additive;
+                        device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupTriangle, 0, 1);
+
+                        try
+                        {
+                            device.BlendState = BlendState.AlphaBlend;
+                            device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupColorTriangle, 0, 1);
+                            device.BlendState = BlendState.Additive;
+                            device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupColorTriangle, 0, 1);
+                        }
+                        catch
+                        {
+                            // Expected when a trail shader requires texcoord attributes.
+                        }
+                    }
+                }
+
+                _warmedPasses++;
+                anyWarmed = true;
+            }
+            catch
+            {
+                // Custom vertex declarations or mod-specific required parameters can fail safely.
+                _skippedPasses++;
+            }
+        }
+
+        return anyWarmed;
+    }
+
+    private static void StartSkipListener(IAndroidBridge bridge)
+    {
+        StopSkipListener();
+        var cts = new CancellationTokenSource();
+        _skipListenerCts = cts;
+        CancellationToken token = cts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    AndroidLauncherAction action = await bridge.WaitForLauncherActionAsync(token).ConfigureAwait(false);
+                    if (action == AndroidLauncherAction.Cancel)
+                    {
+                        bridge.DrainLauncherActions();
+                        _skipRequested = true;
+                        // Fallback if Main.DoDraw is paused/stalled so Skip never hangs the overlay.
+                        await Task.Delay(500, CancellationToken.None).ConfigureAwait(false);
+                        if (_orbitStageActive)
+                        {
+                            SkipOrbitStage();
+                        }
+                        break;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected when Stage 6 completes or resets.
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[MobilePerfShaderWarmup] Skip listener stopped: {ex.Message}");
+            }
+        }, CancellationToken.None);
+    }
+
+    private static void StopSkipListener()
+    {
+        CancellationTokenSource? existing = Interlocked.Exchange(ref _skipListenerCts, null);
+        if (existing is null)
+        {
+            return;
+        }
+        try { existing.Cancel(); } catch { }
+        try { existing.Dispose(); } catch { }
+    }
+
+    private static void EmitOrbitProgress(bool force)
+    {
+        IAndroidBridge? bridge = _bridge;
+        if (!_orbitStageActive || bridge is null)
+        {
+            return;
+        }
+
+        long now = Stopwatch.GetTimestamp();
+        if (!force && _lastOrbitEmitTicks != 0 &&
+            (now - _lastOrbitEmitTicks) * 1000L / Stopwatch.Frequency < OrbitEmitIntervalMs)
+        {
+            return;
+        }
+        _lastOrbitEmitTicks = now;
+
+        int total = Math.Max(0, _totalQueued);
+        int done = total > 0 ? Math.Clamp(_completedQueued, 0, total) : 0;
+        float fill = total > 0 ? Math.Clamp((float)done / total, 0.04f, 1f) : 0.04f;
+        int rawPercent = ModLoadUiSyncPatch.ComputeWeightedPercent(ShaderStageIndex, fill, _orbitIsReload);
+        _orbitHighestPercent = Math.Max(_orbitHighestPercent, rawPercent);
+        int percent = Math.Clamp(_orbitHighestPercent, 0, 99);
+
+        string sub = !string.IsNullOrEmpty(_activeShaderName)
+            ? (_warmedPasses > 0 ? $"{_activeShaderName} · {_warmedPasses} PSOs" : _activeShaderName)
+            : (_warmedPasses > 0 ? $"{_warmedPasses} PSOs" : string.Empty);
+
+        try
+        {
+            string payload = JsonSerializer.Serialize(new
+            {
+                active = true,
+                reload = _orbitIsReload,
+                stage = ShaderStageIndex,
+                stageCount = ShaderStageCount,
+                stageFill = MathF.Round(fill, 3),
+                stageLabel = _activePhaseLabel,
+                modId = _activeModId,
+                modName = _activeModName,
+                modVersion = string.Empty,
+                index = done,
+                total,
+                sub,
+                cancelling = false,
+            });
+            bridge.SetStartupStatus(ModLoadUiSyncPatch.ModLoadStatusTitle, payload, percent);
+        }
+        catch
+        {
+            // Orbit UI sync is best-effort.
+        }
+    }
+
+    private static void EmitOrbitFinished(IAndroidBridge? bridge, bool wasReload)
+    {
+        if (bridge is null || Interlocked.Exchange(ref _orbitFinishedEmitted, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            string payload = JsonSerializer.Serialize(new
+            {
+                active = false,
+                reload = wasReload,
+                error = false,
+            });
+            bridge.SetStartupStatus(ModLoadUiSyncPatch.ModLoadStatusTitle, payload, 100);
+        }
+        catch
+        {
+            // Best-effort finish notification.
         }
     }
 
     private static void FinishWarmup(bool writeStamp, string reason)
     {
+        bool wasOrbit = _orbitStageActive;
+        bool wasReload = _orbitIsReload;
+        IAndroidBridge? bridge = _bridge;
+
         _done = true;
+        CancelOrbitStage();
         PendingEffects.Clear();
+        PendingLazyLoads.Clear();
+        SeenEffects.Clear();
         DisposeGpuScratch();
 
         if (writeStamp && _pendingStampPath != null && _pendingStampValue != null)
@@ -317,41 +766,155 @@ internal static class ShaderWarmupPatch
             }
         }
 
+        if (wasOrbit)
+        {
+            EmitOrbitFinished(bridge, wasReload);
+        }
+
         Console.WriteLine(
-            $"[MobilePerfShaderWarmup] Done ({reason}): effects={_warmedEffects}, passes={_warmedPasses}, " +
+            $"[MobilePerfShaderWarmup] Done ({reason}): effects={_warmedEffects} (lazyLoaded={_lazyLoadedCount}), passes={_warmedPasses}, " +
             $"skipped={_skippedPasses}, frames={_warmupFrames}, time={_totalWarmupMs}ms.");
+    }
+
+    private static WarmupFlags ClassifyShaderName(string? name, WarmupFlags baseFlags)
+    {
+        if (string.IsNullOrEmpty(name))
+        {
+            return baseFlags;
+        }
+
+        WarmupFlags flags = baseFlags;
+        if (name.Contains("Screen", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Filter", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Post", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Distort", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Bloom", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Shockwave", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Sky", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Overlay", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Background", StringComparison.OrdinalIgnoreCase))
+        {
+            flags |= WarmupFlags.ScreenFilter;
+        }
+
+        if (name.Contains("Primitive", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Trail", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Beam", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Laser", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Streak", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Ribbon", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Slash", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Vortex", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Portal", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Metaball", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Flame", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Glow", StringComparison.OrdinalIgnoreCase))
+        {
+            flags |= WarmupFlags.PrimitiveTrail;
+        }
+
+        return flags;
+    }
+
+    private static string FormatShaderName(string? raw, string fallback = "")
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return fallback;
+        }
+
+        string trimmed = raw.Trim();
+        int slash = Math.Max(trimmed.LastIndexOf('/'), trimmed.LastIndexOf('\\'));
+        if (slash >= 0 && slash + 1 < trimmed.Length)
+        {
+            trimmed = trimmed[(slash + 1)..];
+        }
+        int colon = trimmed.LastIndexOf(':');
+        if (colon >= 0 && colon + 1 < trimmed.Length)
+        {
+            trimmed = trimmed[(colon + 1)..];
+        }
+        if (trimmed.EndsWith(".xnb", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.EndsWith(".fxc", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed[..^4];
+        }
+
+        trimmed = ModLoadUiSyncPatch.CleanDisplayText(trimmed);
+        if (trimmed.Length > 36)
+        {
+            trimmed = trimmed[..35] + "…";
+        }
+        return string.IsNullOrEmpty(trimmed) ? fallback : trimmed;
+    }
+
+    private static (string ModId, string ModName) ResolveModMetadata(string? key, string fallbackModId, string fallbackModName)
+    {
+        if (!string.IsNullOrEmpty(key))
+        {
+            int sep = key.IndexOfAny(new[] { ':', '.' });
+            if (sep > 0)
+            {
+                string candidate = key[..sep];
+                try
+                {
+                    if (ModLoader.TryGetMod(candidate, out Mod? resolved) && resolved is not null)
+                    {
+                        string display = ModLoadUiSyncPatch.CleanDisplayText(
+                            string.IsNullOrWhiteSpace(resolved.DisplayName) ? resolved.Name : resolved.DisplayName);
+                        return (resolved.Name, string.IsNullOrEmpty(display) ? resolved.Name : display);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+        return (fallbackModId, fallbackModName);
     }
 
     private static void CollectEffects()
     {
-        var seen = new HashSet<Effect>(ReferenceEqualityComparer.Instance);
+        SeenEffects.Clear();
+        PendingEffects.Clear();
+        PendingLazyLoads.Clear();
+        var seenLazy = new HashSet<Asset<Effect>>(ReferenceEqualityComparer.Instance);
 
-        void TryAdd(Effect? effect)
+        void TryAdd(Effect? effect, WarmupFlags flags = WarmupFlags.Standard, string modId = "", string modName = "Terraria", string? shaderName = null)
         {
-            if (effect == null || effect.IsDisposed || seen.Count >= MaxEffectsToWarm)
+            if (effect == null || effect.IsDisposed || SeenEffects.Count + PendingLazyLoads.Count >= MaxEffectsToWarm)
             {
                 return;
             }
 
-            if (seen.Add(effect))
+            if (SeenEffects.Add(effect))
             {
-                PendingEffects.Enqueue(effect);
+                string resolvedName = FormatShaderName(shaderName ?? effect.Name);
+                PendingEffects.Enqueue(new WarmupItem(effect, ClassifyShaderName(shaderName ?? effect.Name, flags), modId, modName, resolvedName));
             }
         }
 
         // 1. Core vanilla shaders on Main
-        TryAdd(ReadEffectMember(typeof(Main), "pixelShader"));
-        TryAdd(ReadEffectMember(typeof(Main), "tileShader"));
-        TryAdd(ReadEffectMember(typeof(Main), "screenShader"));
+        TryAdd(ReadEffectMember(typeof(Main), "pixelShader"), WarmupFlags.Standard, "", "Terraria", "PixelShader");
+        TryAdd(ReadEffectMember(typeof(Main), "tileShader"), WarmupFlags.Standard, "", "Terraria", "TileShader");
+        TryAdd(ReadEffectMember(typeof(Main), "screenShader"), WarmupFlags.ScreenFilter, "", "Terraria", "ScreenShader");
 
         // 2. GameShaders (Armor, Hair, Misc)
-        CollectShaderSet(GameShaders.Armor, TryAdd);
-        CollectShaderSet(GameShaders.Hair, TryAdd);
+        CollectShaderSet(GameShaders.Armor, e => TryAdd(e, WarmupFlags.Standard, "", "Terraria", e?.Name ?? "ArmorShader"));
+        CollectShaderSet(GameShaders.Hair, e => TryAdd(e, WarmupFlags.Standard, "", "Terraria", e?.Name ?? "HairShader"));
         if (GameShaders.Misc != null)
         {
-            foreach (MiscShaderData data in GameShaders.Misc.Values)
+            try
             {
-                TryAdd(SafeGetShader(data));
+                foreach (KeyValuePair<string, MiscShaderData> kv in GameShaders.Misc)
+                {
+                    var (modId, modName) = ResolveModMetadata(kv.Key, "", "Terraria");
+                    TryAdd(SafeGetShader(kv.Value), ClassifyShaderName(kv.Key, WarmupFlags.PrimitiveTrail), modId, modName, kv.Key);
+                }
+            }
+            catch
+            {
+                // Ignore concurrent dictionary mutation or mod shader getter errors.
             }
         }
 
@@ -361,11 +924,13 @@ internal static class ShaderWarmupPatch
             object? filterMap = Filters.Scene?.GetType().GetField("_effects", AnyFlags)?.GetValue(Filters.Scene);
             if (filterMap is IDictionary dict)
             {
-                foreach (object? value in dict.Values)
+                foreach (DictionaryEntry entry in dict)
                 {
-                    if (value is Filter filter)
+                    if (entry.Value is Filter filter)
                     {
-                        TryAdd(SafeGetShader(filter.GetShader()));
+                        string? key = entry.Key as string;
+                        var (modId, modName) = ResolveModMetadata(key, "", "Terraria");
+                        TryAdd(SafeGetShader(filter.GetShader()), ClassifyShaderName(key, WarmupFlags.ScreenFilter), modId, modName, key);
                     }
                 }
             }
@@ -380,6 +945,8 @@ internal static class ShaderWarmupPatch
         {
             if (ModLoader.TryGetMod("Luminance", out Mod? lumMod) && lumMod?.Code is not null)
             {
+                string lumDisplay = ModLoadUiSyncPatch.CleanDisplayText(
+                    string.IsNullOrWhiteSpace(lumMod.DisplayName) ? lumMod.Name : lumMod.DisplayName);
                 Type? shaderMgr = lumMod.Code.GetType("Luminance.Core.Graphics.ShaderManager");
                 object? shadersObj =
                     shaderMgr?.GetField("Shaders", AnyFlags)?.GetValue(null) ??
@@ -387,22 +954,31 @@ internal static class ShaderWarmupPatch
                 if (shadersObj is IDictionary lumDict)
                 {
                     PropertyInfo? shaderProp = null;
-                    foreach (object? managedShader in lumDict.Values)
+                    foreach (DictionaryEntry kv in lumDict)
                     {
-                        if (seen.Count >= MaxEffectsToWarm || managedShader is null)
+                        if (SeenEffects.Count + PendingLazyLoads.Count >= MaxEffectsToWarm)
                         {
                             break;
                         }
 
+                        object? managedShader = kv.Value;
+                        if (managedShader is null)
+                        {
+                            continue;
+                        }
+
+                        string? key = kv.Key as string;
+                        var (modId, modName) = ResolveModMetadata(key, lumMod.Name, string.IsNullOrEmpty(lumDisplay) ? lumMod.Name : lumDisplay);
+                        WarmupFlags lumFlags = ClassifyShaderName(key, WarmupFlags.PrimitiveTrail);
                         shaderProp ??= managedShader.GetType().GetProperty("Shader", AnyFlags);
                         object? assetObj = shaderProp?.GetValue(managedShader);
                         if (assetObj is Asset<Effect> { IsLoaded: true } lumAsset)
                         {
-                            TryAdd(lumAsset.Value);
+                            TryAdd(lumAsset.Value, lumFlags, modId, modName, key ?? lumAsset.Name);
                         }
                         else if (assetObj is Effect directEffect)
                         {
-                            TryAdd(directEffect);
+                            TryAdd(directEffect, lumFlags, modId, modName, key ?? directEffect.Name);
                         }
                     }
                 }
@@ -413,7 +989,7 @@ internal static class ShaderWarmupPatch
             // Ignore reflection differences across Luminance versions.
         }
 
-        // 5. Loaded mod Asset<Effect> instances (Calamity, Luminance, NoxusBoss, Thorium, etc.)
+        // 5. Loaded + lazy mod Asset<Effect> instances (Calamity, Luminance, NoxusBoss, Thorium, etc.)
         try
         {
             FieldInfo? assetsField = typeof(AssetRepository).GetField("_assets", AnyFlags);
@@ -421,7 +997,7 @@ internal static class ShaderWarmupPatch
             {
                 foreach (Mod mod in ModLoader.Mods)
                 {
-                    if (seen.Count >= MaxEffectsToWarm)
+                    if (SeenEffects.Count + PendingLazyLoads.Count >= MaxEffectsToWarm)
                     {
                         break;
                     }
@@ -432,18 +1008,38 @@ internal static class ShaderWarmupPatch
                         continue;
                     }
 
+                    string modId = mod.Name ?? string.Empty;
+                    string modDisplay = ModLoadUiSyncPatch.CleanDisplayText(
+                        string.IsNullOrWhiteSpace(mod.DisplayName) ? modId : mod.DisplayName);
+                    if (string.IsNullOrEmpty(modDisplay))
+                    {
+                        modDisplay = string.IsNullOrEmpty(modId) ? "Terraria" : modId;
+                    }
+
                     if (assetsField.GetValue(repo) is IDictionary assetDict)
                     {
                         foreach (object? entry in assetDict.Values)
                         {
-                            if (seen.Count >= MaxEffectsToWarm)
+                            if (SeenEffects.Count + PendingLazyLoads.Count >= MaxEffectsToWarm)
                             {
                                 break;
                             }
 
-                            if (entry is Asset<Effect> { IsLoaded: true } effectAsset)
+                            if (entry is Asset<Effect> effectAsset)
                             {
-                                TryAdd(effectAsset.Value);
+                                WarmupFlags assetFlags = ClassifyShaderName(effectAsset.Name, WarmupFlags.Standard);
+                                string shaderName = FormatShaderName(effectAsset.Name);
+                                if (effectAsset.IsLoaded)
+                                {
+                                    TryAdd(effectAsset.Value, assetFlags, modId, modDisplay, shaderName);
+                                }
+                                else if (PendingLazyLoads.Count < MaxLazyShaderLoads &&
+                                         !effectAsset.IsDisposed &&
+                                         !string.IsNullOrEmpty(effectAsset.Name) &&
+                                         seenLazy.Add(effectAsset))
+                                {
+                                    PendingLazyLoads.Enqueue(new LazyShaderRequest(repo, effectAsset, assetFlags, modId, modDisplay, shaderName));
+                                }
                             }
                         }
                     }
@@ -541,13 +1137,12 @@ internal static class ShaderWarmupPatch
     private static string ComputeEnvironmentStamp()
     {
         var sb = new StringBuilder(256);
-        sb.Append("v4|");
+        sb.Append("v5|");
         sb.Append(Environment.GetEnvironmentVariable("TML_LAUNCHER_VERSION") ?? string.Empty).Append('|');
         sb.Append(Environment.GetEnvironmentVariable("FNA3D_FORCE_DRIVER") ?? string.Empty).Append('|');
         sb.Append(Environment.GetEnvironmentVariable("FNA3D_OPENGL_DRIVER") ?? string.Empty).Append('|');
         sb.Append(Environment.GetEnvironmentVariable("FNA3D_OPENGL_LIBRARY") ?? string.Empty).Append('|');
         sb.Append(Environment.GetEnvironmentVariable("SDL_GPU_DRIVER") ?? string.Empty).Append('|');
-        sb.Append(Environment.GetEnvironmentVariable("VULKAN_PTR") ?? string.Empty).Append('|');
         sb.Append(Environment.GetEnvironmentVariable("TML_VULKAN_DRIVER_ID") ?? string.Empty).Append('|');
         sb.Append(Environment.GetEnvironmentVariable("FNA3D_SHADER_LOW_PRECISION") ?? string.Empty).Append('|');
         sb.Append(Main.versionNumber ?? string.Empty).Append('|');
@@ -575,7 +1170,7 @@ internal static class ShaderWarmupPatch
     {
         const long minWarmCacheBytes = 512L * 1024L;
         const uint expectedMagic = 0x43504B56u; // "VKPC"
-        const uint minFormatVersion = 1u;
+        const uint minFormatVersion = 2u;
         try
         {
             string? explicitPath = Environment.GetEnvironmentVariable("TML_VULKAN_PIPELINE_CACHE");
@@ -770,16 +1365,34 @@ internal static class ShaderWarmupPatch
     {
         CancellationTokenSource? cts = Interlocked.Exchange(ref _jitWarmupCts, null);
         try { cts?.Cancel(); cts?.Dispose(); } catch { }
+        CancelOrbitStage();
+        _bridge = null;
         _done = true;
         _collected = false;
         _pendingStampPath = null;
         _pendingStampValue = null;
+        _totalQueued = 0;
+        _completedQueued = 0;
+        _lazyLoadedCount = 0;
         _warmedEffects = 0;
         _warmedPasses = 0;
         _skippedPasses = 0;
         _warmupFrames = 0;
         _totalWarmupMs = 0;
+        _orbitIsReload = false;
+        _orbitHighestPercent = 0;
+        _lastOrbitEmitTicks = 0;
+        _deviceUnavailableSinceTicks = 0;
+        Interlocked.Exchange(ref _orbitSkipHandled, 0);
+        Interlocked.Exchange(ref _orbitFinishedEmitted, 0);
+        Array.Clear(SavedSamplers, 0, SavedSamplers.Length);
+        _activeModId = string.Empty;
+        _activeModName = "Terraria";
+        _activeShaderName = string.Empty;
+        _activePhaseLabel = "Preparing Shaders";
         PendingEffects.Clear();
+        PendingLazyLoads.Clear();
+        SeenEffects.Clear();
         DisposeGpuScratch();
     }
 

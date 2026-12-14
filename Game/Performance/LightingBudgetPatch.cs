@@ -28,6 +28,7 @@ public static class LightingBudgetPatch
     private static AndroidThermalPressure _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
 
     private static long _simTickCounter;
+    private static uint _lastGameUpdateCount = uint.MaxValue;
     private static long _lastLightSimTick;
     private static int _skippedCalls;
     private static int _savedRenderCount = -1;
@@ -62,6 +63,7 @@ public static class LightingBudgetPatch
         _getThermalPressure = getThermalPressure;
         _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
         _simTickCounter = 0;
+        _lastGameUpdateCount = uint.MaxValue;
         _lastLightSimTick = 0;
         _skippedCalls = 0;
         _savedRenderCount = -1;
@@ -157,7 +159,13 @@ public static class LightingBudgetPatch
     {
         if (!Main.dedServ)
         {
-            _simTickCounter++;
+            // Guard against HighFpsFramePatch.TickSplit invoking DoUpdateInWorld 4x per tick.
+            uint updateCount = Main.GameUpdateCount;
+            if (updateCount != _lastGameUpdateCount)
+            {
+                _lastGameUpdateCount = updateCount;
+                _simTickCounter++;
+            }
         }
 
         orig(main, sw);
@@ -243,6 +251,7 @@ public static class LightingBudgetPatch
         _getThermalPressure = null;
         _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
         _simTickCounter = 0;
+        _lastGameUpdateCount = uint.MaxValue;
         _lastLightSimTick = 0;
         _skippedCalls = 0;
         _savedRenderCount = -1;

@@ -108,6 +108,24 @@ public sealed class PerfConfig
     public string EffectiveThermalStepDownMode =>
         NormalizeThermalMode(ThermalStepDownMode, ThermalAutoStepDown ? ThermalModeOn : ThermalModeOff);
 
+    public static PerfConfig CreatePresetForRecommendedTier()
+    {
+        string? tier = Environment.GetEnvironmentVariable("TML_PERF_RECOMMENDED_TIER");
+        if (string.Equals(tier, "low", StringComparison.OrdinalIgnoreCase))
+        {
+            return CreateLowPreset();
+        }
+        if (string.Equals(tier, "high", StringComparison.OrdinalIgnoreCase))
+        {
+            return CreateHighPreset();
+        }
+        if (string.Equals(tier, "flagship", StringComparison.OrdinalIgnoreCase))
+        {
+            return CreateFlagshipPreset();
+        }
+        return CreateRecommendedPreset();
+    }
+
     public static PerfConfig CreateDefault() => new();
 
     public static PerfConfig CreateLowPreset() => new()
@@ -318,7 +336,7 @@ public sealed class PerfConfig
         {
             if (!File.Exists(configPath))
             {
-                PerfConfig initial = useRecommendedPreset ? CreateRecommendedPreset() : CreateDefault();
+                PerfConfig initial = useRecommendedPreset ? CreatePresetForRecommendedTier() : CreateDefault();
                 TryWriteDefaultFile(configPath, initial, useRecommendedPreset);
                 return initial;
             }

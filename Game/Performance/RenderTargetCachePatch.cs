@@ -2,9 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
+using Mono.Cecil;
+using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.Graphics.Light;
+using CecilOpCodes = Mono.Cecil.Cil.OpCodes;
 
 namespace MobileLauncher.Patches.Performance;
 
@@ -21,6 +25,8 @@ namespace MobileLauncher.Patches.Performance;
 public static class RenderTargetCachePatch
 {
     private const int ExtraScanMarginPixels = 64;
+    private const int EmptyRecheckFrameInterval = 4;
+    private const float EmptyRecheckMovePixelsSq = 64f * 64f;
 
     private delegate void DoDrawOrig(Main main, GameTime gameTime);
     private delegate void DoDrawHook(DoDrawOrig orig, Main main, GameTime gameTime);
@@ -32,6 +38,8 @@ public static class RenderTargetCachePatch
     private readonly record struct ViewportScan(bool HasTiles, bool HasWalls, bool HasLiquid, bool IsAboveSurface);
 
     private static int _cadence;
+    private static bool _thermalCadenceStepDown;
+    private static Func<int>? _getGovernorState;
     private static int _cadenceCounter;
     private static bool _hasBuiltWorldTargets;
     private static bool _worldDirty;
@@ -54,6 +62,8 @@ public static class RenderTargetCachePatch
     private static Vector2 _lastScreenPos;
     private static int _scanFrameId;
     private static int _lastScanFrameId = -1;
+    private static int _lastEmptyRecheckFrame = -EmptyRecheckFrameInterval;
+    private static Vector2 _lastEmptyRecheckPos;
     private static bool _hasTileRectCache;
     private static int _cachedFirstX;
     private static int _cachedLastX;
@@ -62,13 +72,18 @@ public static class RenderTargetCachePatch
     private static bool _cachedShimmerActive;
     private static ViewportScan _cachedScan;
 
+    internal static bool IsWaterCleanEmpty => _waterCleanEmpty;
+    internal static bool IsBackgroundCleanEmpty => _bgCleanEmpty;
+    internal static bool IsWallCleanEmpty => _wallCleanEmpty;
+    internal static bool IsBlackCleanEmpty => _blackCleanEmpty;
+
     /// <summary>
     /// Set by <c>SectionsAheadPatch</c> while pre-framing offscreen sections so offscreen
     /// <c>WorldGen.SquareTileFrame</c>/<c>SquareWallFrame</c> calls do not mark the visible viewport dirty.
     /// </summary>
     internal static volatile bool SuppressOffscreenFrameDirty;
 
-    internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
+    internal static IReadOnlyList<IDisposable> Install(PerfConfig config, Func<int>? getGovernorState = null)
     {
         ArgumentNullException.ThrowIfNull(config);
 
@@ -81,6 +96,8 @@ public static class RenderTargetCachePatch
         }
 
         _cadence = Math.Clamp(cadence, PerfConfig.MinRenderTargetCadence, PerfConfig.MaxRenderTargetCadence);
+        _thermalCadenceStepDown = string.Equals(config.EffectiveThermalStepDownMode, PerfConfig.ThermalModeOn, StringComparison.Ordinal);
+        _getGovernorState = getGovernorState;
         ResetTransientState();
         DetectExternalTargetDrawHooks();
 
@@ -123,10 +140,15 @@ public static class RenderTargetCachePatch
                 PerfPatchManager.Method(typeof(WorldGen), "SquareWallFrame", typeof(int), typeof(int), typeof(bool)),
                 (SquareFrameHook)OnSquareFrame,
                 hookOrder));
+
+            int compositeSkips = InstallEmptyCompositeSkips(created, hookOrder);
             created.Insert(0, new StateResetDisposable());
 
             Console.WriteLine(
-                $"[MobilePerfRenderTarget] Active: cadence={_cadence}, emptySkip(water={_allowWaterEmptySkip},bg={_allowBgEmptySkip},wall={_allowWallEmptySkip},black={_allowBlackEmptySkip}).");
+                $"[MobilePerfRenderTarget] Active: cadence={_cadence}, " +
+                $"emptySkip=(water:{(_allowWaterEmptySkip ? "on" : "mod")},bg:{(_allowBgEmptySkip ? "on" : "mod")}," +
+                $"wall:{(_allowWallEmptySkip ? "on" : "mod")},black:{(_allowBlackEmptySkip ? "on" : "mod")}), " +
+                $"compositeSkip={compositeSkips}/2.");
             return created;
         }
         catch
@@ -139,6 +161,131 @@ public static class RenderTargetCachePatch
             ResetState();
             throw;
         }
+    }
+
+    private static int InstallEmptyCompositeSkips(List<IDisposable> created, DetourConfig hookOrder)
+    {
+        int installed = 0;
+        try
+        {
+            var endOfChainOrder = new DetourConfig("app.com.tmlpocket.perf.rendertarget.end", priority: null);
+            MethodInfo? doDraw = typeof(Main).GetMethod(
+                "DoDraw", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, new[] { typeof(GameTime) }, null);
+            if (doDraw is not null)
+            {
+                GuardedHookResult res = IlConflictGuard.TryInstallILHook(
+                    "Main.DoDrawEmptyCompositeSkip",
+                    doDraw,
+                    TryPatchDoDrawEmptyTargets,
+                    skipIfExternalILHook: false,
+                    config: endOfChainOrder);
+                if (res.Hook is not null)
+                {
+                    created.Add(res.Hook);
+                    installed++;
+                }
+            }
+
+            MethodInfo? wallsAndBlacks = typeof(Main).GetMethod(
+                "DoDraw_WallsAndBlacks", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, Type.EmptyTypes, null);
+            if (wallsAndBlacks is not null)
+            {
+                GuardedHookResult res = IlConflictGuard.TryInstallILHook(
+                    "Main.DoDrawWallsAndBlacksEmptyCompositeSkip",
+                    wallsAndBlacks,
+                    TryPatchWallsAndBlacksEmptyTargets,
+                    skipIfExternalILHook: false,
+                    config: endOfChainOrder);
+                if (res.Hook is not null)
+                {
+                    created.Add(res.Hook);
+                    installed++;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfRenderTarget] compositeSkip skipped: {ex.Message}");
+        }
+
+        return installed;
+    }
+
+    private static bool TryPatchDoDrawEmptyTargets(ILContext il)
+    {
+        int patched = 0;
+        patched += ReplaceTargetSpriteDraw(il, "backgroundTarget", nameof(DrawBackgroundTargetIfNotEmpty));
+        patched += ReplaceTargetSpriteDraw(il, "waterTarget", nameof(DrawWaterTargetIfNotEmpty));
+        return patched > 0;
+    }
+
+    private static bool TryPatchWallsAndBlacksEmptyTargets(ILContext il)
+    {
+        int patched = 0;
+        patched += ReplaceTargetSpriteDraw(il, "blackTarget", nameof(DrawBlackTargetIfNotEmpty));
+        patched += ReplaceTargetSpriteDraw(il, "wallTarget", nameof(DrawWallTargetIfNotEmpty));
+        return patched > 0;
+    }
+
+    private static int ReplaceTargetSpriteDraw(ILContext il, string targetFieldName, string wrapperMethodName)
+    {
+        MethodInfo? wrapper = typeof(RenderTargetCachePatch).GetMethod(
+            wrapperMethodName, BindingFlags.Static | BindingFlags.NonPublic);
+        if (wrapper is null) return 0;
+
+        int replaced = 0;
+        var cursor = new ILCursor(il);
+        while (cursor.TryGotoNext(MoveType.After, i =>
+            (i.OpCode == CecilOpCodes.Ldfld || i.OpCode == CecilOpCodes.Ldsfld) &&
+            i.Operand is FieldReference fr &&
+            fr.Name == targetFieldName &&
+            fr.DeclaringType.FullName == "Terraria.Main"))
+        {
+            int startIdx = cursor.Index;
+            int limit = Math.Min(startIdx + 16, il.Instrs.Count);
+            for (int k = startIdx; k < limit; k++)
+            {
+                Mono.Cecil.Cil.Instruction ins = il.Instrs[k];
+                if (ins.OpCode == CecilOpCodes.Callvirt &&
+                    ins.Operand is MethodReference mr &&
+                    mr.Name == "Draw" &&
+                    mr.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.SpriteBatch" &&
+                    mr.Parameters.Count == 3)
+                {
+                    ins.OpCode = CecilOpCodes.Call;
+                    ins.Operand = il.Import(wrapper);
+                    replaced++;
+                    cursor.Index = k + 1;
+                    break;
+                }
+            }
+        }
+
+        return replaced;
+    }
+
+    private static void DrawBackgroundTargetIfNotEmpty(SpriteBatch sb, Texture2D tex, Vector2 pos, Color color)
+    {
+        if (_bgCleanEmpty) return;
+        sb.Draw(tex, pos, color);
+    }
+
+    private static void DrawWaterTargetIfNotEmpty(SpriteBatch sb, Texture2D tex, Vector2 pos, Color color)
+    {
+        if (_waterCleanEmpty) return;
+        sb.Draw(tex, pos, color);
+    }
+
+    private static void DrawBlackTargetIfNotEmpty(SpriteBatch sb, Texture2D tex, Vector2 pos, Color color)
+    {
+        if (_blackCleanEmpty) return;
+        sb.Draw(tex, pos, color);
+    }
+
+    private static void DrawWallTargetIfNotEmpty(SpriteBatch sb, Texture2D tex, Vector2 pos, Color color)
+    {
+        if (_wallCleanEmpty) return;
+        sb.Draw(tex, pos, color);
     }
 
     internal static bool IsApproachingEdge(
@@ -224,15 +371,27 @@ public static class RenderTargetCachePatch
 
         // If any previously-empty target now has visible content in the padded viewport,
         // avoid parking the round-robin so the target refreshes promptly.
+        // Throttle full-viewport scans during continuous surface/sky flight (64px is well inside
+        // Main.offScreenRange = 192px) so empty sky targets do not scan ~15k tiles every frame.
         if (_waterCleanEmpty || _bgCleanEmpty || _wallCleanEmpty || _blackCleanEmpty)
         {
-            ViewportScan scan = GetCurrentViewportScan();
-            if ((_waterCleanEmpty && scan.HasLiquid) ||
-                (_bgCleanEmpty && (!scan.IsAboveSurface || scan.HasLiquid)) ||
-                (_wallCleanEmpty && scan.HasWalls) ||
-                (_blackCleanEmpty && (scan.HasTiles || scan.HasWalls || !scan.IsAboveSurface)))
+            bool shouldRecheckEmpty = _worldDirty ||
+                cameraJumped ||
+                modeChanged ||
+                (_scanFrameId - _lastEmptyRecheckFrame) >= EmptyRecheckFrameInterval ||
+                Vector2.DistanceSquared(Main.screenPosition, _lastEmptyRecheckPos) >= EmptyRecheckMovePixelsSq;
+            if (shouldRecheckEmpty)
             {
-                _worldDirty = true;
+                _lastEmptyRecheckFrame = _scanFrameId;
+                _lastEmptyRecheckPos = Main.screenPosition;
+                ViewportScan scan = GetCurrentViewportScan();
+                if ((_waterCleanEmpty && scan.HasLiquid) ||
+                    (_bgCleanEmpty && (!scan.IsAboveSurface || scan.HasLiquid)) ||
+                    (_wallCleanEmpty && scan.HasWalls) ||
+                    (_blackCleanEmpty && (scan.HasTiles || scan.HasWalls || !scan.IsAboveSurface)))
+                {
+                    _worldDirty = true;
+                }
             }
         }
 
@@ -243,8 +402,14 @@ public static class RenderTargetCachePatch
             bool approachingEdge = _hasBuiltWorldTargets && !Main.gamePaused &&
                 (IsApproachingEdge(Main.screenPosition, Main.sceneTilePos, Main.offScreenRange) ||
                  (!_wallCleanEmpty && IsApproachingEdge(Main.screenPosition, Main.sceneWallPos, Main.offScreenRange)));
+            int effectiveCadence = _cadence;
+            if (_thermalCadenceStepDown && _getGovernorState is not null && _getGovernorState() >= 2)
+            {
+                effectiveCadence = Math.Min(PerfConfig.MaxRenderTargetCadence, effectiveCadence + 1);
+            }
+
             int counter = Main.gamePaused ? 1 : ++_cadenceCounter;
-            if (ShouldParkRoundRobin(_cadence, Main.gamePaused, _hasBuiltWorldTargets, _worldDirty, cameraJumped, modeChanged, counter, approachingEdge))
+            if (ShouldParkRoundRobin(effectiveCadence, Main.gamePaused, _hasBuiltWorldTargets, _worldDirty, cameraJumped, modeChanged, counter, approachingEdge))
             {
                 savedRenderCount = Main.renderCount;
                 Main.renderCount = -1;
@@ -275,6 +440,16 @@ public static class RenderTargetCachePatch
             {
                 _hasBuiltWorldTargets = true;
             }
+        }
+    }
+
+    internal static void ReleaseIdleCachedTargetsHint()
+    {
+        // Mark clean-empty flags so cached targets do not trigger extra rebuilds during critical trim,
+        // and request tile paint cache trim if safe when in menu/paused.
+        if (Main.gameMenu || Main.gamePaused)
+        {
+            ClearEmptyFlags();
         }
     }
 
@@ -421,10 +596,27 @@ public static class RenderTargetCachePatch
         }
 
         int padPx = Math.Max(0, Main.offScreenRange) + ExtraScanMarginPixels;
-        int firstX = Math.Clamp((int)((Main.screenPosition.X - padPx) / 16f), 0, maxW - 1);
-        int lastX = Math.Clamp((int)((Main.screenPosition.X + Main.screenWidth + padPx) / 16f) + 1, firstX, maxW - 1);
-        int firstY = Math.Clamp((int)((Main.screenPosition.Y - padPx) / 16f), 0, maxH - 1);
-        int lastY = Math.Clamp((int)((Main.screenPosition.Y + Main.screenHeight + padPx) / 16f) + 1, firstY, maxH - 1);
+        float viewLeft = Main.screenPosition.X;
+        float viewTop = Main.screenPosition.Y;
+        float viewRight = viewLeft + Main.screenWidth;
+        float viewBottom = viewTop + Main.screenHeight;
+        if (Main.Camera is not null)
+        {
+            Vector2 sp = Main.Camera.ScaledPosition;
+            Vector2 ss = Main.Camera.ScaledSize;
+            if (ss.X > 0f && ss.Y > 0f)
+            {
+                if (sp.X < viewLeft) viewLeft = sp.X;
+                if (sp.Y < viewTop) viewTop = sp.Y;
+                if (sp.X + ss.X > viewRight) viewRight = sp.X + ss.X;
+                if (sp.Y + ss.Y > viewBottom) viewBottom = sp.Y + ss.Y;
+            }
+        }
+
+        int firstX = Math.Clamp((int)((viewLeft - padPx) / 16f), 0, maxW - 1);
+        int lastX = Math.Clamp((int)((viewRight + padPx) / 16f) + 1, firstX, maxW - 1);
+        int firstY = Math.Clamp((int)((viewTop - padPx) / 16f), 0, maxH - 1);
+        int lastY = Math.Clamp((int)((viewBottom + padPx) / 16f) + 1, firstY, maxH - 1);
         bool shimmerActive = Main.shimmerAlpha > 0f;
 
         if (_hasTileRectCache &&
@@ -474,7 +666,7 @@ public static class RenderTargetCachePatch
     ScanDone:
         bool isAboveSurface = Main.worldSurface > 0 &&
             !shimmerActive &&
-            (Main.screenPosition.Y + Main.screenHeight + padPx) < (float)((Main.worldSurface - 2.0) * 16.0);
+            (viewBottom + padPx) < (float)((Main.worldSurface - 2.0) * 16.0);
 
         _cachedFirstX = firstX;
         _cachedLastX = lastX;
@@ -529,6 +721,8 @@ public static class RenderTargetCachePatch
         _lastScreenPos = Vector2.Zero;
         _lastLightMode = default;
         _lastScanFrameId = -1;
+        _lastEmptyRecheckFrame = -EmptyRecheckFrameInterval;
+        _lastEmptyRecheckPos = Vector2.Zero;
         _hasTileRectCache = false;
         SuppressOffscreenFrameDirty = false;
         ClearEmptyFlags();

@@ -29,7 +29,7 @@ public static class Patcher
     private delegate bool UnloadOrig();
     private delegate bool UnloadHook(UnloadOrig orig);
     private static readonly List<IDisposable> hooks = new();
-    private static readonly FramePacer pacer = new(120);
+    private static FramePacer pacer = new(120);
     private static readonly FramePacer stockPacer = new(60);
     private static int foregroundFrameCap = 120;
     private static ILHook? timingHook;
@@ -41,6 +41,7 @@ public static class Patcher
     {
         bridge = androidBridge;
         foregroundFrameCap = frameCap;
+        pacer = new FramePacer(frameCap > 0 ? frameCap : 120);
         stockPacer.Reset();
         lastNativeTargetFps = 0;
     }

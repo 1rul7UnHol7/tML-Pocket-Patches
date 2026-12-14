@@ -15,8 +15,8 @@ namespace MobileJoystick;
 
 public sealed partial class MobileCalamityUiSystem
 {
-	private sealed record CodebreakerApi(Func<int> ViewedId, PropertyInfo Center, PropertyInfo Scale, Func<bool> InDialog,
-		FieldInfo Count, FieldInfo Bloody, FieldInfo Countdown, FieldInfo HeldSchematic, MethodInfo CellClick, MethodInfo SchematicClick,
+	private sealed record CodebreakerApi(Func<int> ViewedId, PropertyInfo Center, Func<Vector2> GetCenter, Func<float> GetScale, Func<bool> InDialog,
+		FieldInfo Count, FieldInfo Bloody, Func<object, int> GetCountdown, FieldInfo HeldSchematic, MethodInfo CellClick, MethodInfo SchematicClick,
 		int VeinType, Asset<Texture2D> Background, Asset<Texture2D> Slot, Asset<Texture2D> SchematicSlot)
 	{
 		internal Func<Rectangle> Bounds;
@@ -117,15 +117,18 @@ public sealed partial class MobileCalamityUiSystem
 		var cellClick = ui.GetMethod("HandleCellSlotInteractions", Flags, null, new[] { entity, typeof(Item), typeof(Vector2), typeof(Vector2) }, null);
 		var schematicClick = ui.GetMethod("HandleSchematicSlotInteractions", Flags, null, new[] { entity, typeof(Vector2), typeof(Vector2) }, null);
 		if (draw?.IsStatic != true || draw.ReturnType != typeof(void) || viewedId?.PropertyType != typeof(int)
-			|| center?.PropertyType != typeof(Vector2) || scale?.PropertyType != typeof(float) || inDialog?.PropertyType != typeof(bool)
+			|| center?.PropertyType != typeof(Vector2) || center.GetMethod?.IsStatic != true
+			|| scale?.PropertyType != typeof(float) || scale.GetMethod?.IsStatic != true
+			|| inDialog?.PropertyType != typeof(bool)
 			|| count?.FieldType != typeof(int) || bloody?.FieldType != typeof(bool) || countdown?.FieldType != typeof(int)
 			|| cellClick?.IsStatic != true || cellClick.ReturnType != typeof(void)) return;
 		if (!ModContent.RequestIfExists<Texture2D>("CalamityMod/UI/DraedonSummoning/DraedonDecrypterBackground", out var background)
 			|| !ModContent.RequestIfExists<Texture2D>("CalamityMod/UI/DraedonsArsenal/PowerCellSlot_Empty", out var slot)
 			|| !calamity.TryFind<ModItem>("BloodyVein", out var vein)) return;
 		ModContent.RequestIfExists<Texture2D>("CalamityMod/UI/DraedonSummoning/EncryptedSchematicSlotBackground", out var schematicSlot);
-		computerApi = new(viewedId.GetMethod.CreateDelegate<Func<int>>(), center, scale, inDialog.GetMethod.CreateDelegate<Func<bool>>(),
-			count, bloody, countdown, heldSchematic, cellClick, schematicClick,
+		computerApi = new(viewedId.GetMethod.CreateDelegate<Func<int>>(), center, center.GetMethod.CreateDelegate<Func<Vector2>>(),
+			scale.GetMethod.CreateDelegate<Func<float>>(), inDialog.GetMethod.CreateDelegate<Func<bool>>(),
+			count, bloody, MemberGetter<int>(entity, "DecryptionCountdown"), heldSchematic, cellClick, schematicClick,
 			vein.Type, background, slot, schematicSlot);
 		hooks.Add(new Hook(draw, (Action<Action<SpriteBatch>, SpriteBatch>)DrawCodebreaker));
 	}
@@ -231,8 +234,8 @@ public sealed partial class MobileCalamityUiSystem
 		if (!MobileInventorySystem.Active || !TryGetOpenCodebreaker(out entity) || api.InDialog()
 			|| MobileExternalUiSystem.BlocksMachineSlot(pointer)) return false;
 		Rectangle bounds = api.Bounds?.Invoke() ?? Rectangle.Empty;
-		float scale = bounds.IsEmpty ? (float)api.Scale.GetValue(null) : bounds.Width / (float)api.Background.Value.Width;
-		Vector2 center = bounds.IsEmpty ? (Vector2)api.Center.GetValue(null) : bounds.Center.ToVector2();
+		float scale = bounds.IsEmpty ? api.GetScale() : bounds.Width / (float)api.Background.Value.Width;
+		Vector2 center = bounds.IsEmpty ? api.GetCenter() : bounds.Center.ToVector2();
 		center += (new Vector2(60f) - api.Background.Value.Size() * .5f) * scale;
 		if (Utils.CenteredRectangle(center, api.Slot.Value.Size() * scale).Contains(pointer.ToPoint())) return true;
 		if (api.SchematicClick?.IsStatic != true || api.SchematicClick.ReturnType != typeof(void) || api.HeldSchematic?.FieldType != typeof(int)
@@ -246,7 +249,7 @@ public sealed partial class MobileCalamityUiSystem
 	{
 		consumedComputerClick = true;
 		var api = computerApi;
-		if (!sourceAllowed || source == null || (int)api.Countdown.GetValue(entity) > 0) return true;
+		if (!sourceAllowed || source == null || (api.GetCountdown?.Invoke(entity) ?? 0) > 0) return true;
 		Item cursor = Main.mouseItem;
 		bool fromBag = !ReferenceEquals(cursor, source);
 		Item[] inventory = Main.LocalPlayer.inventory;

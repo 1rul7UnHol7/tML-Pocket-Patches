@@ -219,7 +219,7 @@ public static class PerfPatchManager
         SyncGcTuning(config);
         OnGameThread(() =>
         {
-            InstallModLifecyclePatches(config);
+            InstallModLifecyclePatches(config, bridge);
             if (!HasStandalonePerformanceFixesMod())
             {
                 PerfFixes.AssetMemoryPatch.ApplyPostLoad(config);
@@ -228,7 +228,7 @@ public static class PerfPatchManager
         Console.WriteLine($"[MobilePerfSuite] ModContent.Load synced: {config.ToSummary()}.");
     }
 
-    private static bool HasStandalonePerformanceFixesMod()
+    internal static bool HasStandalonePerformanceFixesMod()
     {
         try
         {
@@ -375,12 +375,21 @@ public static class PerfPatchManager
     {
         if (config.GcSustainedLowLatency)
         {
-            if (!GcTuningPatch.IsInitialized && GcTuningPatch.Initialize() == 0)
+            IAndroidBridge? bridge;
+            lock (SyncLock)
+            {
+                bridge = _bridge;
+            }
+            if (!GcTuningPatch.IsInitialized && GcTuningPatch.Initialize(bridge) == 0)
             {
                 lock (SyncLock)
                 {
                     _gcTuningOwnedBySuite = true;
                 }
+            }
+            else if (bridge is not null)
+            {
+                GcTuningPatch.Initialize(bridge);
             }
         }
         else
@@ -399,19 +408,19 @@ public static class PerfPatchManager
         }
     }
 
-    private static void InstallModLifecyclePatches(PerfConfig config)
+    private static void InstallModLifecyclePatches(PerfConfig config, IAndroidBridge? bridge)
     {
-        foreach (IDisposable hook in ParticleBudgetPatch.Install(config, () => AdpfPatch.CurrentThermalPressure))
+        foreach (IDisposable hook in ParticleBudgetPatch.Install(config, () => AdpfPatch.EffectiveThermalPressure))
         {
             RegisterModHook(hook);
         }
 
-        foreach (IDisposable hook in LightingBudgetPatch.Install(config, () => AdpfPatch.CurrentThermalPressure))
+        foreach (IDisposable hook in LightingBudgetPatch.Install(config, () => AdpfPatch.EffectiveThermalPressure))
         {
             RegisterModHook(hook);
         }
 
-        foreach (IDisposable hook in RenderTargetCachePatch.Install(config))
+        foreach (IDisposable hook in RenderTargetCachePatch.Install(config, () => AdpfPatch.GovernorState))
         {
             RegisterModHook(hook);
         }
@@ -469,7 +478,7 @@ public static class PerfPatchManager
             RegisterModHook(hook);
         }
 
-        foreach (IDisposable hook in ShaderWarmupPatch.Install(config))
+        foreach (IDisposable hook in ShaderWarmupPatch.Install(config, bridge))
         {
             RegisterModHook(hook);
         }

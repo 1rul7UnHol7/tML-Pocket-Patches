@@ -31,6 +31,7 @@ internal static class HostSession
     private static readonly DetourConfig roleReadOrder = new("app.com.tmlpocket.host.roles", priority: int.MaxValue);
     private static readonly FieldInfo NetworkMods = typeof(ModNet).GetField("netMods", BindingFlags.NonPublic | BindingFlags.Static);
     private static readonly FieldInfo ModNetworkID = typeof(Mod).GetField("netID", BindingFlags.NonPublic | BindingFlags.Instance);
+    private static int nextILHookPriority = int.MaxValue;
     private static Action<RemoteClient, string> terminate;
     private static SessionState state;
     private static HostTransport transport;
@@ -170,7 +171,13 @@ internal static class HostSession
         return true;
     }
     private static void AddHook(MethodInfo target, Delegate hook) => hooks.Add(new Hook(target, hook));
-    private static void AddILHook(MethodInfo target, ILContext.Manipulator patch) => hooks.Add(new ILHook(target, patch));
+    private static void AddILHook(MethodInfo target, ILContext.Manipulator patch)
+    {
+        // Strictly decreasing high priorities preserve registration order across multi-hook targets
+        // (e.g. PatchReads before BroadcastStoredFields) while still running before no-config perf/mod ILHooks.
+        int priority = nextILHookPriority--;
+        hooks.Add(new ILHook(target, patch, new DetourConfig($"app.com.tmlpocket.hosting.il.{priority}", priority: priority)));
+    }
     private static void AddRoleHook(MethodInfo target, ILContext.Manipulator patch) => hooks.Add(new ILHook(target, patch, roleReadOrder));
     private static void DisposeHooks()
     {

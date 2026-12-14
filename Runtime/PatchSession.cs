@@ -28,7 +28,10 @@ public sealed class PatchSession : IDisposable
             Compatibility.ConsoleCompatibility.Install(session.hooks);
             if (Environment.GetEnvironmentVariable("TML_DEDICATED_SERVER") == "1")
             {
-                if (IsTruthyEnv("TML_FAST_MOD_LOAD")) session.InstallFastModLoad();
+                if (Performance.ModLoadFastPathPatch.Initialize() != 0)
+                    Console.WriteLine("[MobilePatches] Dedicated server mod load fast-path failed; continuing with default mod loading.");
+                if (IsTruthyEnv("TML_FAST_MOD_LOAD"))
+                    session.InstallFastModLoad();
                 session.hooks.Add(Hosting.DedicatedServer.InstallServerListener());
                 Hosting.DedicatedServer.InstallLoadProgress(session.hooks);
                 return session;
@@ -63,7 +66,7 @@ public sealed class PatchSession : IDisposable
             if (frameCap != 60 && FrameRate.Patcher.Initialize(IntPtr.Zero, 0) != 0)
                 bridge.ShowToast("高帧率补丁安装失败，已回退为原生帧率");
             bool enableGcTuning = enabled.Contains("mobile-perf-gc") || IsTruthyEnv("TML_PERF_GC_TUNING");
-            if (enableGcTuning && Performance.GcTuningPatch.Initialize() != 0)
+            if (enableGcTuning && Performance.GcTuningPatch.Initialize(bridge) != 0)
                 Console.WriteLine("[MobilePatches] GC tuning patch initialization failed; continuing with default GC behavior.");
             bool enablePerfSuite = enabled.Contains("mobile-perf") || IsTruthyEnv("TML_PERF_SUITE");
             if (Performance.PerfPatchManager.Initialize(bridge, enablePerfSuite) != 0)
@@ -105,7 +108,8 @@ public sealed class PatchSession : IDisposable
         {
             // An invisible layer may stop consuming buffers. Keep pumping game-thread
             // uploads and callbacks without waiting for a swap or the display's vsync.
-            if (Environment.GetEnvironmentVariable("TML_BACKGROUND_MOD_LOAD") == "1")
+            if ((Terraria.Main.gameMenu || Performance.ModLoadFastPathPatch.IsLoadingOrSplash) &&
+                Environment.GetEnvironmentVariable("TML_BACKGROUND_MOD_LOAD") == "1")
             {
                 Thread.Sleep(16);
                 return;
