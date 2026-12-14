@@ -291,7 +291,8 @@ internal static class ModLoadFastPathPatch
         _activeModLoading = true;
 
         ThreadPool.GetMinThreads(out int prevMinWorker, out int prevMinIo);
-        int targetMinWorker = Math.Max(prevMinWorker, Math.Clamp(Environment.ProcessorCount * 2, 8, 24));
+        // Keep worker pool close to physical core count so big.LITTLE SoCs do not oversubscribe into slow LITTLE cores.
+        int targetMinWorker = Math.Max(prevMinWorker, Math.Clamp(Environment.ProcessorCount, 4, 8));
         bool raisedPool = targetMinWorker > prevMinWorker && ThreadPool.SetMinThreads(targetMinWorker, prevMinIo);
         bool pinnedPerfCores = TryPinModLoadThreadToPerformanceCores(out ulong prevAffinityMask);
 
@@ -326,6 +327,7 @@ internal static class ModLoadFastPathPatch
         long startTs = Stopwatch.GetTimestamp();
         _jitNeedsFullPriority = false;
         RecordPerfLine($"[MobilePerfLoad] ModContent.Load started at t={ElapsedMs(_sessionStartTimestamp)} ms.");
+        bool pinnedPerfCores = TryPinModLoadThreadToPerformanceCores(out ulong prevAffinityMask);
         try
         {
             orig(token);
@@ -338,6 +340,10 @@ internal static class ModLoadFastPathPatch
         }
         finally
         {
+            if (pinnedPerfCores)
+            {
+                TryRestoreModLoadThreadAffinity(prevAffinityMask);
+            }
             RecordPerfLine($"[MobilePerfLoad] ModContent.Load finished in {ElapsedMs(startTs)} ms (t={ElapsedMs(_sessionStartTimestamp)} ms).");
         }
     }
@@ -374,12 +380,17 @@ internal static class ModLoadFastPathPatch
     private static void OnSetupRecipes(SetupRecipesOrig orig, CancellationToken token)
     {
         long startTs = Stopwatch.GetTimestamp();
+        bool pinnedPerfCores = TryPinModLoadThreadToPerformanceCores(out ulong prevAffinityMask);
         try
         {
             orig(token);
         }
         finally
         {
+            if (pinnedPerfCores)
+            {
+                TryRestoreModLoadThreadAffinity(prevAffinityMask);
+            }
             RecordPerfLine($"[MobilePerfLoad] Phase SetupRecipes finished in {ElapsedMs(startTs)} ms (t={ElapsedMs(_sessionStartTimestamp)} ms).");
         }
     }

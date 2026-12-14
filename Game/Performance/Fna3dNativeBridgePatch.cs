@@ -207,8 +207,8 @@ internal static unsafe class Fna3dNativeBridgePatch
         }
 
         var order = new DetourConfig("app.com.tmlpocket.perf.fna3dbridge", priority: 904);
-        int setterHooks = InstallStatelessSetterHooks(created, order);
         int drawHooks = hasBatch ? InstallBatchedDrawHooks(created, order) : 0;
+        int setterHooks = InstallStatelessSetterHooks(created, order, batchedDrawActive: drawHooks > 0);
 
         if (created.Count > 0)
         {
@@ -258,13 +258,17 @@ internal static unsafe class Fna3dNativeBridgePatch
         _fnSetBlendState = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, FNA3D.FNA3D_BlendState*, void>)TryExport(lib, "FNA3D_SetBlendState", ref setterCount);
         _fnSetDepthStencilState = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, FNA3D.FNA3D_DepthStencilState*, void>)TryExport(lib, "FNA3D_SetDepthStencilState", ref setterCount);
         _fnApplyRasterizerState = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, FNA3D.FNA3D_RasterizerState*, void>)TryExport(lib, "FNA3D_ApplyRasterizerState", ref setterCount);
-        _fnVerifySampler = (delegate* unmanaged[Cdecl]<nint, int, nint, FNA3D.FNA3D_SamplerState*, void>)TryExport(lib, "FNA3D_VerifySampler", ref setterCount);
-        _fnVerifyVertexSampler = (delegate* unmanaged[Cdecl]<nint, int, nint, FNA3D.FNA3D_SamplerState*, void>)TryExport(lib, "FNA3D_VerifyVertexSampler", ref setterCount);
-        _fnApplyVertexBufferBindings = (delegate* unmanaged[Cdecl]<nint, FNA3D.FNA3D_VertexBufferBinding*, int, byte, int, void>)TryExport(lib, "FNA3D_ApplyVertexBufferBindings", ref setterCount);
-        _fnApplyEffect = (delegate* unmanaged[Cdecl]<nint, nint, uint, nint, void>)TryExport(lib, "FNA3D_ApplyEffect", ref setterCount);
         _fnSetBlendFactor = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, Color*, void>)TryExport(lib, "FNA3D_SetBlendFactor", ref setterCount);
         _fnSetMultiSampleMask = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, int, void>)TryExport(lib, "FNA3D_SetMultiSampleMask", ref setterCount);
         _fnSetReferenceStencil = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, int, void>)TryExport(lib, "FNA3D_SetReferenceStencil", ref setterCount);
+
+        // Non-SuppressGCTransition exports only resolved for batched-draw VB cache invalidation;
+        // never detour VerifySampler/VerifyVertexSampler or Apply* without SuppressGCTransition when batchedDrawSubmit is off.
+        int nonSuppressCount = 0;
+        _fnVerifySampler = null;
+        _fnVerifyVertexSampler = null;
+        _fnApplyVertexBufferBindings = (delegate* unmanaged[Cdecl]<nint, FNA3D.FNA3D_VertexBufferBinding*, int, byte, int, void>)TryExport(lib, "FNA3D_ApplyVertexBufferBindings", ref nonSuppressCount);
+        _fnApplyEffect = (delegate* unmanaged[Cdecl]<nint, nint, uint, nint, void>)TryExport(lib, "FNA3D_ApplyEffect", ref nonSuppressCount);
 
         if (NativeLibrary.TryGetExport(lib, "FNA3D_SubmitDrawIndexedBatch", out IntPtr batchAddr) && batchAddr != IntPtr.Zero)
         {
@@ -289,7 +293,7 @@ internal static unsafe class Fna3dNativeBridgePatch
         return IntPtr.Zero;
     }
 
-    private static int InstallStatelessSetterHooks(List<IDisposable> created, DetourConfig order)
+    private static int InstallStatelessSetterHooks(List<IDisposable> created, DetourConfig order, bool batchedDrawActive)
     {
         int hooks = 0;
         Type t = typeof(FNA3D);
@@ -304,14 +308,6 @@ internal static unsafe class Fna3dNativeBridgePatch
             hooks += TryHook(created, t.GetMethod(nameof(FNA3D.FNA3D_SetDepthStencilState), AnyFlags), (SetDepthHook)OnSetDepthStencilState, order);
         if (_fnApplyRasterizerState != null)
             hooks += TryHook(created, t.GetMethod(nameof(FNA3D.FNA3D_ApplyRasterizerState), AnyFlags), (ApplyRasterHook)OnApplyRasterizerState, order);
-        if (_fnVerifySampler != null)
-            hooks += TryHook(created, t.GetMethod(nameof(FNA3D.FNA3D_VerifySampler), AnyFlags), (VerifySamplerHook)OnVerifySampler, order);
-        if (_fnVerifyVertexSampler != null)
-            hooks += TryHook(created, t.GetMethod(nameof(FNA3D.FNA3D_VerifyVertexSampler), AnyFlags), (VerifySamplerHook)OnVerifyVertexSampler, order);
-        if (_fnApplyVertexBufferBindings != null)
-            hooks += TryHook(created, t.GetMethod(nameof(FNA3D.FNA3D_ApplyVertexBufferBindings), AnyFlags), (ApplyVbHook)OnApplyVertexBufferBindings, order);
-        if (_fnApplyEffect != null)
-            hooks += TryHook(created, t.GetMethod(nameof(FNA3D.FNA3D_ApplyEffect), AnyFlags), (ApplyEffectHook)OnApplyEffect, order);
         if (_fnSetBlendFactor != null)
             hooks += TryHook(created, t.GetMethod(nameof(FNA3D.FNA3D_SetBlendFactor), AnyFlags), (SetBlendFactorHook)OnSetBlendFactor, order);
         if (_fnSetMultiSampleMask != null)
@@ -319,7 +315,18 @@ internal static unsafe class Fna3dNativeBridgePatch
         if (_fnSetReferenceStencil != null)
             hooks += TryHook(created, t.GetMethod(nameof(FNA3D.FNA3D_SetReferenceStencil), AnyFlags), (SetIntHook)OnSetReferenceStencil, order);
 
-        hooks += TryHook(created, t.GetMethod(nameof(FNA3D.FNA3D_SupportsHardwareInstancing), AnyFlags), (SupportsInstancingHook)OnSupportsHardwareInstancing, order);
+        if (batchedDrawActive)
+        {
+            if (_fnApplyVertexBufferBindings != null)
+                TryHook(created, t.GetMethod(nameof(FNA3D.FNA3D_ApplyVertexBufferBindings), AnyFlags), (ApplyVbHook)OnApplyVertexBufferBindings, order);
+            if (_fnApplyEffect != null)
+                TryHook(created, t.GetMethod(nameof(FNA3D.FNA3D_ApplyEffect), AnyFlags), (ApplyEffectHook)OnApplyEffect, order);
+        }
+
+        if (string.Equals(Environment.GetEnvironmentVariable("TML_INSTANCED_SPRITEBATCH"), "1", StringComparison.Ordinal))
+        {
+            TryHook(created, t.GetMethod(nameof(FNA3D.FNA3D_SupportsHardwareInstancing), AnyFlags), (SupportsInstancingHook)OnSupportsHardwareInstancing, order);
+        }
         return hooks;
     }
 

@@ -171,10 +171,12 @@ internal static class PipelinedLightingAndTrailPatch
             lightPipeOk = TryInstallPipelinedLighting(created, order);
         }
 
+        // Opt-in only: per-frame 48-slot WeakReference scans, array copies, cross-core wakeups,
+        // and main-thread fingerprint re-scans add net draw overhead in boss fights.
         bool enableTrailWorker =
             config.HotLoopPooling &&
             Environment.ProcessorCount >= 4 &&
-            !string.Equals(Environment.GetEnvironmentVariable("TML_TRAIL_GEOM_WORKER"), "0", StringComparison.Ordinal);
+            string.Equals(Environment.GetEnvironmentVariable("TML_TRAIL_GEOM_WORKER"), "1", StringComparison.Ordinal);
 
         if (enableTrailWorker)
         {

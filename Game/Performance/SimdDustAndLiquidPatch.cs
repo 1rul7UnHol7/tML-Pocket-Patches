@@ -79,8 +79,11 @@ internal static class SimdDustAndLiquidPatch
         var created = new List<IDisposable>();
         var order = new DetourConfig("app.com.tmlpocket.perf.wave10.simdliquid", priority: 894);
 
-        bool dustColorOk = TryInstallDustGetColorNeon(created, order);
-        bool dustLoopOk = !Main.dedServ && config.HotLoopPooling && TryInstallDustUpdateActiveLoop(created, order);
+        // Do NOT detour Dust.GetColor (blocks RyuJIT inlining across thousands of dusts/frame).
+        // Only patch Dust.UpdateDust active-slot skipping when ActiveEntityIndexPatch is enabled.
+        bool dustColorOk = false;
+        bool dustLoopOk = !Main.dedServ && config.HotLoopPooling && ActiveEntityIndexPatch.IsActive &&
+                          TryInstallDustUpdateActiveLoop(created, order);
         bool liquidOk = !string.Equals(Environment.GetEnvironmentVariable("TML_LIQUID_CHUNK_BITMAP"), "0", StringComparison.Ordinal) &&
                         TryInstallLiquidSettledChunkBitmap(created, order);
 

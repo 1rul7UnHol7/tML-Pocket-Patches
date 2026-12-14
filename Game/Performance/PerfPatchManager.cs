@@ -244,6 +244,11 @@ public static class PerfPatchManager
                 string preConfigPath = preOverridePath ?? PerfConfig.ResolveConfigPath(preBridge, Main.SavePath);
                 PerfConfig preConfig = PerfConfig.LoadOrCreate(preConfigPath, useRecommendedPreset: true);
                 ParallelAndLockPatch.SyncAssetRepositoryHooks(preConfig);
+                if (!HasStandalonePerformanceFixesMod())
+                {
+                    // Run IL metadata scanning on worker threads before marshaling hook installation to the game thread.
+                    PerfFixes.LazyTexturesPatch.PrefetchModCode(preConfig);
+                }
                 OnGameThread(() => InstallPreLoadPatches(preConfig));
             }
         }
@@ -285,7 +290,10 @@ public static class PerfPatchManager
             }
             if (!ShaderWarmupPatch.IsOrbitStageActive)
             {
-                IoAndAssetLoadFastPathPatch.AdviseTmodMmapsDontNeed();
+                if (IoAndAssetLoadFastPathPatch.IsLowRamMmapMode)
+                {
+                    IoAndAssetLoadFastPathPatch.AdviseTmodMmapsDontNeed();
+                }
                 bridge?.PurgeNativeMemory(aggressive: false);
             }
             TrySetMonoModJitFastPath(true);

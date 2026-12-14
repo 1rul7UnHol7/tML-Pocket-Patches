@@ -42,7 +42,7 @@ internal static class LazyTexturesPatch
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
     private const int StripBytes = 1048576;
-    private const int TouchRingMask = 63;
+    private const int TouchRingMask = 511;
     private const int EvictSweepIntervalTicks = 120;
     private const int MaxEvictChecksPerSweep = 24;
     private const int MaxEvictionsPerSweep = 8;
@@ -132,6 +132,29 @@ internal static class LazyTexturesPatch
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "texture")]
     private static extern ref IntPtr TextureHandleRef(Texture texture);
 
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "modifiedSamplers")]
+    private static extern ref bool[] ModifiedSamplersRef(GraphicsDevice gd);
+
+    internal static void PrefetchModCode(PerfConfig config)
+    {
+        if (Main.dedServ || !config.LazyTextures || !HasRequiredReflection())
+        {
+            return;
+        }
+
+        try
+        {
+            Mod[]? mods = ModLoader.Mods;
+            if (mods is not null && mods.Length > 0)
+            {
+                ModCodeScanner.Prefetch(mods);
+            }
+        }
+        catch
+        {
+        }
+    }
+
     internal static IReadOnlyList<IDisposable> InstallPreLoad(PerfConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
@@ -149,9 +172,13 @@ internal static class LazyTexturesPatch
 
         _device = device;
         _astcEnabled = string.Equals(Environment.GetEnvironmentVariable("TML_TEXTURE_MEMORY_SAVING"), "1", StringComparison.Ordinal);
-        _lruEvictionEnabled = !string.Equals(Environment.GetEnvironmentVariable("TML_LAZY_VRAM_LRU"), "0", StringComparison.Ordinal);
         long totalRam = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
         bool lowRam = config.LowEndCullMargins || (totalRam > 0 && totalRam <= 4500L * 1024L * 1024L);
+        // Only enable aggressive VRAM LRU eviction on low-RAM devices (or explicit opt-in);
+        // high-RAM devices with ASTC suffer mid-draw reload/re-upload stalls and GC churn when evicting live boss textures.
+        string? lruEnv = Environment.GetEnvironmentVariable("TML_LAZY_VRAM_LRU");
+        _lruEvictionEnabled = string.Equals(lruEnv, "1", StringComparison.Ordinal) ||
+            (lowRam && !string.Equals(lruEnv, "0", StringComparison.Ordinal));
         _vramBudgetBytes = lowRam ? 96L * 1024L * 1024L : 192L * 1024L * 1024L;
         _evictIdleTicks = lowRam ? 1800 : 3600;
         _frameCounter = 0;
@@ -449,7 +476,7 @@ internal static class LazyTexturesPatch
 
         bool resolvedAny = false;
         TextureCollection textures = gd.Textures;
-        bool[]? modified = ModifiedSamplersField?.GetValue(gd) as bool[];
+        bool[]? modified = ModifiedSamplersField is not null ? ModifiedSamplersRef(gd) : null;
         int limit = modified is not null ? modified.Length : 16;
 
         for (int i = 0; i < limit; i++)
@@ -468,7 +495,7 @@ internal static class LazyTexturesPatch
             IntPtr handle = TextureHandleRef(tex);
             if (handle != _sentinelHandle)
             {
-                if (_loadedCount > 0 && handle != IntPtr.Zero)
+                if (_lruEvictionEnabled && _loadedCount > 0 && handle != IntPtr.Zero)
                 {
                     TouchLoadedHandle(handle);
                 }
@@ -1133,9 +1160,12 @@ internal static class LazyTexturesPatch
     {
         int slot = HashHandle(handle);
         ref TouchSlot cached = ref TouchRing[slot];
-        if (cached.Handle == handle && cached.Entry is Entry hit)
+        if (cached.Handle == handle)
         {
-            hit.LastUsedFrame = _frameCounter;
+            if (cached.Entry is Entry hit)
+            {
+                hit.LastUsedFrame = _frameCounter;
+            }
             return;
         }
 
@@ -1148,9 +1178,10 @@ internal static class LazyTexturesPatch
         if (found is not null)
         {
             found.LastUsedFrame = _frameCounter;
-            cached.Handle = handle;
-            cached.Entry = found;
         }
+        // Cache negative hits (vanilla textures, RTs, fonts) too so they do not lock Gate on every draw.
+        cached.Handle = handle;
+        cached.Entry = found;
     }
 
     private static void UntrackDisposedHandle(IntPtr handle, Texture self)
@@ -1448,7 +1479,8 @@ internal static class LazyTexturesPatch
                 }
             }
 
-            Parallel.ForEach(todo, new ParallelOptions { MaxDegreeOfParallelism = 2 }, mod => Parse(mod));
+            int scanWorkers = Math.Clamp(Environment.ProcessorCount - 2, 2, 4);
+            Parallel.ForEach(todo, new ParallelOptions { MaxDegreeOfParallelism = scanWorkers }, mod => Parse(mod));
         }
 
         public static List<MethodBase> Find(Mod mod, Func<string, bool> nameFilter, Func<string, bool>? callFilter)

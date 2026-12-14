@@ -239,50 +239,53 @@ internal static class EntityHookDispatchPatch
             if (_projPostDraw is not null && TryHook(created, typeof(ProjectileLoader), nameof(ProjectileLoader.PostDraw), new[] { typeof(Projectile), typeof(Color) }, (ProjPostDrawHook)OnProjPostDraw, order))
                 projHooks++;
 
-            // ---- Wave 8 #12: PlayerLoader pre-flattened ModPlayer index dispatch ----
-            _playerResetEffects = ExtractPlayerHookIndices("HookResetEffects");
-            if (_playerResetEffects is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.ResetEffects), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerResetEffects, order))
-                playerHooks++;
+            // ---- Wave 8 #12: PlayerLoader pre-flattened ModPlayer index dispatch (opt-in; vanilla HookList<ModPlayer> is already flat) ----
+            if (string.Equals(Environment.GetEnvironmentVariable("TML_ENTITY_HOOKS_PLAYER"), "1", StringComparison.Ordinal))
+            {
+                _playerResetEffects = ExtractPlayerHookIndices("HookResetEffects");
+                if (_playerResetEffects is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.ResetEffects), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerResetEffects, order))
+                    playerHooks++;
 
-            _playerPreUpdate = ExtractPlayerHookIndices("HookPreUpdate");
-            if (_playerPreUpdate is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PreUpdate), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPreUpdate, order))
-                playerHooks++;
+                _playerPreUpdate = ExtractPlayerHookIndices("HookPreUpdate");
+                if (_playerPreUpdate is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PreUpdate), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPreUpdate, order))
+                    playerHooks++;
 
-            _playerPreUpdateBuffs = ExtractPlayerHookIndices("HookPreUpdateBuffs");
-            if (_playerPreUpdateBuffs is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PreUpdateBuffs), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPreUpdateBuffs, order))
-                playerHooks++;
+                _playerPreUpdateBuffs = ExtractPlayerHookIndices("HookPreUpdateBuffs");
+                if (_playerPreUpdateBuffs is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PreUpdateBuffs), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPreUpdateBuffs, order))
+                    playerHooks++;
 
-            _playerPostUpdateBuffs = ExtractPlayerHookIndices("HookPostUpdateBuffs");
-            if (_playerPostUpdateBuffs is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PostUpdateBuffs), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPostUpdateBuffs, order))
-                playerHooks++;
+                _playerPostUpdateBuffs = ExtractPlayerHookIndices("HookPostUpdateBuffs");
+                if (_playerPostUpdateBuffs is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PostUpdateBuffs), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPostUpdateBuffs, order))
+                    playerHooks++;
 
-            _playerUpdateEquips = ExtractPlayerHookIndices("HookUpdateEquips");
-            if (_playerUpdateEquips is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.UpdateEquips), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerUpdateEquips, order))
-                playerHooks++;
+                _playerUpdateEquips = ExtractPlayerHookIndices("HookUpdateEquips");
+                if (_playerUpdateEquips is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.UpdateEquips), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerUpdateEquips, order))
+                    playerHooks++;
 
-            _playerPostUpdateEquips = ExtractPlayerHookIndices("HookPostUpdateEquips");
-            if (_playerPostUpdateEquips is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PostUpdateEquips), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPostUpdateEquips, order))
-                playerHooks++;
+                _playerPostUpdateEquips = ExtractPlayerHookIndices("HookPostUpdateEquips");
+                if (_playerPostUpdateEquips is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PostUpdateEquips), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPostUpdateEquips, order))
+                    playerHooks++;
 
-            _playerPostUpdateMisc = ExtractPlayerHookIndices("HookPostUpdateMiscEffects");
-            if (_playerPostUpdateMisc is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PostUpdateMiscEffects), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPostUpdateMisc, order))
-                playerHooks++;
+                _playerPostUpdateMisc = ExtractPlayerHookIndices("HookPostUpdateMiscEffects");
+                if (_playerPostUpdateMisc is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PostUpdateMiscEffects), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPostUpdateMisc, order))
+                    playerHooks++;
 
-            _playerPostUpdateRunSpeeds = ExtractPlayerHookIndices("HookPostUpdateRunSpeeds");
-            if (_playerPostUpdateRunSpeeds is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PostUpdateRunSpeeds), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPostUpdateRunSpeeds, order))
-                playerHooks++;
+                _playerPostUpdateRunSpeeds = ExtractPlayerHookIndices("HookPostUpdateRunSpeeds");
+                if (_playerPostUpdateRunSpeeds is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PostUpdateRunSpeeds), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPostUpdateRunSpeeds, order))
+                    playerHooks++;
 
-            _playerPreUpdateMovement = ExtractPlayerHookIndices("HookPreUpdateMovement");
-            if (_playerPreUpdateMovement is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PreUpdateMovement), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPreUpdateMovement, order))
-                playerHooks++;
+                _playerPreUpdateMovement = ExtractPlayerHookIndices("HookPreUpdateMovement");
+                if (_playerPreUpdateMovement is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PreUpdateMovement), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPreUpdateMovement, order))
+                    playerHooks++;
 
-            _playerPostUpdate = ExtractPlayerHookIndices("HookPostUpdate");
-            if (_playerPostUpdate is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PostUpdate), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPostUpdate, order))
-                playerHooks++;
+                _playerPostUpdate = ExtractPlayerHookIndices("HookPostUpdate");
+                if (_playerPostUpdate is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.PostUpdate), new[] { typeof(Player) }, (PlayerVoidHook)OnPlayerPostUpdate, order))
+                    playerHooks++;
 
-            _playerHideDrawLayers = ExtractPlayerHookIndices("HookModifyDrawLayers");
-            if (_playerHideDrawLayers is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.HideDrawLayers), new[] { typeof(PlayerDrawSet) }, (PlayerHideDrawLayersHook)OnPlayerHideDrawLayers, order))
-                playerHooks++;
+                _playerHideDrawLayers = ExtractPlayerHookIndices("HookModifyDrawLayers");
+                if (_playerHideDrawLayers is not null && TryHook(created, typeof(PlayerLoader), nameof(PlayerLoader.HideDrawLayers), new[] { typeof(PlayerDrawSet) }, (PlayerHideDrawLayersHook)OnPlayerHideDrawLayers, order))
+                    playerHooks++;
+            }
 
             // ---- Wave 8 #12: ItemLoader pre-flattened GlobalItem dispatch ----
             if (GlobalTypeLookups<GlobalItem>.Initialized)

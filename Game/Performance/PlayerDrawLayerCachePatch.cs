@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using MonoMod.RuntimeDetour;
@@ -28,12 +29,24 @@ internal static class PlayerDrawLayerCachePatch
     private const BindingFlags AnyFlags =
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
-    private const int VisibleCacheSlots = 16;
+    private const int VisibleCacheSlots = 64;
 
     private delegate PlayerDrawLayer[] GetDrawLayersOrig(PlayerDrawSet drawInfo);
     private delegate PlayerDrawLayer[] GetDrawLayersHook(GetDrawLayersOrig orig, PlayerDrawSet drawInfo);
     private delegate void DrawWithChildrenOrig(PlayerDrawLayer self, ref PlayerDrawSet drawInfo);
     private delegate void DrawWithChildrenHook(DrawWithChildrenOrig orig, PlayerDrawLayer self, ref PlayerDrawSet drawInfo);
+
+    private readonly struct FlatVisNode
+    {
+        public readonly PlayerDrawLayer Layer;
+        public readonly bool HasCustomDefault;
+
+        public FlatVisNode(PlayerDrawLayer layer, bool hasCustomDefault)
+        {
+            Layer = layer;
+            HasCustomDefault = hasCustomDefault;
+        }
+    }
 
     private struct VisibleCacheEntry
     {
@@ -55,9 +68,9 @@ internal static class PlayerDrawLayerCachePatch
     private static extern void CallLayerDraw(PlayerDrawLayer layer, ref PlayerDrawSet drawInfo);
 
     private static FieldInfo? _drawOrderField;
+    private static Func<PlayerDrawLayer[]?>? _getDrawOrder;
     private static PlayerDrawLayer[]? _cachedOrderRef;
-    private static bool[]? _hasCustomDefaultVis;
-    private static readonly Dictionary<PlayerDrawLayer, bool> CustomVisByLayer = new(ReferenceEqualityComparer.Instance);
+    private static FlatVisNode[]? _flatVisOrder;
     private static readonly VisibleCacheEntry[] VisibleCache = new VisibleCacheEntry[VisibleCacheSlots];
     private static int _visibleCacheWriteCursor;
 
@@ -92,6 +105,15 @@ internal static class PlayerDrawLayerCachePatch
             if (_drawOrderField is null || getDrawLayers is null || drawWithChildren is null)
             {
                 return created;
+            }
+
+            try
+            {
+                _getDrawOrder = Expression.Lambda<Func<PlayerDrawLayer[]?>>(Expression.Field(null, _drawOrderField)).Compile();
+            }
+            catch
+            {
+                _getDrawOrder = null;
             }
 
             var order = new DetourConfig("app.com.tmlpocket.perf.playerdrawlayers", priority: 902);
@@ -136,86 +158,88 @@ internal static class PlayerDrawLayerCachePatch
 
     private static void Reset()
     {
+        _getDrawOrder = null;
         _cachedOrderRef = null;
-        _hasCustomDefaultVis = null;
-        CustomVisByLayer.Clear();
+        _flatVisOrder = null;
         Array.Clear(VisibleCache);
         _visibleCacheWriteCursor = 0;
     }
 
     private static void EnsureOrderMetadata(PlayerDrawLayer[] drawOrder)
     {
-        if (ReferenceEquals(_cachedOrderRef, drawOrder) && _hasCustomDefaultVis is not null)
+        if (ReferenceEquals(_cachedOrderRef, drawOrder) && _flatVisOrder is not null)
         {
             return;
         }
 
-        CustomVisByLayer.Clear();
         Array.Clear(VisibleCache);
         _visibleCacheWriteCursor = 0;
 
-        var customFlags = new bool[drawOrder.Length];
+        var flat = new List<FlatVisNode>(drawOrder.Length * 2);
+        var customCache = new Dictionary<Type, bool>();
         for (int i = 0; i < drawOrder.Length; i++)
         {
-            PlayerDrawLayer layer = drawOrder[i];
-            customFlags[i] = RegisterLayerMetaRecursive(layer);
+            CollectFlatVisOrder(drawOrder[i], flat, customCache);
         }
 
-        _hasCustomDefaultVis = customFlags;
+        _flatVisOrder = flat.ToArray();
         _cachedOrderRef = drawOrder;
     }
 
-    private static bool RegisterLayerMetaRecursive(PlayerDrawLayer layer)
+    private static void CollectFlatVisOrder(PlayerDrawLayer layer, List<FlatVisNode> dest, Dictionary<Type, bool> customCache)
     {
-        if (CustomVisByLayer.TryGetValue(layer, out bool cached))
-        {
-            return cached;
-        }
-
-        MethodInfo? m = layer.GetType().GetMethod(
-            nameof(PlayerDrawLayer.GetDefaultVisibility),
-            AnyFlags,
-            null,
-            new[] { typeof(PlayerDrawSet) },
-            null);
-        bool custom = m is not null && m.DeclaringType != typeof(PlayerDrawLayer);
-        CustomVisByLayer[layer] = custom;
-
         List<PlayerDrawLayer>? before = ChildrenBeforeRef(layer);
         if (before is not null)
         {
             for (int i = 0; i < before.Count; i++)
             {
-                RegisterLayerMetaRecursive(before[i]);
+                CollectFlatVisOrder(before[i], dest, customCache);
             }
         }
+
+        Type layerType = layer.GetType();
+        if (!customCache.TryGetValue(layerType, out bool custom))
+        {
+            MethodInfo? m = layerType.GetMethod(
+                nameof(PlayerDrawLayer.GetDefaultVisibility),
+                AnyFlags,
+                null,
+                new[] { typeof(PlayerDrawSet) },
+                null);
+            custom = m is not null && m.DeclaringType != typeof(PlayerDrawLayer);
+            customCache[layerType] = custom;
+        }
+
+        dest.Add(new FlatVisNode(layer, custom));
 
         List<PlayerDrawLayer>? after = ChildrenAfterRef(layer);
         if (after is not null)
         {
             for (int i = 0; i < after.Count; i++)
             {
-                RegisterLayerMetaRecursive(after[i]);
+                CollectFlatVisOrder(after[i], dest, customCache);
             }
         }
-
-        return custom;
     }
 
     private static PlayerDrawLayer[] OnGetDrawLayers(GetDrawLayersOrig orig, PlayerDrawSet drawInfo)
     {
-        if (_drawOrderField?.GetValue(null) is not PlayerDrawLayer[] drawOrder || drawOrder.Length == 0)
+        PlayerDrawLayer[]? drawOrder = _getDrawOrder is not null
+            ? _getDrawOrder()
+            : _drawOrderField?.GetValue(null) as PlayerDrawLayer[];
+        if (drawOrder is null || drawOrder.Length == 0)
         {
             return orig(drawInfo);
         }
 
         EnsureOrderMetadata(drawOrder);
-        bool[] customFlags = _hasCustomDefaultVis!;
+        FlatVisNode[] flat = _flatVisOrder!;
 
-        // 1. Zero-alloc recursive visibility reset (skips non-overridden virtual GetDefaultVisibility).
-        for (int i = 0; i < drawOrder.Length; i++)
+        // 1. Flat zero-alloc, zero-dictionary visibility reset in exact pre-order traversal.
+        for (int i = 0; i < flat.Length; i++)
         {
-            ResetVisibilityFast(drawOrder[i], customFlags[i], drawInfo);
+            ref readonly FlatVisNode node = ref flat[i];
+            LayerVisibleRef(node.Layer) = node.HasCustomDefault ? node.Layer.GetDefaultVisibility(drawInfo) : true;
         }
 
         // 2. Run mod HideDrawLayers hooks (pre-flattened by Wave 8 #12).
@@ -281,33 +305,6 @@ internal static class PlayerDrawLayerCachePatch
         slot.Layers = compact;
         _visibleCacheWriteCursor = (_visibleCacheWriteCursor + 1) & (VisibleCacheSlots - 1);
         return compact;
-    }
-
-    private static void ResetVisibilityFast(PlayerDrawLayer layer, bool hasCustomDefault, PlayerDrawSet drawInfo)
-    {
-        List<PlayerDrawLayer>? before = ChildrenBeforeRef(layer);
-        if (before is not null && before.Count > 0)
-        {
-            for (int i = 0; i < before.Count; i++)
-            {
-                PlayerDrawLayer child = before[i];
-                bool childCustom = CustomVisByLayer.TryGetValue(child, out bool c) ? c : true;
-                ResetVisibilityFast(child, childCustom, drawInfo);
-            }
-        }
-
-        LayerVisibleRef(layer) = hasCustomDefault ? layer.GetDefaultVisibility(drawInfo) : true;
-
-        List<PlayerDrawLayer>? after = ChildrenAfterRef(layer);
-        if (after is not null && after.Count > 0)
-        {
-            for (int i = 0; i < after.Count; i++)
-            {
-                PlayerDrawLayer child = after[i];
-                bool childCustom = CustomVisByLayer.TryGetValue(child, out bool c) ? c : true;
-                ResetVisibilityFast(child, childCustom, drawInfo);
-            }
-        }
     }
 
     private static void OnDrawWithTransformationAndChildren(DrawWithChildrenOrig orig, PlayerDrawLayer self, ref PlayerDrawSet drawInfo)

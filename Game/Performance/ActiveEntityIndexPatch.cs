@@ -101,8 +101,10 @@ internal static class ActiveEntityIndexPatch
         Reset();
 
         var created = new List<IDisposable>();
+        // Opt-in only: scanning all 7400+ dust/proj/item/gore slots every PostUpdate + 7 New* detours
+        // costs more CPU than vanilla contiguous array scans (especially when EntityReplayPatch is active).
         if (Main.dedServ || !config.HotLoopPooling ||
-            string.Equals(Environment.GetEnvironmentVariable("TML_ACTIVE_ENTITY_INDEX"), "0", StringComparison.Ordinal))
+            !string.Equals(Environment.GetEnvironmentVariable("TML_ACTIVE_ENTITY_INDEX"), "1", StringComparison.Ordinal))
         {
             return created;
         }
@@ -111,11 +113,20 @@ internal static class ActiveEntityIndexPatch
 
         try
         {
+            // Install consumers first so unused producer hooks (e.g. Gore/Rain when skipped) are never installed.
+            bool goreDrawOk = TryPatchDrawGoreLoop(created, "DrawGore", order);
+            bool goreBehindOk = TryPatchDrawGoreLoop(created, "DrawGoreBehind", order);
+            bool rainDrawOk = TryHookDrawRain(created, order);
+            bool combatUpdateOk = TryHookUpdateCombatText(created, order);
+
             // Authoritative per-tick index rebuilds immediately after each pool's Update pass.
             created.Add(new Hook(PerfPatchManager.Method(typeof(SystemLoader), nameof(SystemLoader.PostUpdateDusts)), (VoidHook)OnPostUpdateDusts, order));
             created.Add(new Hook(PerfPatchManager.Method(typeof(SystemLoader), nameof(SystemLoader.PostUpdateProjectiles)), (VoidHook)OnPostUpdateProjectiles, order));
             created.Add(new Hook(PerfPatchManager.Method(typeof(SystemLoader), nameof(SystemLoader.PostUpdateItems)), (VoidHook)OnPostUpdateItems, order));
-            created.Add(new Hook(PerfPatchManager.Method(typeof(SystemLoader), nameof(SystemLoader.PostUpdateGores)), (VoidHook)OnPostUpdateGores, order));
+            if (goreDrawOk || goreBehindOk)
+            {
+                created.Add(new Hook(PerfPatchManager.Method(typeof(SystemLoader), nameof(SystemLoader.PostUpdateGores)), (VoidHook)OnPostUpdateGores, order));
+            }
 
             // Mid-tick / draw-time spawn notifications so newly spawned entities are immediately visible.
             MethodInfo? newDust = typeof(Dust).GetMethod(
@@ -145,41 +156,44 @@ internal static class ActiveEntityIndexPatch
                 created.Add(new Hook(newItem, (NewItemHook)OnNewItem, order));
             }
 
-            MethodInfo? newGore = typeof(Gore).GetMethod(
-                nameof(Gore.NewGore), AnyFlags, null,
-                new[] { typeof(IEntitySource), typeof(Vector2), typeof(Vector2), typeof(int), typeof(float) },
-                null);
-            if (newGore is not null)
+            if (goreDrawOk || goreBehindOk)
             {
-                created.Add(new Hook(newGore, (NewGoreHook)OnNewGore, order));
+                MethodInfo? newGore = typeof(Gore).GetMethod(
+                    nameof(Gore.NewGore), AnyFlags, null,
+                    new[] { typeof(IEntitySource), typeof(Vector2), typeof(Vector2), typeof(int), typeof(float) },
+                    null);
+                if (newGore is not null)
+                {
+                    created.Add(new Hook(newGore, (NewGoreHook)OnNewGore, order));
+                }
             }
 
-            MethodInfo? newRain = typeof(Rain).GetMethod("NewRain", AnyFlags, null, new[] { typeof(Vector2), typeof(Vector2) }, null);
-            if (newRain is not null)
+            if (rainDrawOk)
             {
-                created.Add(new Hook(newRain, (NewRainHook)OnNewRain, order));
+                MethodInfo? newRain = typeof(Rain).GetMethod("NewRain", AnyFlags, null, new[] { typeof(Vector2), typeof(Vector2) }, null);
+                if (newRain is not null)
+                {
+                    created.Add(new Hook(newRain, (NewRainHook)OnNewRain, order));
+                }
+
+                MethodInfo? newRainForced = typeof(Rain).GetMethod("NewRainForced", AnyFlags, null, new[] { typeof(Vector2), typeof(Vector2) }, null);
+                if (newRainForced is not null)
+                {
+                    created.Add(new Hook(newRainForced, (NewRainHook)OnNewRain, order));
+                }
             }
 
-            MethodInfo? newRainForced = typeof(Rain).GetMethod("NewRainForced", AnyFlags, null, new[] { typeof(Vector2), typeof(Vector2) }, null);
-            if (newRainForced is not null)
+            if (combatUpdateOk)
             {
-                created.Add(new Hook(newRainForced, (NewRainHook)OnNewRain, order));
+                MethodInfo? newCombatText = typeof(CombatText).GetMethod(
+                    nameof(CombatText.NewText), AnyFlags, null,
+                    new[] { typeof(Rectangle), typeof(Color), typeof(string), typeof(bool), typeof(bool) },
+                    null);
+                if (newCombatText is not null)
+                {
+                    created.Add(new Hook(newCombatText, (NewCombatTextHook)OnNewCombatText, order));
+                }
             }
-
-            MethodInfo? newCombatText = typeof(CombatText).GetMethod(
-                nameof(CombatText.NewText), AnyFlags, null,
-                new[] { typeof(Rectangle), typeof(Color), typeof(string), typeof(bool), typeof(bool) },
-                null);
-            if (newCombatText is not null)
-            {
-                created.Add(new Hook(newCombatText, (NewCombatTextHook)OnNewCombatText, order));
-            }
-
-            // Fast consumers: Gore draw loops, Rain draw+update loop, CombatText update loop.
-            bool goreDrawOk = TryPatchDrawGoreLoop(created, "DrawGore", order);
-            bool goreBehindOk = TryPatchDrawGoreLoop(created, "DrawGoreBehind", order);
-            bool rainDrawOk = TryHookDrawRain(created, order);
-            bool combatUpdateOk = TryHookUpdateCombatText(created, order);
 
             _active = true;
             created.Insert(0, new StateResetDisposable());

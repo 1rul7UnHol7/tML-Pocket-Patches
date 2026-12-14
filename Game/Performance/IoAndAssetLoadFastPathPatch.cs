@@ -121,6 +121,9 @@ internal static class IoAndAssetLoadFastPathPatch
     private static readonly long MaxTotalMmapBytes = IntPtr.Size >= 8 ? 2048L * 1024L * 1024L : 256L * 1024L * 1024L;
     private static long _totalMappedBytes;
     private static bool _mmapEnabled = true;
+    private static bool _lowRamMmapSkip;
+
+    internal static bool IsLowRamMmapMode => _lowRamMmapSkip;
 
     [DllImport("main", EntryPoint = "tml_madvise_dontneed")]
     private static extern int NativeMadviseDontNeed(nint addr, nuint length);
@@ -779,7 +782,7 @@ internal static class IoAndAssetLoadFastPathPatch
         toRelease?.ReleaseRef();
     }
 
-    private static void OnTmodCacheFiles(TmodCacheFilesOrig orig, TmodFile self, ISet<string>? skip)
+    private static unsafe void OnTmodCacheFiles(TmodCacheFilesOrig orig, TmodFile self, ISet<string>? skip)
     {
         if (!_mmapEnabled || self is null)
         {
@@ -804,32 +807,53 @@ internal static class IoAndAssetLoadFastPathPatch
 
         try
         {
-            // Keep cold binary media assets (>= 4 KiB) out of managed Entry.cachedBytes heap RAM;
-            // MmapEntryStream reads them zero-copy straight from the read-only mmap page cache.
-            baseFs.Seek(table[0].Offset, SeekOrigin.Begin);
-            long pendingSkip = 0;
+            long totalRam = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+            string? skipMediaEnv = Environment.GetEnvironmentVariable("TML_MMAP_SKIP_MEDIA");
+            bool skipColdMedia = string.Equals(skipMediaEnv, "1", StringComparison.Ordinal) ||
+                (!string.Equals(skipMediaEnv, "0", StringComparison.Ordinal) &&
+                 ((totalRam > 0 && totalRam <= 5120L * 1024L * 1024L) || IntPtr.Size < 8));
+            _lowRamMmapSkip = skipColdMedia;
+
+            // Copy cached small entries directly from the mmap view (zero Seek/ReadBytes syscalls).
+            // On high-RAM 64-bit devices keep <= 128 KiB textures/shaders/xnb in managed cachedBytes
+            // to match sequential baseline Phase Load speed and avoid random flash page faults.
+            long fileLen = backing.FileLength;
+            long endOffset = table[0].Offset;
             for (int i = 0; i < table.Length; i++)
             {
                 TmodFile.FileEntry entry = table[i];
                 int compLen = entry.CompressedLength;
-                bool skipMedia = compLen >= MinCacheSkipMediaBytes && IsColdMediaAssetName(entry.Name);
+                long entryEnd = (long)entry.Offset + compLen;
+                if (entryEnd > endOffset)
+                {
+                    endOffset = entryEnd;
+                }
+
+                bool skipMedia = compLen >= MinCacheSkipMediaBytes &&
+                    (skipColdMedia ? IsColdMediaAssetName(entry.Name) : IsAudioAssetName(entry.Name));
                 if (compLen > 131072 || skipMedia || (skip is not null && skip.Contains(entry.Name)))
                 {
-                    pendingSkip += compLen;
+                    continue;
+                }
+
+                if (compLen <= 0)
+                {
+                    EntryCachedBytesRef(entry) = Array.Empty<byte>();
+                }
+                else if (entry.Offset >= 0 && entryEnd <= fileLen)
+                {
+                    EntryCachedBytesRef(entry) = new ReadOnlySpan<byte>(backing.BasePtr + entry.Offset, compLen).ToArray();
                 }
                 else
                 {
-                    if (pendingSkip != 0)
-                    {
-                        baseFs.Seek(pendingSkip, SeekOrigin.Current);
-                        pendingSkip = 0;
-                    }
+                    baseFs.Seek(entry.Offset, SeekOrigin.Begin);
                     EntryCachedBytesRef(entry) = baseFs.ReadBytes(compLen);
                 }
             }
-            if (pendingSkip != 0)
+
+            if (endOffset >= 0 && endOffset <= fileLen)
             {
-                baseFs.Seek(pendingSkip, SeekOrigin.Current);
+                baseFs.Seek(endOffset, SeekOrigin.Begin);
             }
         }
         catch
@@ -840,6 +864,18 @@ internal static class IoAndAssetLoadFastPathPatch
         {
             backing.ReleaseRef();
         }
+    }
+
+    private static bool IsAudioAssetName(string? name)
+    {
+        if (string.IsNullOrEmpty(name))
+        {
+            return false;
+        }
+
+        return name.EndsWith(".ogg", StringComparison.OrdinalIgnoreCase) ||
+               name.EndsWith(".mp3", StringComparison.OrdinalIgnoreCase) ||
+               name.EndsWith(".wav", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsColdMediaAssetName(string? name)
@@ -860,16 +896,12 @@ internal static class IoAndAssetLoadFastPathPatch
 
     private static bool ShouldAdviseDontNeedOnDispose(TmodFile.FileEntry entry)
     {
-        if (entry.CompressedLength >= 131072)
+        if (IsAudioAssetName(entry.Name))
         {
             return true;
         }
 
-        string? name = entry.Name;
-        return !string.IsNullOrEmpty(name) &&
-               (name.EndsWith(".ogg", StringComparison.OrdinalIgnoreCase) ||
-                name.EndsWith(".mp3", StringComparison.OrdinalIgnoreCase) ||
-                name.EndsWith(".wav", StringComparison.OrdinalIgnoreCase));
+        return _lowRamMmapSkip && entry.CompressedLength >= 131072;
     }
 
     private static MmapTmodBacking? TryGetOrCreateMmap(TmodFile file, FileStream baseFs)
@@ -1237,8 +1269,6 @@ internal static class IoAndAssetLoadFastPathPatch
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 
-        ~MmapEntryStream() => Dispose(false);
-
         protected override void Dispose(bool disposing)
         {
             MmapTmodBacking? backing = Interlocked.Exchange(ref _backing, null);
@@ -1251,10 +1281,6 @@ internal static class IoAndAssetLoadFastPathPatch
                 backing.ReleaseRef();
             }
 
-            if (disposing)
-            {
-                GC.SuppressFinalize(this);
-            }
             base.Dispose(disposing);
         }
     }

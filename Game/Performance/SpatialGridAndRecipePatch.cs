@@ -289,7 +289,7 @@ internal static class SpatialGridAndRecipePatch
                 "Wave7.ProjectileDamageNpcSpatialGrid",
                 damageMethod,
                 TryApplyProjectileDamageSpatialGridIL,
-                skipIfExternalILHook: false,
+                skipIfExternalILHook: true,
                 config: null);
             if (res.Hook is null)
             {
