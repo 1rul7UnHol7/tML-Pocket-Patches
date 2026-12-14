@@ -219,7 +219,7 @@ public static class PerfPatchManager
         SyncGcTuning(config);
         OnGameThread(() =>
         {
-            InstallModLifecyclePatches(config);
+            InstallModLifecyclePatches(config, bridge);
             if (!HasStandalonePerformanceFixesMod())
             {
                 PerfFixes.AssetMemoryPatch.ApplyPostLoad(config);
@@ -408,7 +408,7 @@ public static class PerfPatchManager
         }
     }
 
-    private static void InstallModLifecyclePatches(PerfConfig config)
+    private static void InstallModLifecyclePatches(PerfConfig config, IAndroidBridge? bridge)
     {
         foreach (IDisposable hook in ParticleBudgetPatch.Install(config, () => AdpfPatch.EffectiveThermalPressure))
         {
@@ -528,7 +528,7 @@ public static class PerfPatchManager
             RegisterModHook(hook);
         }
 
-        foreach (IDisposable hook in ShaderWarmupPatch.Install(config))
+        foreach (IDisposable hook in ShaderWarmupPatch.Install(config, bridge))
         {
             RegisterModHook(hook);
         }

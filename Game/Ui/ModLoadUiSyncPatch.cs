@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using MobileLauncher.Bootstrap.Platform;
+using MobileLauncher.Patches.Performance;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.Localization;
@@ -78,6 +79,8 @@ internal static class ModLoadUiSyncPatch
 
     internal static bool IsSyncActive => _syncActive;
 
+    internal static string CleanDisplayText(string? raw) => CleanText(raw);
+
     public static void Install(List<IDisposable> hooks, IAndroidBridge bridge)
     {
         if (bridge is NullAndroidBridge)
@@ -147,6 +150,7 @@ internal static class ModLoadUiSyncPatch
     public static void Reset()
     {
         StopCancelListener();
+        ShaderWarmupPatch.CancelOrbitStage();
         _syncActive = false;
         _activeLoadMods = null;
         _cancelRequested = false;
@@ -352,7 +356,7 @@ internal static class ModLoadUiSyncPatch
 
     private static void OnUpdateAudioHook(UpdateAudioOrig orig, Main self)
     {
-        if (_muteMusicDuringLoad && (Main.showSplash || _syncActive || Main.menuMode == 10002))
+        if (_muteMusicDuringLoad && (Main.showSplash || _syncActive || Main.menuMode == 10002 || ShaderWarmupPatch.IsOrbitStageActive))
         {
             try
             {
@@ -471,6 +475,7 @@ internal static class ModLoadUiSyncPatch
         StopCancelListener();
         _bridge?.DrainLauncherActions();
         bool wasReload;
+        bool wasCancelling;
         lock (StateLock)
         {
             if (!_syncActive)
@@ -481,9 +486,19 @@ internal static class ModLoadUiSyncPatch
             Interlocked.Exchange(ref _cancelTriggered, 0);
             _firstBootCompleted = true;
             wasReload = _isReload;
+            wasCancelling = _cancelling;
         }
 
         var bridge = _bridge;
+        if (isError || wasCancelling)
+        {
+            ShaderWarmupPatch.CancelOrbitStage();
+        }
+        else if (bridge is not null && ShaderWarmupPatch.TryBeginOrbitStage(bridge, wasReload))
+        {
+            return;
+        }
+
         if (bridge is null)
             return;
 
@@ -525,6 +540,7 @@ internal static class ModLoadUiSyncPatch
                 active = true,
                 reload = _isReload,
                 stage = _stageIndex,
+                stageCount = 5,
                 stageFill = MathF.Round(Math.Clamp(_stageFill, 0f, 1f), 3),
                 stageLabel = _stageLabel,
                 modId = _modId,
@@ -558,18 +574,20 @@ internal static class ModLoadUiSyncPatch
         (int start, int end) = isReload
             ? stageBucket switch
             {
-                0 => (0, 18),
-                1 => (18, 54),
-                2 => (54, 72),
-                3 => (72, 88),
-                _ => (88, 99),
+                0 => (0, 16),
+                1 => (16, 50),
+                2 => (50, 68),
+                3 => (68, 82),
+                4 => (82, 90),
+                _ => (90, 99),
             }
             : stageBucket switch
             {
-                0 => (45, 55),
-                1 => (55, 74),
-                2 => (74, 84),
-                3 => (84, 93),
+                0 => (45, 54),
+                1 => (54, 72),
+                2 => (72, 81),
+                3 => (81, 88),
+                4 => (88, 93),
                 _ => (93, 99),
             };
         return start + (int)MathF.Round((end - start) * f);

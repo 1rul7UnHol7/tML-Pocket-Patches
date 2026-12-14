@@ -8,18 +8,19 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
+using MobileLauncher.Bootstrap.Compatibility;
+using MobileLauncher.Bootstrap.Platform;
+using MobileLauncher.Patches.Ui;
 using MonoMod.RuntimeDetour;
 using ReLogic.Content;
-using ReLogic.Graphics;
 using Terraria;
-using Terraria.GameContent;
 using Terraria.Graphics.Effects;
 using Terraria.Graphics.Shaders;
-using Terraria.Localization;
 using Terraria.ModLoader;
 
 namespace MobileLauncher.Patches.Performance;
@@ -37,7 +38,11 @@ internal static class ShaderWarmupPatch
     private delegate void DoDrawOrig(Main main, GameTime gameTime);
     private delegate void DoDrawHook(DoDrawOrig orig, Main main, GameTime gameTime);
 
-    private const int FrameBudgetMs = 16;
+    private const int OrbitFrameBudgetMs = 45;
+    private const int BackgroundFrameBudgetMs = 12;
+    private const long OrbitEmitIntervalMs = 80;
+    private const int ShaderStageIndex = 5;
+    private const int ShaderStageCount = 6;
     private const int MaxTotalElapsedMs = 20000;
     private const int MaxEffectsToWarm = 768;
     private const int MaxPassesToWarm = 3000;
@@ -54,8 +59,8 @@ internal static class ShaderWarmupPatch
         PrimitiveTrail = 2,
     }
 
-    private readonly record struct WarmupItem(Effect Effect, WarmupFlags Flags);
-    private readonly record struct LazyShaderRequest(AssetRepository Repo, Asset<Effect> Asset, WarmupFlags Flags);
+    private readonly record struct WarmupItem(Effect Effect, WarmupFlags Flags, string ModId, string ModName, string ShaderName);
+    private readonly record struct LazyShaderRequest(AssetRepository Repo, Asset<Effect> Asset, WarmupFlags Flags, string ModId, string ModName, string ShaderName);
 
     private static readonly VertexPositionColorTexture[] WarmupTriangle =
     {
@@ -88,12 +93,23 @@ internal static class ShaderWarmupPatch
     private static int _skippedPasses;
     private static int _warmupFrames;
     private static long _totalWarmupMs;
-    private static int _lastLabelCompleted = -1;
-    private static int _lastLabelTotal = -1;
-    private static string _cachedProgressLabel = string.Empty;
+    private static IAndroidBridge? _bridge;
+    private static volatile bool _orbitStageArmed;
+    private static volatile bool _orbitStageActive;
+    private static volatile bool _skipRequested;
+    private static bool _orbitIsReload;
+    private static int _orbitHighestPercent;
+    private static long _lastOrbitEmitTicks;
+    private static string _activeModId = string.Empty;
+    private static string _activeModName = "Terraria";
+    private static string _activeShaderName = string.Empty;
+    private static string _activePhaseLabel = "Preparing Shaders";
+    private static CancellationTokenSource? _skipListenerCts;
     private static CancellationTokenSource? _jitWarmupCts;
 
-    public static IReadOnlyList<IDisposable> Install(PerfConfig config)
+    internal static bool IsOrbitStageActive => _orbitStageActive;
+
+    public static IReadOnlyList<IDisposable> Install(PerfConfig config, IAndroidBridge? bridge = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ResetState();
@@ -125,10 +141,17 @@ internal static class ShaderWarmupPatch
 
         try
         {
+            _bridge = bridge;
             _pendingStampPath = stampPath;
             _pendingStampValue = stampValue;
             _collected = false;
             _done = false;
+
+            if (bridge is not null && bridge is not NullAndroidBridge && ModLoadUiSyncPatch.IsSyncActive)
+            {
+                _orbitStageArmed = true;
+                FirstFrameSignal.SetStartupHold(true);
+            }
 
             var order = new DetourConfig("app.com.tmlpocket.perf.shaderwarmup", priority: 910);
             created.Add(new StateResetDisposable());
@@ -152,6 +175,49 @@ internal static class ShaderWarmupPatch
         return created;
     }
 
+    internal static bool TryBeginOrbitStage(IAndroidBridge bridge, bool isReload)
+    {
+        if (_done || !_orbitStageArmed || bridge is NullAndroidBridge)
+        {
+            CancelOrbitStage();
+            return false;
+        }
+
+        _bridge = bridge;
+        _orbitIsReload = isReload;
+        _orbitStageActive = true;
+        _skipRequested = false;
+        _lastOrbitEmitTicks = 0;
+        _orbitHighestPercent = ModLoadUiSyncPatch.ComputeWeightedPercent(ShaderStageIndex, 0f, isReload);
+        _activeModId = string.Empty;
+        _activeModName = "Terraria";
+        _activeShaderName = string.Empty;
+        _activePhaseLabel = "Preparing Shaders";
+
+        bridge.DrainLauncherActions();
+        StartSkipListener(bridge);
+        EmitOrbitProgress(force: true);
+        return true;
+    }
+
+    internal static void CancelOrbitStage()
+    {
+        StopSkipListener();
+        _orbitStageArmed = false;
+        _orbitStageActive = false;
+        _skipRequested = false;
+        FirstFrameSignal.SetStartupHold(false);
+    }
+
+    private static void SkipOrbitStage()
+    {
+        bool wasReload = _orbitIsReload;
+        IAndroidBridge? bridge = _bridge;
+        CancelOrbitStage();
+        EmitOrbitFinished(bridge, wasReload);
+        Console.WriteLine("[MobilePerfShaderWarmup] Orbit stage skipped by user; continuing silently in background.");
+    }
+
     private static void OnMainDoDraw(DoDrawOrig orig, Main main, GameTime gameTime)
     {
         if (!_done)
@@ -160,15 +226,25 @@ internal static class ShaderWarmupPatch
         }
 
         orig(main, gameTime);
-
-        if (!_done && Main.gameMenu && !Main.showSplash && _totalQueued > 0)
-        {
-            DrawWarmupProgressOverlay();
-        }
     }
 
     private static void StepWarmup()
     {
+        if (_orbitStageArmed && !_orbitStageActive)
+        {
+            if (ModLoadUiSyncPatch.IsSyncActive)
+            {
+                return;
+            }
+            CancelOrbitStage();
+        }
+
+        if (_orbitStageActive && _skipRequested)
+        {
+            SkipOrbitStage();
+            return;
+        }
+
         // Never delay gameplay once the player leaves the title menu.
         if (!Main.gameMenu)
         {
@@ -194,17 +270,44 @@ internal static class ShaderWarmupPatch
                 FinishWarmup(writeStamp: true, reason: "no-effects");
                 return;
             }
+
+            if (_orbitStageActive)
+            {
+                if (PendingLazyLoads.Count > 0)
+                {
+                    LazyShaderRequest first = PendingLazyLoads.Peek();
+                    _activeModId = first.ModId;
+                    _activeModName = first.ModName;
+                    _activeShaderName = first.ShaderName;
+                    _activePhaseLabel = "Loading Shaders";
+                }
+                else if (PendingEffects.Count > 0)
+                {
+                    WarmupItem first = PendingEffects.Peek();
+                    _activeModId = first.ModId;
+                    _activeModName = first.ModName;
+                    _activeShaderName = first.ShaderName;
+                    _activePhaseLabel = "Compiling Shaders";
+                }
+                EmitOrbitProgress(force: true);
+            }
         }
 
+        int frameBudgetMs = _orbitStageActive ? OrbitFrameBudgetMs : BackgroundFrameBudgetMs;
         var sw = Stopwatch.StartNew();
         _warmupFrames++;
 
         // Time-slice lazy mod Asset<Effect> loads before compiling pipelines so cold boot never hits ANR.
         while (PendingLazyLoads.Count > 0 &&
-               sw.ElapsedMilliseconds < FrameBudgetMs / 2 &&
+               !(_orbitStageActive && _skipRequested) &&
+               sw.ElapsedMilliseconds < frameBudgetMs / 2 &&
                _totalWarmupMs + sw.ElapsedMilliseconds < MaxTotalElapsedMs)
         {
             LazyShaderRequest req = PendingLazyLoads.Dequeue();
+            _activeModId = req.ModId;
+            _activeModName = req.ModName;
+            _activeShaderName = req.ShaderName;
+            _activePhaseLabel = "Loading Shaders";
             try
             {
                 Asset<Effect> loaded = req.Asset.IsLoaded
@@ -214,7 +317,7 @@ internal static class ShaderWarmupPatch
                         : req.Asset);
                 if (loaded.IsLoaded && loaded.Value is Effect fx && !fx.IsDisposed && SeenEffects.Add(fx))
                 {
-                    PendingEffects.Enqueue(new WarmupItem(fx, req.Flags));
+                    PendingEffects.Enqueue(new WarmupItem(fx, req.Flags, req.ModId, req.ModName, req.ShaderName));
                     _lazyLoadedCount++;
                 }
                 else
@@ -259,7 +362,8 @@ internal static class ShaderWarmupPatch
 
             while (PendingEffects.Count > 0)
             {
-                if (sw.ElapsedMilliseconds >= FrameBudgetMs ||
+                if ((_orbitStageActive && _skipRequested) ||
+                    sw.ElapsedMilliseconds >= frameBudgetMs ||
                     _warmedPasses >= MaxPassesToWarm ||
                     _totalWarmupMs + sw.ElapsedMilliseconds >= MaxTotalElapsedMs)
                 {
@@ -268,6 +372,10 @@ internal static class ShaderWarmupPatch
 
                 WarmupItem item = PendingEffects.Dequeue();
                 _completedQueued++;
+                _activeModId = item.ModId;
+                _activeModName = item.ModName;
+                _activeShaderName = item.ShaderName;
+                _activePhaseLabel = "Compiling Shaders";
                 Effect effect = item.Effect;
                 if (effect.IsDisposed)
                 {
@@ -331,12 +439,24 @@ internal static class ShaderWarmupPatch
 
         _totalWarmupMs += sw.ElapsedMilliseconds;
 
+        if (_orbitStageActive && _skipRequested)
+        {
+            SkipOrbitStage();
+            return;
+        }
+
         bool queueDrained = PendingEffects.Count == 0 && PendingLazyLoads.Count == 0;
         if (queueDrained ||
             _warmedPasses >= MaxPassesToWarm ||
             _totalWarmupMs >= MaxTotalElapsedMs)
         {
             FinishWarmup(writeStamp: true, reason: queueDrained ? "complete" : "budget-cap");
+            return;
+        }
+
+        if (_orbitStageActive)
+        {
+            EmitOrbitProgress(force: false);
         }
     }
 
@@ -408,71 +528,134 @@ internal static class ShaderWarmupPatch
         return anyWarmed;
     }
 
-    private static void DrawWarmupProgressOverlay()
+    private static void StartSkipListener(IAndroidBridge bridge)
     {
+        StopSkipListener();
+        var cts = new CancellationTokenSource();
+        _skipListenerCts = cts;
+        CancellationToken token = cts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    AndroidLauncherAction action = await bridge.WaitForLauncherActionAsync(token).ConfigureAwait(false);
+                    if (action == AndroidLauncherAction.Cancel)
+                    {
+                        bridge.DrainLauncherActions();
+                        _skipRequested = true;
+                        break;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected when Stage 6 completes or resets.
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[MobilePerfShaderWarmup] Skip listener stopped: {ex.Message}");
+            }
+        }, CancellationToken.None);
+    }
+
+    private static void StopSkipListener()
+    {
+        CancellationTokenSource? existing = Interlocked.Exchange(ref _skipListenerCts, null);
+        if (existing is null)
+        {
+            return;
+        }
+        try { existing.Cancel(); } catch { }
+        try { existing.Dispose(); } catch { }
+    }
+
+    private static void EmitOrbitProgress(bool force)
+    {
+        IAndroidBridge? bridge = _bridge;
+        if (!_orbitStageActive || bridge is null)
+        {
+            return;
+        }
+
+        long now = Stopwatch.GetTimestamp();
+        if (!force && _lastOrbitEmitTicks != 0 &&
+            (now - _lastOrbitEmitTicks) * 1000L / Stopwatch.Frequency < OrbitEmitIntervalMs)
+        {
+            return;
+        }
+        _lastOrbitEmitTicks = now;
+
+        int total = Math.Max(0, _totalQueued);
+        int done = total > 0 ? Math.Clamp(_completedQueued, 0, total) : 0;
+        float fill = total > 0 ? Math.Clamp((float)done / total, 0.04f, 1f) : 0.04f;
+        int rawPercent = ModLoadUiSyncPatch.ComputeWeightedPercent(ShaderStageIndex, fill, _orbitIsReload);
+        _orbitHighestPercent = Math.Max(_orbitHighestPercent, rawPercent);
+        int percent = Math.Clamp(_orbitHighestPercent, 0, 99);
+
+        string sub = !string.IsNullOrEmpty(_activeShaderName)
+            ? (_warmedPasses > 0 ? $"{_activeShaderName} · {_warmedPasses} PSOs" : _activeShaderName)
+            : (_warmedPasses > 0 ? $"{_warmedPasses} PSOs" : string.Empty);
+
         try
         {
-            SpriteBatch? sb = Main.spriteBatch;
-            DynamicSpriteFont? font = FontAssets.MouseText?.Value;
-            Texture2D? pixel = TextureAssets.MagicPixel?.Value;
-            if (sb is null || font is null || pixel is null || Main.screenWidth <= 0 || Main.screenHeight <= 0)
+            string payload = JsonSerializer.Serialize(new
             {
-                return;
-            }
-
-            int total = Math.Max(1, _totalQueued);
-            int done = Math.Clamp(_completedQueued, 0, total);
-            if (done != _lastLabelCompleted || total != _lastLabelTotal)
-            {
-                _lastLabelCompleted = done;
-                _lastLabelTotal = total;
-                int pct = (int)MathF.Round((done * 100f) / total);
-                bool zh = Language.ActiveCulture?.Name?.StartsWith("zh", StringComparison.OrdinalIgnoreCase) == true;
-                _cachedProgressLabel = zh
-                    ? $"预编译着色器 {done}/{total} ({pct}%)"
-                    : $"Compiling shaders {done}/{total} ({pct}%)";
-            }
-
-            float scale = Math.Clamp(Main.screenHeight / 720f, 0.72f, 1.2f);
-            Vector2 textSize = font.MeasureString(_cachedProgressLabel) * scale;
-            int padX = (int)(12f * scale);
-            int padY = (int)(8f * scale);
-            int barH = Math.Max(3, (int)(3f * scale));
-            int boxW = (int)MathF.Ceiling(textSize.X) + padX * 2;
-            int boxH = (int)MathF.Ceiling(textSize.Y) + padY * 2 + barH + 4;
-            int margin = (int)(16f * scale);
-            int x = Main.screenWidth - boxW - margin;
-            int y = Main.screenHeight - boxH - margin;
-            float fillRatio = Math.Clamp((float)done / total, 0f, 1f);
-            int barW = boxW - padX * 2;
-            int fillW = (int)MathF.Round(barW * fillRatio);
-
-            sb.Begin(
-                SpriteSortMode.Deferred,
-                BlendState.AlphaBlend,
-                SamplerState.PointClamp,
-                DepthStencilState.None,
-                RasterizerState.CullNone,
-                null,
-                Matrix.Identity);
-            sb.Draw(pixel, new Rectangle(x, y, boxW, boxH), new Color(12, 16, 26, 200));
-            sb.DrawString(font, _cachedProgressLabel, new Vector2(x + padX, y + padY), new Color(235, 242, 255), 0f, Vector2.Zero, scale, SpriteEffects.None, 0f);
-            sb.Draw(pixel, new Rectangle(x + padX, y + boxH - padY - barH + 2, barW, barH), new Color(255, 255, 255, 48));
-            if (fillW > 0)
-            {
-                sb.Draw(pixel, new Rectangle(x + padX, y + boxH - padY - barH + 2, fillW, barH), new Color(96, 213, 255, 235));
-            }
-            sb.End();
+                active = true,
+                reload = _orbitIsReload,
+                stage = ShaderStageIndex,
+                stageCount = ShaderStageCount,
+                stageFill = MathF.Round(fill, 3),
+                stageLabel = _activePhaseLabel,
+                modId = _activeModId,
+                modName = _activeModName,
+                modVersion = string.Empty,
+                index = done,
+                total,
+                sub,
+                cancelling = false,
+            });
+            bridge.SetStartupStatus(ModLoadUiSyncPatch.ModLoadStatusTitle, payload, percent);
         }
         catch
         {
-            // Non-critical progress indicator; never interfere with title menu rendering.
+            // Orbit UI sync is best-effort.
+        }
+    }
+
+    private static void EmitOrbitFinished(IAndroidBridge? bridge, bool wasReload)
+    {
+        if (bridge is null)
+        {
+            return;
+        }
+
+        try
+        {
+            string payload = JsonSerializer.Serialize(new
+            {
+                active = false,
+                reload = wasReload,
+                error = false,
+            });
+            bridge.SetStartupStatus(ModLoadUiSyncPatch.ModLoadStatusTitle, payload, 100);
+        }
+        catch
+        {
+            // Best-effort finish notification.
         }
     }
 
     private static void FinishWarmup(bool writeStamp, string reason)
     {
+        bool wasOrbit = _orbitStageActive;
+        bool wasReload = _orbitIsReload;
+        IAndroidBridge? bridge = _bridge;
+
         _done = true;
+        CancelOrbitStage();
         PendingEffects.Clear();
         PendingLazyLoads.Clear();
         SeenEffects.Clear();
@@ -493,6 +676,11 @@ internal static class ShaderWarmupPatch
             {
                 // Best-effort stamp write.
             }
+        }
+
+        if (wasOrbit)
+        {
+            EmitOrbitFinished(bridge, wasReload);
         }
 
         Console.WriteLine(
@@ -540,6 +728,63 @@ internal static class ShaderWarmupPatch
         return flags;
     }
 
+    private static string FormatShaderName(string? raw, string fallback = "")
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return fallback;
+        }
+
+        string trimmed = raw.Trim();
+        int slash = Math.Max(trimmed.LastIndexOf('/'), trimmed.LastIndexOf('\\'));
+        if (slash >= 0 && slash + 1 < trimmed.Length)
+        {
+            trimmed = trimmed[(slash + 1)..];
+        }
+        int colon = trimmed.LastIndexOf(':');
+        if (colon >= 0 && colon + 1 < trimmed.Length)
+        {
+            trimmed = trimmed[(colon + 1)..];
+        }
+        if (trimmed.EndsWith(".xnb", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.EndsWith(".fxc", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed[..^4];
+        }
+
+        trimmed = ModLoadUiSyncPatch.CleanDisplayText(trimmed);
+        if (trimmed.Length > 36)
+        {
+            trimmed = trimmed[..35] + "…";
+        }
+        return string.IsNullOrEmpty(trimmed) ? fallback : trimmed;
+    }
+
+    private static (string ModId, string ModName) ResolveModMetadata(string? key, string fallbackModId, string fallbackModName)
+    {
+        if (!string.IsNullOrEmpty(key))
+        {
+            int sep = key.IndexOfAny(new[] { ':', '.' });
+            if (sep > 0)
+            {
+                string candidate = key[..sep];
+                try
+                {
+                    if (ModLoader.TryGetMod(candidate, out Mod? resolved) && resolved is not null)
+                    {
+                        string display = ModLoadUiSyncPatch.CleanDisplayText(
+                            string.IsNullOrWhiteSpace(resolved.DisplayName) ? resolved.Name : resolved.DisplayName);
+                        return (resolved.Name, string.IsNullOrEmpty(display) ? resolved.Name : display);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+        return (fallbackModId, fallbackModName);
+    }
+
     private static void CollectEffects()
     {
         SeenEffects.Clear();
@@ -547,7 +792,7 @@ internal static class ShaderWarmupPatch
         PendingLazyLoads.Clear();
         var seenLazy = new HashSet<Asset<Effect>>(ReferenceEqualityComparer.Instance);
 
-        void TryAdd(Effect? effect, WarmupFlags flags = WarmupFlags.Standard)
+        void TryAdd(Effect? effect, WarmupFlags flags = WarmupFlags.Standard, string modId = "", string modName = "Terraria", string? shaderName = null)
         {
             if (effect == null || effect.IsDisposed || SeenEffects.Count + PendingLazyLoads.Count >= MaxEffectsToWarm)
             {
@@ -556,23 +801,25 @@ internal static class ShaderWarmupPatch
 
             if (SeenEffects.Add(effect))
             {
-                PendingEffects.Enqueue(new WarmupItem(effect, ClassifyShaderName(effect.Name, flags)));
+                string resolvedName = FormatShaderName(shaderName ?? effect.Name);
+                PendingEffects.Enqueue(new WarmupItem(effect, ClassifyShaderName(shaderName ?? effect.Name, flags), modId, modName, resolvedName));
             }
         }
 
         // 1. Core vanilla shaders on Main
-        TryAdd(ReadEffectMember(typeof(Main), "pixelShader"), WarmupFlags.Standard);
-        TryAdd(ReadEffectMember(typeof(Main), "tileShader"), WarmupFlags.Standard);
-        TryAdd(ReadEffectMember(typeof(Main), "screenShader"), WarmupFlags.ScreenFilter);
+        TryAdd(ReadEffectMember(typeof(Main), "pixelShader"), WarmupFlags.Standard, "", "Terraria", "PixelShader");
+        TryAdd(ReadEffectMember(typeof(Main), "tileShader"), WarmupFlags.Standard, "", "Terraria", "TileShader");
+        TryAdd(ReadEffectMember(typeof(Main), "screenShader"), WarmupFlags.ScreenFilter, "", "Terraria", "ScreenShader");
 
         // 2. GameShaders (Armor, Hair, Misc)
-        CollectShaderSet(GameShaders.Armor, e => TryAdd(e, WarmupFlags.Standard));
-        CollectShaderSet(GameShaders.Hair, e => TryAdd(e, WarmupFlags.Standard));
+        CollectShaderSet(GameShaders.Armor, e => TryAdd(e, WarmupFlags.Standard, "", "Terraria", e?.Name ?? "ArmorShader"));
+        CollectShaderSet(GameShaders.Hair, e => TryAdd(e, WarmupFlags.Standard, "", "Terraria", e?.Name ?? "HairShader"));
         if (GameShaders.Misc != null)
         {
             foreach (KeyValuePair<string, MiscShaderData> kv in GameShaders.Misc)
             {
-                TryAdd(SafeGetShader(kv.Value), ClassifyShaderName(kv.Key, WarmupFlags.PrimitiveTrail));
+                var (modId, modName) = ResolveModMetadata(kv.Key, "", "Terraria");
+                TryAdd(SafeGetShader(kv.Value), ClassifyShaderName(kv.Key, WarmupFlags.PrimitiveTrail), modId, modName, kv.Key);
             }
         }
 
@@ -586,7 +833,9 @@ internal static class ShaderWarmupPatch
                 {
                     if (entry.Value is Filter filter)
                     {
-                        TryAdd(SafeGetShader(filter.GetShader()), ClassifyShaderName(entry.Key as string, WarmupFlags.ScreenFilter));
+                        string? key = entry.Key as string;
+                        var (modId, modName) = ResolveModMetadata(key, "", "Terraria");
+                        TryAdd(SafeGetShader(filter.GetShader()), ClassifyShaderName(key, WarmupFlags.ScreenFilter), modId, modName, key);
                     }
                 }
             }
@@ -601,6 +850,8 @@ internal static class ShaderWarmupPatch
         {
             if (ModLoader.TryGetMod("Luminance", out Mod? lumMod) && lumMod?.Code is not null)
             {
+                string lumDisplay = ModLoadUiSyncPatch.CleanDisplayText(
+                    string.IsNullOrWhiteSpace(lumMod.DisplayName) ? lumMod.Name : lumMod.DisplayName);
                 Type? shaderMgr = lumMod.Code.GetType("Luminance.Core.Graphics.ShaderManager");
                 object? shadersObj =
                     shaderMgr?.GetField("Shaders", AnyFlags)?.GetValue(null) ??
@@ -621,16 +872,18 @@ internal static class ShaderWarmupPatch
                             continue;
                         }
 
-                        WarmupFlags lumFlags = ClassifyShaderName(kv.Key as string, WarmupFlags.PrimitiveTrail);
+                        string? key = kv.Key as string;
+                        var (modId, modName) = ResolveModMetadata(key, lumMod.Name, string.IsNullOrEmpty(lumDisplay) ? lumMod.Name : lumDisplay);
+                        WarmupFlags lumFlags = ClassifyShaderName(key, WarmupFlags.PrimitiveTrail);
                         shaderProp ??= managedShader.GetType().GetProperty("Shader", AnyFlags);
                         object? assetObj = shaderProp?.GetValue(managedShader);
                         if (assetObj is Asset<Effect> { IsLoaded: true } lumAsset)
                         {
-                            TryAdd(lumAsset.Value, lumFlags);
+                            TryAdd(lumAsset.Value, lumFlags, modId, modName, key ?? lumAsset.Name);
                         }
                         else if (assetObj is Effect directEffect)
                         {
-                            TryAdd(directEffect, lumFlags);
+                            TryAdd(directEffect, lumFlags, modId, modName, key ?? directEffect.Name);
                         }
                     }
                 }
@@ -660,6 +913,14 @@ internal static class ShaderWarmupPatch
                         continue;
                     }
 
+                    string modId = mod.Name ?? string.Empty;
+                    string modDisplay = ModLoadUiSyncPatch.CleanDisplayText(
+                        string.IsNullOrWhiteSpace(mod.DisplayName) ? modId : mod.DisplayName);
+                    if (string.IsNullOrEmpty(modDisplay))
+                    {
+                        modDisplay = string.IsNullOrEmpty(modId) ? "Terraria" : modId;
+                    }
+
                     if (assetsField.GetValue(repo) is IDictionary assetDict)
                     {
                         foreach (object? entry in assetDict.Values)
@@ -672,16 +933,17 @@ internal static class ShaderWarmupPatch
                             if (entry is Asset<Effect> effectAsset)
                             {
                                 WarmupFlags assetFlags = ClassifyShaderName(effectAsset.Name, WarmupFlags.Standard);
+                                string shaderName = FormatShaderName(effectAsset.Name);
                                 if (effectAsset.IsLoaded)
                                 {
-                                    TryAdd(effectAsset.Value, assetFlags);
+                                    TryAdd(effectAsset.Value, assetFlags, modId, modDisplay, shaderName);
                                 }
                                 else if (PendingLazyLoads.Count < MaxLazyShaderLoads &&
                                          !effectAsset.IsDisposed &&
                                          !string.IsNullOrEmpty(effectAsset.Name) &&
                                          seenLazy.Add(effectAsset))
                                 {
-                                    PendingLazyLoads.Enqueue(new LazyShaderRequest(repo, effectAsset, assetFlags));
+                                    PendingLazyLoads.Enqueue(new LazyShaderRequest(repo, effectAsset, assetFlags, modId, modDisplay, shaderName));
                                 }
                             }
                         }
@@ -1008,6 +1270,8 @@ internal static class ShaderWarmupPatch
     {
         CancellationTokenSource? cts = Interlocked.Exchange(ref _jitWarmupCts, null);
         try { cts?.Cancel(); cts?.Dispose(); } catch { }
+        CancelOrbitStage();
+        _bridge = null;
         _done = true;
         _collected = false;
         _pendingStampPath = null;
@@ -1020,9 +1284,13 @@ internal static class ShaderWarmupPatch
         _skippedPasses = 0;
         _warmupFrames = 0;
         _totalWarmupMs = 0;
-        _lastLabelCompleted = -1;
-        _lastLabelTotal = -1;
-        _cachedProgressLabel = string.Empty;
+        _orbitIsReload = false;
+        _orbitHighestPercent = 0;
+        _lastOrbitEmitTicks = 0;
+        _activeModId = string.Empty;
+        _activeModName = "Terraria";
+        _activeShaderName = string.Empty;
+        _activePhaseLabel = "Preparing Shaders";
         PendingEffects.Clear();
         PendingLazyLoads.Clear();
         SeenEffects.Clear();
