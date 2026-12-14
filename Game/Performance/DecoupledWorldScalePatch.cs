@@ -85,26 +85,8 @@ internal static class DecoupledWorldScalePatch
     private static bool _checkInfernumEndCapture;
     private static bool _checkNoxusBossEndCapture;
     private static bool _hasUnknownEndCaptureHook;
-    private static int _fastPathFrames;
-    private static int _nativePathFrames;
-    private static int _pathChangeLogs;
-    private static string _lastEndCapturePath = "none";
-    private static string _lastNativeReason = "none";
-    private static string _unknownEndCaptureSource = string.Empty;
 
     internal static float ActiveWorldScale => _activeScale;
-
-    /// <summary>Which composite path the last EndCapture used: "fast-blit", "native-filter" or "none".</summary>
-    internal static string LastEndCapturePath => _lastEndCapturePath;
-
-    /// <summary>Why the last native-filter composite was required.</summary>
-    internal static string LastNativeReason => _lastNativeReason;
-
-    /// <summary>Frames composited straight from the world target onto the backbuffer.</summary>
-    internal static int FastPathFrames => _fastPathFrames;
-
-    /// <summary>Frames that needed the native-sized intermediate (filters / mod EndCapture hooks).</summary>
-    internal static int NativePathFrames => _nativePathFrames;
 
     internal static int Initialize()
     {
@@ -476,16 +458,9 @@ internal static class DecoupledWorldScalePatch
 
         SamplerState sampler = _crispFilter ? SamplerState.PointClamp : SamplerState.LinearClamp;
         bool needNativeFilterPipeline = NeedsNativeEndCapturePipeline(self);
-        if (!needNativeFilterPipeline)
-        {
-            _lastNativeReason = "none";
-        }
 
         if (needNativeFilterPipeline && screenTarget1 is not null && !screenTarget1.IsDisposed)
         {
-            _nativePathFrames++;
-            LogEndCapturePath("native-filter");
-
             // Upscale the scaled world into native-sized screenTarget1 first so every vanilla filter,
             // Luminance screen modifier (black holes/rifts/cutscenes), mod EndCapture shader,
             // OnPostDraw overlay, and Gravity Potion flip operates at exact native coordinates.
@@ -514,8 +489,6 @@ internal static class DecoupledWorldScalePatch
 
         // Fast path (no active screen filters / mod EndCapture hooks): upscale directly onto
         // the crisp native BackBuffer (or caller's finalTexture) in a single fullscreen pass.
-        _fastPathFrames++;
-        LogEndCapturePath("fast-blit");
         _filterCaptureThisFrameField?.SetValue(self, false);
         device.SetRenderTarget(finalTexture);
         device.Clear(clearColor);
@@ -529,26 +502,6 @@ internal static class DecoupledWorldScalePatch
             RasterizerState.CullNone);
         Main.spriteBatch.Draw(_worldTarget1, new Rectangle(0, 0, destW, destH), Color.White);
         Main.spriteBatch.End();
-    }
-
-    private static void LogEndCapturePath(string path)
-    {
-        if (_lastEndCapturePath == path)
-        {
-            return;
-        }
-
-        _lastEndCapturePath = path;
-        // Path switches are rare (a filter starts/stops). Cap the log so a per-frame toggle
-        // between paths cannot flood the log.
-        if (_pathChangeLogs >= 8)
-        {
-            return;
-        }
-
-        _pathChangeLogs++;
-        Console.WriteLine(
-            $"[MobilePerfWorldScale] EndCapture composite path={path} reason={_lastNativeReason} (fast={_fastPathFrames} native={_nativePathFrames}).");
     }
 
     private static bool NeedsNativeEndCapturePipeline(FilterManager self)
@@ -566,9 +519,6 @@ internal static class DecoupledWorldScalePatch
                 if (info.HasExternalILHooks)
                 {
                     _hasUnknownEndCaptureHook = true;
-                    _unknownEndCaptureSource = info.ExternalILHookSources.Count > 0
-                        ? info.ExternalILHookSources[0]
-                        : "ILHook";
                 }
                 else if (info.HasExternalDetours)
                 {
@@ -592,7 +542,6 @@ internal static class DecoupledWorldScalePatch
                         else
                         {
                             _hasUnknownEndCaptureHook = true;
-                            _unknownEndCaptureSource = src;
                             break;
                         }
                     }
@@ -602,39 +551,31 @@ internal static class DecoupledWorldScalePatch
 
         if (_hasUnknownEndCaptureHook)
         {
-            _lastNativeReason = _unknownEndCaptureSource.Length > 0
-                ? $"unknown-hook:{_unknownEndCaptureSource}"
-                : "unknown-hook";
             return true;
         }
 
         if (_checkLuminanceModifiers && LuminancePerfPatch.HasActiveScreenModifiers())
         {
-            _lastNativeReason = $"luminance:{LuminancePerfPatch.LastScreenModifierDetail}";
             return true;
         }
 
         if (_checkInfernumEndCapture && InfernumPerfPatch.HasActiveEndCaptureEffects())
         {
-            _lastNativeReason = "infernum-effects";
             return true;
         }
 
         if (_checkNoxusBossEndCapture && NoxusBossPerfPatch.HasActiveEndCaptureEffects())
         {
-            _lastNativeReason = "noxusboss-effects";
             return true;
         }
 
         if (self.HasActiveFilter())
         {
-            _lastNativeReason = "active-filter";
             return true;
         }
 
         if (_filterOnPostDrawField?.GetValue(self) is not null)
         {
-            _lastNativeReason = "onpostdraw";
             return true;
         }
 
@@ -642,13 +583,11 @@ internal static class DecoupledWorldScalePatch
         int myPlayer = Main.myPlayer;
         if (players is not null && (uint)myPlayer < (uint)players.Length && players[myPlayer]?.gravDir == -1f)
         {
-            _lastNativeReason = "gravity-flip";
             return true;
         }
 
         if (Main.GameViewMatrix is not null && Main.GameViewMatrix.Effects != SpriteEffects.None)
         {
-            _lastNativeReason = "view-matrix";
             return true;
         }
 
