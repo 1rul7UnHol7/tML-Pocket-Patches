@@ -5,8 +5,11 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using MonoMod.RuntimeDetour;
@@ -32,9 +35,10 @@ internal static class ShaderWarmupPatch
     private delegate void DoDrawHook(DoDrawOrig orig, Main main, GameTime gameTime);
 
     private const int FrameBudgetMs = 16;
-    private const int MaxTotalElapsedMs = 6000;
-    private const int MaxEffectsToWarm = 140;
-    private const int MaxPassesToWarm = 280;
+    private const int MaxTotalElapsedMs = 5000;
+    private const int MaxEffectsToWarm = 512;
+    private const int MaxPassesToWarm = 1000;
+    private const int MaxJitPrePromoteMethods = 800;
     private const BindingFlags AnyFlags =
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
@@ -57,6 +61,7 @@ internal static class ShaderWarmupPatch
     private static int _skippedPasses;
     private static int _warmupFrames;
     private static long _totalWarmupMs;
+    private static CancellationTokenSource? _jitWarmupCts;
 
     public static IReadOnlyList<IDisposable> Install(PerfConfig config)
     {
@@ -79,9 +84,12 @@ internal static class ShaderWarmupPatch
 
         string stampPath = ResolveStampPath();
         string stampValue = ComputeEnvironmentStamp();
-        if (StampMatches(stampPath, stampValue))
+        bool shaderCacheHit = StampMatches(stampPath, stampValue);
+        StartIdleCombatJitPrePromotion();
+        if (shaderCacheHit)
         {
-            Console.WriteLine($"[MobilePerfShaderWarmup] Cache hit ({stampValue[..12]}); skipped.");
+            Console.WriteLine($"[MobilePerfShaderWarmup] Cache hit ({stampValue[..12]}); shader warmup skipped.");
+            created.Add(new StateResetDisposable());
             return created;
         }
 
@@ -129,7 +137,8 @@ internal static class ShaderWarmupPatch
         // Never delay gameplay once the player leaves the title menu.
         if (!Main.gameMenu)
         {
-            FinishWarmup(writeStamp: _warmedPasses > 0, reason: "entered-world");
+            // Only write the stamp if the queue actually finished; entering a world early should resume warming next launch.
+            FinishWarmup(writeStamp: PendingEffects.Count == 0 && _warmedPasses > 0, reason: "entered-world");
             return;
         }
 
@@ -180,6 +189,8 @@ internal static class ShaderWarmupPatch
                 device.SamplerStates[s] = SamplerState.PointClamp;
             }
 
+            bool warmAdditive = IsVulkanBackend();
+
             while (PendingEffects.Count > 0)
             {
                 if (sw.ElapsedMilliseconds >= FrameBudgetMs ||
@@ -211,8 +222,17 @@ internal static class ShaderWarmupPatch
 
                     try
                     {
+                        if (warmAdditive)
+                        {
+                            device.BlendState = BlendState.AlphaBlend;
+                        }
                         pass.Apply();
                         device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
+                        if (warmAdditive)
+                        {
+                            device.BlendState = BlendState.Additive;
+                            device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
+                        }
                         _warmedPasses++;
                         effectWarmed = true;
                     }
@@ -355,7 +375,45 @@ internal static class ShaderWarmupPatch
             // Ignore reflection differences across tML versions.
         }
 
-        // 4. Loaded mod Asset<Effect> instances (Calamity, Luminance, NoxusBoss, Thorium, etc.)
+        // 4. Luminance ManagedShader pipelines (Calamity/Infernum/WotG boss shaders)
+        try
+        {
+            if (ModLoader.TryGetMod("Luminance", out Mod? lumMod) && lumMod?.Code is not null)
+            {
+                Type? shaderMgr = lumMod.Code.GetType("Luminance.Core.Graphics.ShaderManager");
+                object? shadersObj =
+                    shaderMgr?.GetField("Shaders", AnyFlags)?.GetValue(null) ??
+                    shaderMgr?.GetProperty("Shaders", AnyFlags)?.GetValue(null);
+                if (shadersObj is IDictionary lumDict)
+                {
+                    PropertyInfo? shaderProp = null;
+                    foreach (object? managedShader in lumDict.Values)
+                    {
+                        if (seen.Count >= MaxEffectsToWarm || managedShader is null)
+                        {
+                            break;
+                        }
+
+                        shaderProp ??= managedShader.GetType().GetProperty("Shader", AnyFlags);
+                        object? assetObj = shaderProp?.GetValue(managedShader);
+                        if (assetObj is Asset<Effect> { IsLoaded: true } lumAsset)
+                        {
+                            TryAdd(lumAsset.Value);
+                        }
+                        else if (assetObj is Effect directEffect)
+                        {
+                            TryAdd(directEffect);
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore reflection differences across Luminance versions.
+        }
+
+        // 5. Loaded mod Asset<Effect> instances (Calamity, Luminance, NoxusBoss, Thorium, etc.)
         try
         {
             FieldInfo? assetsField = typeof(AssetRepository).GetField("_assets", AnyFlags);
@@ -465,16 +523,33 @@ internal static class ShaderWarmupPatch
         return Path.Combine(root, "userdata", "shader-warmup.stamp");
     }
 
+    private static bool IsVulkanBackend()
+    {
+        string? forceDriver = Environment.GetEnvironmentVariable("FNA3D_FORCE_DRIVER");
+        if (string.Equals(forceDriver, "Vulkan", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(forceDriver, "SDLGPU", StringComparison.OrdinalIgnoreCase))
+        {
+            string? gpuDriver = Environment.GetEnvironmentVariable("SDL_GPU_DRIVER");
+            return string.IsNullOrEmpty(gpuDriver) ||
+                   string.Equals(gpuDriver, "vulkan", StringComparison.OrdinalIgnoreCase);
+        }
+
+        string? sdlDriver = Environment.GetEnvironmentVariable("SDL_GPU_DRIVER");
+        return string.Equals(sdlDriver, "vulkan", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static string ComputeEnvironmentStamp()
     {
         var sb = new StringBuilder(256);
-        sb.Append("v1|");
+        sb.Append("v4|");
         sb.Append(Environment.GetEnvironmentVariable("TML_LAUNCHER_VERSION") ?? string.Empty).Append('|');
         sb.Append(Environment.GetEnvironmentVariable("FNA3D_FORCE_DRIVER") ?? string.Empty).Append('|');
         sb.Append(Environment.GetEnvironmentVariable("FNA3D_OPENGL_DRIVER") ?? string.Empty).Append('|');
         sb.Append(Environment.GetEnvironmentVariable("FNA3D_OPENGL_LIBRARY") ?? string.Empty).Append('|');
         sb.Append(Environment.GetEnvironmentVariable("SDL_GPU_DRIVER") ?? string.Empty).Append('|');
         sb.Append(Environment.GetEnvironmentVariable("VULKAN_PTR") ?? string.Empty).Append('|');
+        sb.Append(Environment.GetEnvironmentVariable("TML_VULKAN_DRIVER_ID") ?? string.Empty).Append('|');
+        sb.Append(Environment.GetEnvironmentVariable("FNA3D_SHADER_LOW_PRECISION") ?? string.Empty).Append('|');
         sb.Append(Main.versionNumber ?? string.Empty).Append('|');
 
         try
@@ -496,12 +571,71 @@ internal static class ShaderWarmupPatch
         return Convert.ToHexString(hash);
     }
 
+    private static bool HasWarmVulkanPipelineCache()
+    {
+        const long minWarmCacheBytes = 512L * 1024L;
+        const uint expectedMagic = 0x43504B56u; // "VKPC"
+        const uint minFormatVersion = 1u;
+        try
+        {
+            string? explicitPath = Environment.GetEnvironmentVariable("TML_VULKAN_PIPELINE_CACHE");
+            if (!string.IsNullOrEmpty(explicitPath))
+            {
+                return IsWarmVulkanCacheFile(explicitPath, minWarmCacheBytes, expectedMagic, minFormatVersion);
+            }
+            string? cacheDir = Environment.GetEnvironmentVariable("TML_ANDROID_CACHE");
+            if (string.IsNullOrEmpty(cacheDir) || !Directory.Exists(cacheDir))
+            {
+                return false;
+            }
+            foreach (string file in Directory.EnumerateFiles(cacheDir, "vk_pipeline_*.bin"))
+            {
+                if (IsWarmVulkanCacheFile(file, minWarmCacheBytes, expectedMagic, minFormatVersion))
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            // Fall through to re-warm if cache directory cannot be inspected.
+        }
+        return false;
+    }
+
+    private static bool IsWarmVulkanCacheFile(string path, long minBytes, uint expectedMagic, uint minVersion)
+    {
+        var info = new FileInfo(path);
+        if (!info.Exists || info.Length < minBytes)
+        {
+            return false;
+        }
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        Span<byte> header = stackalloc byte[8];
+        if (fs.Read(header) < 8)
+        {
+            return false;
+        }
+        uint magic = BitConverter.ToUInt32(header.Slice(0, 4));
+        uint version = BitConverter.ToUInt32(header.Slice(4, 4));
+        return magic == expectedMagic && version >= minVersion;
+    }
+
     private static bool StampMatches(string path, string expected)
     {
         try
         {
-            return File.Exists(path) &&
-                string.Equals(File.ReadAllText(path).Trim(), expected, StringComparison.OrdinalIgnoreCase);
+            if (!File.Exists(path) ||
+                !string.Equals(File.ReadAllText(path).Trim(), expected, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            if (IsVulkanBackend() && !HasWarmVulkanPipelineCache())
+            {
+                Console.WriteLine("[MobilePerfShaderWarmup] Vulkan pipeline cache missing/cold; re-warming shaders.");
+                return false;
+            }
+            return true;
         }
         catch
         {
@@ -517,8 +651,125 @@ internal static class ShaderWarmupPatch
         _pixel = null;
     }
 
+    private static void StartIdleCombatJitPrePromotion()
+    {
+        // Only needed when eager pre-JIT was skipped by fast mod loading; warms hot combat/draw
+        // methods on a low-priority background thread to prevent first-use Tier-0 combat hitches.
+        string? fastLoad = Environment.GetEnvironmentVariable("TML_FAST_MOD_LOAD");
+        if (!string.Equals(fastLoad, "1", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        Mod[]? mods = ModLoader.Mods;
+        if (mods is null || mods.Length <= 1)
+        {
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        CancellationTokenSource? prev = Interlocked.Exchange(ref _jitWarmupCts, cts);
+        try { prev?.Cancel(); prev?.Dispose(); } catch { }
+
+        var targetAssemblies = new List<Assembly>();
+        for (int i = 0; i < mods.Length; i++)
+        {
+            Assembly? asm = mods[i]?.Code;
+            if (asm is not null && asm != typeof(ModLoader).Assembly)
+            {
+                targetAssemblies.Add(asm);
+            }
+        }
+
+        if (targetAssemblies.Count == 0)
+        {
+            return;
+        }
+
+        CancellationToken token = cts.Token;
+        _ = Task.Run(() =>
+        {
+            ThreadPriority prevPrio = Thread.CurrentThread.Priority;
+            try
+            {
+                Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
+                int prepared = 0;
+                var sw = Stopwatch.StartNew();
+                var hotNames = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    "AI", "PreAI", "PostAI", "PreDraw", "PostDraw", "FindFrame",
+                    "DrawEffects", "DrawBatches", "PostUpdateEverything", "UpdateTargets",
+                };
+
+                for (int a = 0; a < targetAssemblies.Count && prepared < MaxJitPrePromoteMethods && !token.IsCancellationRequested; a++)
+                {
+                    Type[] types;
+                    try
+                    {
+                        types = targetAssemblies[a].GetTypes();
+                    }
+                    catch (ReflectionTypeLoadException ex)
+                    {
+                        types = ex.Types.Where(t => t is not null).ToArray()!;
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    for (int t = 0; t < types.Length && prepared < MaxJitPrePromoteMethods && !token.IsCancellationRequested; t++)
+                    {
+                        Type type = types[t];
+                        if (type.IsAbstract || type.ContainsGenericParameters)
+                        {
+                            continue;
+                        }
+
+                        if (!typeof(ModNPC).IsAssignableFrom(type) &&
+                            !typeof(ModProjectile).IsAssignableFrom(type) &&
+                            !typeof(ModSystem).IsAssignableFrom(type))
+                        {
+                            continue;
+                        }
+
+                        MethodInfo[] methods = type.GetMethods(
+                            BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                        for (int m = 0; m < methods.Length && prepared < MaxJitPrePromoteMethods && !token.IsCancellationRequested; m++)
+                        {
+                            MethodInfo method = methods[m];
+                            if (method.IsAbstract || method.ContainsGenericParameters || !hotNames.Contains(method.Name))
+                            {
+                                continue;
+                            }
+
+                            try
+                            {
+                                RuntimeHelpers.PrepareMethod(method.MethodHandle);
+                                prepared++;
+                            }
+                            catch
+                            {
+                            }
+                        }
+                    }
+                }
+
+                if (prepared > 0 && !token.IsCancellationRequested)
+                {
+                    Console.WriteLine($"[MobilePerfShaderWarmup] Background combat JIT pre-prepared {prepared} hot methods in {sw.ElapsedMilliseconds}ms.");
+                }
+            }
+            finally
+            {
+                try { Thread.CurrentThread.Priority = prevPrio; } catch { }
+            }
+        }, token);
+    }
+
     private static void ResetState()
     {
+        CancellationTokenSource? cts = Interlocked.Exchange(ref _jitWarmupCts, null);
+        try { cts?.Cancel(); cts?.Dispose(); } catch { }
         _done = true;
         _collected = false;
         _pendingStampPath = null;
