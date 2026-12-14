@@ -113,6 +113,30 @@ internal static class ShaderWarmupPatch
 
     internal static bool IsOrbitStageActive => _orbitStageActive;
 
+    internal static bool PredictColdWarmupPending()
+    {
+        if (Main.dedServ || !PerfPatchManager.IsSuiteActive)
+        {
+            return false;
+        }
+
+        string? envToggle = Environment.GetEnvironmentVariable("TML_SHADER_WARMUP");
+        if (string.Equals(envToggle, "0", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(envToggle, "false", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        try
+        {
+            return !StampMatches(ResolveStampPath(), ComputeEnvironmentStamp());
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static IReadOnlyList<IDisposable> Install(PerfConfig config, IAndroidBridge? bridge = null)
     {
         ArgumentNullException.ThrowIfNull(config);

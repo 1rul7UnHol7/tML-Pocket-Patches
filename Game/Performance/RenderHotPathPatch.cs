@@ -606,8 +606,27 @@ internal static class RenderHotPathPatch
         return count;
     }
 
-    private static void OnFontDetourChanged(DetourInfo _) => RecheckFontHooks();
-    private static void OnFontIlHookChanged(ILHookInfo _) => RecheckFontHooks();
+    private static bool IsWatchedFontMethod(MethodBase? method) =>
+        method is not null &&
+        (ReferenceEquals(method, _fontGetCharDataMethod) ||
+         ReferenceEquals(method, _spriteBatchDrawMethod) ||
+         ReferenceEquals(method, _spriteBatchPushMethod));
+
+    private static void OnFontDetourChanged(DetourInfo info)
+    {
+        if (IsWatchedFontMethod(info?.Method?.Method))
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(static _ => RecheckFontHooks(), null);
+        }
+    }
+
+    private static void OnFontIlHookChanged(ILHookInfo info)
+    {
+        if (IsWatchedFontMethod(info?.Method?.Method))
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(static _ => RecheckFontHooks(), null);
+        }
+    }
 
     private static void RecheckFontHooks()
     {

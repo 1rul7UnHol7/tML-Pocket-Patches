@@ -71,6 +71,8 @@ internal static class ModLoadUiSyncPatch
     private static int _modTotal;
     private static string _subProgress = string.Empty;
     private static bool _cancelling;
+    private static bool _checkedShaderStage;
+    private static bool _expectShaderStage;
     private static int _highestPercent;
     private static long _lastSubEmitTicks;
     private static string _lastPayload = string.Empty;
@@ -153,6 +155,8 @@ internal static class ModLoadUiSyncPatch
         ShaderWarmupPatch.CancelOrbitStage();
         _syncActive = false;
         _activeLoadMods = null;
+        _checkedShaderStage = false;
+        _expectShaderStage = false;
         _cancelRequested = false;
         Interlocked.Exchange(ref _cancelTriggered, 0);
         _bridge = null;
@@ -174,6 +178,8 @@ internal static class ModLoadUiSyncPatch
             _modTotal = 0;
             _subProgress = string.Empty;
             _cancelling = false;
+            _checkedShaderStage = false;
+            _expectShaderStage = false;
             _cancelRequested = false;
             Interlocked.Exchange(ref _cancelTriggered, 0);
             _highestPercent = _isReload ? 0 : 45;
@@ -216,6 +222,7 @@ internal static class ModLoadUiSyncPatch
             return;
 
         bool changed = false;
+        bool shouldCheckShaderStage = false;
         lock (StateLock)
         {
             var mapped = MapStage(stageText, _stageIndex);
@@ -248,6 +255,11 @@ internal static class ModLoadUiSyncPatch
                         _stageFill = 0f;
                     _stageIndex = mapped.Bucket;
                 }
+                if (_stageIndex >= 2 && !_checkedShaderStage)
+                {
+                    _checkedShaderStage = true;
+                    shouldCheckShaderStage = true;
+                }
                 _stageLabel = CleanStageHeader(stageText, mapped.FallbackLabel);
                 _modTotal = modCount > 0 ? modCount : 0;
                 _modIndex = 0;
@@ -259,6 +271,15 @@ internal static class ModLoadUiSyncPatch
                     _modVersion = string.Empty;
                 }
                 changed = true;
+            }
+        }
+
+        if (shouldCheckShaderStage)
+        {
+            bool willRunShaders = ShaderWarmupPatch.PredictColdWarmupPending();
+            lock (StateLock)
+            {
+                _expectShaderStage = willRunShaders;
             }
         }
 
@@ -540,7 +561,7 @@ internal static class ModLoadUiSyncPatch
                 active = true,
                 reload = _isReload,
                 stage = _stageIndex,
-                stageCount = 5,
+                stageCount = _expectShaderStage ? 6 : 5,
                 stageFill = MathF.Round(Math.Clamp(_stageFill, 0f, 1f), 3),
                 stageLabel = _stageLabel,
                 modId = _modId,
