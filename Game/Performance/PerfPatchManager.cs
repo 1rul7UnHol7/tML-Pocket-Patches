@@ -225,6 +225,10 @@ public static class PerfPatchManager
             {
                 PerfFixes.AssetMemoryPatch.ApplyPostLoad(config);
             }
+            if (!ShaderWarmupPatch.IsOrbitStageActive)
+            {
+                bridge?.PurgeNativeMemory(aggressive: false);
+            }
         });
         Console.WriteLine($"[MobilePerfSuite] ModContent.Load synced: {config.ToSummary()}.");
     }
@@ -288,6 +292,7 @@ public static class PerfPatchManager
             PerfFixes.EntityReplayPatch.OnWorldUnload();
             PerfFixes.MultiplayerPerfPatch.OnWorldUnload();
             PerfFixes.ModPackFixesCoordinator.OnWorldUnload();
+            SpatialGridAndRecipePatch.OnWorldUnload();
 
             PerfConfig cfg = CurrentConfig;
             if (!GcTuningPatch.IsInitialized)
@@ -301,6 +306,13 @@ public static class PerfPatchManager
                 {
                     PerfFixes.AssetMemoryPatch.TrimXnbPool();
                 }
+
+                IAndroidBridge? bridge;
+                lock (SyncLock)
+                {
+                    bridge = _bridge;
+                }
+                bridge?.PurgeNativeMemory(aggressive: false);
             }
         }
     }
@@ -521,6 +533,11 @@ public static class PerfPatchManager
         }
 
         foreach (IDisposable hook in SimulationAndWorldFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in SpatialGridAndRecipePatch.Install(config))
         {
             RegisterModHook(hook);
         }

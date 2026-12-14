@@ -511,6 +511,7 @@ internal static class GcTuningPatch
         }
 
         long afterMiB = GC.GetTotalMemory(false) / (1024L * 1024L);
+        bridge.PurgeNativeMemory(aggressive: critical);
         Console.WriteLine($"[MobilePerfGC] Android onTrimMemory(level={trimLevel}): heap {beforeMiB}->{afterMiB} MiB.");
     }
 
@@ -583,6 +584,7 @@ internal static class GcTuningPatch
             GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
             GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
             Volatile.Write(ref _lastCollectHeapBytes, GC.GetTotalMemory(false));
+            _bridge?.PurgeNativeMemory(aggressive: false);
             Console.WriteLine($"[MobilePerfGC] Triggered blocking compacting Gen2+LOH collect ({reason}); latency={GCSettings.LatencyMode}.");
             return;
         }
