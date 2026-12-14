@@ -31,11 +31,12 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 	private static Type configType;
 	// Resolved once in PostSetupContent so the per-frame HUD checks avoid reflection lookups.
 	private static Type calamityPlayerType, calamityGlobalItemType;
-	private static int calamityPlayerIndex = -1;
+	private static int calamityPlayerIndex = -1, calamityGlobalItemIndex = -1;
 	private static Func<bool> getMeterPosLock, getConfigStealthMeter, getConfigChargeMeter, getConfigFlightBar;
 	private static Action<bool> setMeterPosLock;
 	private static Func<object, bool> getRageEnabled, getAdrenalineEnabled, getWearingRogueArmor, getUsesCharge, getZoneSulphur, getZoneAbyssLayer1;
-	private static Func<object, float> getRogueStealthMax, getSulphWaterOpacity;
+	private static Func<object, float> getRogueStealthMax, getSulphWaterOpacity, getStealthAlpha;
+	private static Action<object, float> setStealthAlpha;
 	private static int visGauntletType;
 	private static MethodInfo save;
 	private static Func<Item, bool> isCalamityEnchanted;
@@ -43,7 +44,6 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 	private static Rectangle difficultyHitPixels;
 	private static readonly HashSet<Type> drawnMeters = new();
 	private Action<SpriteBatch, Player> drawStealth;
-	private FieldInfo stealthAlpha;
 	private static Meter captured;
 	private static int finger = -1, contactThisFrame = -1;
 	private static bool layoutEditing, moved;
@@ -85,9 +85,31 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 	private static bool ConfigFlag(Func<bool> getter) => getter?.Invoke() == true;
 	private static float StealthMax() => getRogueStealthMax != null && CalamityPlayer is object player ? getRogueStealthMax(player) : 0f;
 	private static bool ChargedItem() {
-		foreach (var global in Main.LocalPlayer.HeldItem.Globals)
-			if (global.GetType() == calamityGlobalItemType) return getUsesCharge != null && getUsesCharge(global);
+		if (calamityGlobalItemType == null || getUsesCharge == null) return false;
+		Item held = Main.LocalPlayer.HeldItem;
+		if (held == null || held.IsAir) return false;
+		ReadOnlySpan<GlobalItem> globals = held.EntityGlobals;
+		int idx = calamityGlobalItemIndex;
+		if ((uint)idx < (uint)globals.Length && globals[idx]?.GetType() == calamityGlobalItemType)
+			return getUsesCharge(globals[idx]);
+		for (int i = 0; i < globals.Length; i++) {
+			if (globals[i]?.GetType() != calamityGlobalItemType) continue;
+			calamityGlobalItemIndex = i;
+			return getUsesCharge(globals[i]);
+		}
 		return false;
+	}
+	private static Action<object, T> FieldSetter<T>(Type owner, string name) {
+		FieldInfo field = owner?.GetField(name, Flags);
+		if (field == null || field.IsStatic || field.FieldType != typeof(T)) return null;
+		var method = new DynamicMethod("MobileJoystick_Set_" + name, typeof(void), new[] { typeof(object), typeof(T) }, owner, true);
+		ILGenerator il = method.GetILGenerator();
+		il.Emit(OpCodes.Ldarg_0);
+		il.Emit(OpCodes.Castclass, owner);
+		il.Emit(OpCodes.Ldarg_1);
+		il.Emit(OpCodes.Stfld, field);
+		il.Emit(OpCodes.Ret);
+		return (Action<object, T>)method.CreateDelegate(typeof(Action<object, T>));
 	}
 	private static Func<object, T> MemberGetter<T>(Type owner, string name) {
 		if (owner == null) return null;
@@ -141,6 +163,7 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		calamityPlayerType = calamity.Code.GetType("CalamityMod.CalPlayer.CalamityPlayer");
 		calamityGlobalItemType = calamity.Code.GetType("CalamityMod.Items.CalamityGlobalItem");
 		calamityPlayerIndex = -1;
+		calamityGlobalItemIndex = -1;
 		if (calamity.Code.GetType("CalamityMod.CalamityUtils")?.GetMethod("IsEnchanted", Flags, null, new[] { typeof(Item) }, null)
 			is { IsStatic: true } isEnchanted && isEnchanted.ReturnType == typeof(bool))
 			isCalamityEnchanted = isEnchanted.CreateDelegate<Func<Item, bool>>();
@@ -201,7 +224,8 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 			bool stealth = type.FullName == "CalamityMod.UI.StealthUI";
 			if (stealth) {
 				drawStealth = draw.CreateDelegate<Action<SpriteBatch, Player>>();
-				stealthAlpha = calamity.Code.GetType("CalamityMod.CalPlayer.CalamityPlayer")?.GetField("stealthUIAlpha", Flags);
+				getStealthAlpha = MemberGetter<float>(calamityPlayerType, "stealthUIAlpha");
+				setStealthAlpha = FieldSetter<float>(calamityPlayerType, "stealthUIAlpha");
 			}
 			if (draw != null) hooks.Add(new Hook(draw, (Action<Action<SpriteBatch, Player>, SpriteBatch, Player>)((orig, batch, player) => {
 				MobileSpriteLayerLayout.PreferElementAdapter();
@@ -275,15 +299,20 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 	{
 		// Keep the empty meter readable on touch while Calamity fades it. Its own
 		// renderer still decides eligibility, fill and the stealth-strike indicator.
-		object modPlayer = MobileJoystickConfig.Instance?.EnableMobileControls == true && stealthAlpha?.FieldType == typeof(float)
+		object modPlayer = MobileJoystickConfig.Instance?.EnableMobileControls == true && getStealthAlpha != null && setStealthAlpha != null
 			? CalamityPlayer : null;
-		if (modPlayer == null || stealthAlpha.GetValue(modPlayer) is not float alpha || alpha >= .35f) {
+		if (modPlayer == null) {
 			DrawMeter(orig, batch, player);
 			return;
 		}
-		stealthAlpha.SetValue(modPlayer, .35f);
+		float alpha = getStealthAlpha(modPlayer);
+		if (alpha >= .35f) {
+			DrawMeter(orig, batch, player);
+			return;
+		}
+		setStealthAlpha(modPlayer, .35f);
 		try { DrawMeter(orig, batch, player); }
-		finally { stealthAlpha.SetValue(modPlayer, alpha); }
+		finally { setStealthAlpha(modPlayer, alpha); }
 	}
 
 	public override void ModifyInterfaceLayers(List<GameInterfaceLayer> layers)
@@ -294,16 +323,22 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		drewDifficulty = false;
 		drawnMeters.Clear();
 		if (drawStealth == null || MobileJoystickConfig.Instance?.EnableMobileControls != true) return;
-		int controls = layers.FindIndex(layer => layer.Name == "MobileJoystick: Mobile Touch Controls");
+		int controls = -1, stealth = -1;
+		bool hasMouseText = false;
+		for (int i = 0; i < layers.Count; i++) {
+			string name = layers[i].Name;
+			if (controls < 0 && name == "MobileJoystick: Mobile Touch Controls") controls = i;
+			else if (stealth < 0 && name == "Stealth UI") stealth = i;
+			else if (!hasMouseText && name == "Vanilla: Mouse Text") hasMouseText = true;
+		}
 		if (controls < 0) return;
-		int stealth = layers.FindIndex(layer => layer.Name == "Stealth UI");
 		if (stealth >= 0 && stealth < controls) {
 			// User-positioned touch controls can otherwise paint over the meter.
 			var layer = layers[stealth];
 			layers.RemoveAt(stealth);
 			layers.Insert(controls, layer);
 		}
-		else if (stealth < 0 && !layers.Exists(layer => layer.Name == "Vanilla: Mouse Text")) {
+		else if (stealth < 0 && !hasMouseText) {
 			// Calamity uses Mouse Text as its insertion anchor; UI mods can replace it.
 			var layer = GetStealthUiLayer();
 			layer.Active = true;
@@ -372,11 +407,12 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 	private static void DrawMeter(Action<SpriteBatch, Player> orig, SpriteBatch batch, Player player)
 	{
 		bool locked = Locked;
+		bool overrideLock = !locked && ((MobileTouchInput.UsingTouch && Available) || layoutEditing);
 		// Suppress Calamity's independent Mouse.GetState drag while our captured
 		// touch updates the same saved config. Desktop mouse behavior stays native.
-		if ((MobileTouchInput.UsingTouch && Available) || layoutEditing) setMeterPosLock?.Invoke(true);
+		if (overrideLock) setMeterPosLock?.Invoke(true);
 		try { orig(batch, player); }
-		finally { if (Available) setMeterPosLock?.Invoke(locked); }
+		finally { if (overrideLock) setMeterPosLock?.Invoke(false); }
 	}
 	private static Rectangle Bounds(Meter meter)
 	{
@@ -440,11 +476,12 @@ public sealed partial class MobileCalamityUiSystem : MobileSystem
 		DifficultyAvailable = drewDifficulty = false;
 		isCalamityEnchanted = null;
 		drawStealth = null;
-		stealthAlpha = null;
+		getStealthAlpha = null;
+		setStealthAlpha = null;
 		charger = factory = null; machineClick = null; cellTexture = weaponTexture = null;
 		computerApi = null; enchantPanelHit = null; enchantSlotApi = null; powerCellType = visGauntletType = 0; consumedComputerClick = consumedEnchantClick = false;
 		config = null; configType = null; save = null; contactThisFrame = -1; layoutEditing = false;
-		calamityPlayerType = calamityGlobalItemType = null; calamityPlayerIndex = -1;
+		calamityPlayerType = calamityGlobalItemType = null; calamityPlayerIndex = calamityGlobalItemIndex = -1;
 		getMeterPosLock = getConfigStealthMeter = getConfigChargeMeter = getConfigFlightBar = null; setMeterPosLock = null;
 		getRageEnabled = getAdrenalineEnabled = getWearingRogueArmor = getUsesCharge = getZoneSulphur = getZoneAbyssLayer1 = null;
 		getRogueStealthMax = getSulphWaterOpacity = null;

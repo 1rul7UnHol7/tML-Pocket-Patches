@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Runtime;
 using System.Threading;
 using Microsoft.Xna.Framework;
+using MobileLauncher.Bootstrap.Platform;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.ModLoader;
@@ -26,19 +27,47 @@ internal static class GcTuningPatch
 
     private const long MinForcedBoundaryIntervalMs = 1000;
     private const long MinSoftBoundaryIntervalMs = 5000;
+    private const long MinPauseCollectIntervalMs = 30000;
+    private const long MinPauseHeapGrowthBytes = 64L * 1024L * 1024L;
     private const long MemoryPressureCheckIntervalMs = 30000;
+    private const long TrimMemoryCooldownMs = 10000;
+    private const int AndroidTrimMemoryRunningLow = 10;
+    private const int AndroidTrimMemoryRunningCritical = 15;
+    private const int AndroidTrimMemoryUiHidden = 20;
+    private static readonly Func<IAndroidBridge, int>? ConsumeMemoryTrimDelegate = ResolveConsumeMemoryTrim();
+
+    private static Func<IAndroidBridge, int>? ResolveConsumeMemoryTrim()
+    {
+        try
+        {
+            MethodInfo? m = typeof(IAndroidBridge).GetMethod(
+                "ConsumeMemoryTrimLevel",
+                BindingFlags.Instance | BindingFlags.Public,
+                null,
+                Type.EmptyTypes,
+                null);
+            return m is not null ? (Func<IAndroidBridge, int>)Delegate.CreateDelegate(typeof(Func<IAndroidBridge, int>), m) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
     private const long MinEmergencyHeapFloorBytes = 384L * 1024L * 1024L;
     private const long MaxEmergencyHeapFloorBytes = 6144L * 1024L * 1024L;
 
     private static readonly List<IDisposable> Hooks = new();
     private static readonly object SyncLock = new();
+    private static IAndroidBridge? _bridge;
     private static volatile bool _inActiveGameplay;
     private static bool _wasInMenu = true;
     private static bool _latencyModeSupported = true;
     private static long _lastCollectTickMs;
     private static long _lastCompactCollectTickMs;
+    private static long _lastCollectHeapBytes;
     private static long _lastPressureCheckTickMs;
-    private static int _pressureCheckTicks;
+    private static long _lastTrimCollectTickMs;
+    private static uint _pressureCheckTicks;
 
     internal static bool IsInitialized
     {
@@ -51,10 +80,14 @@ internal static class GcTuningPatch
         }
     }
 
-    public static int Initialize()
+    public static int Initialize(IAndroidBridge? bridge = null)
     {
         lock (SyncLock)
         {
+            if (bridge is not null)
+            {
+                _bridge = bridge;
+            }
             if (Hooks.Count > 0)
             {
                 return 0;
@@ -85,6 +118,7 @@ internal static class GcTuningPatch
                 _latencyModeSupported = allowSustainedLowLatency;
                 _lastCollectTickMs = 0;
                 _lastCompactCollectTickMs = 0;
+                _lastCollectHeapBytes = 0;
             }
 
             Console.WriteLine(
@@ -182,9 +216,13 @@ internal static class GcTuningPatch
                 }
             }
 
-            if (activeGameplay && ((++_pressureCheckTicks & 0xFF) == 0))
+            if ((++_pressureCheckTicks & 0x3F) == 0)
             {
-                CheckActiveGameplayMemoryPressure();
+                PollAndroidMemoryTrim();
+                if (activeGameplay && ((_pressureCheckTicks & 0xFF) == 0))
+                {
+                    CheckActiveGameplayMemoryPressure();
+                }
             }
             return;
         }
@@ -215,9 +253,27 @@ internal static class GcTuningPatch
                 else
                 {
                     RestoreInteractiveLocked(inMenu ? "menu-transition" : "pause-transition");
-                    shouldCollect = true;
-                    forceCollect = inMenu;
-                    collectReason = inMenu ? "menu-transition" : "pause-transition";
+                    if (inMenu)
+                    {
+                        shouldCollect = true;
+                        forceCollect = true;
+                        collectReason = "menu-transition";
+                    }
+                    else
+                    {
+                        GCMemoryInfo info = GC.GetGCMemoryInfo();
+                        if (ShouldCollectOnPause(
+                                Environment.TickCount64,
+                                _lastCollectTickMs,
+                                info.HeapSizeBytes,
+                                _lastCollectHeapBytes,
+                                info.TotalAvailableMemoryBytes))
+                        {
+                            shouldCollect = true;
+                            forceCollect = false;
+                            collectReason = "pause-transition";
+                        }
+                    }
                 }
             }
         }
@@ -376,6 +432,31 @@ internal static class GcTuningPatch
         return true;
     }
 
+    internal static bool ShouldCollectOnPause(
+        long nowMs,
+        long lastCollectMs,
+        long currentHeapBytes,
+        long lastBaselineHeapBytes,
+        long totalAvailableMemoryBytes)
+    {
+        if (lastCollectMs != 0 && nowMs - lastCollectMs < MinPauseCollectIntervalMs)
+        {
+            return false;
+        }
+
+        if (currentHeapBytes >= ComputeEmergencyHeapFloorBytes(totalAvailableMemoryBytes))
+        {
+            return true;
+        }
+
+        if (totalAvailableMemoryBytes > 0 && currentHeapBytes >= (totalAvailableMemoryBytes / 100L) * 50L)
+        {
+            return true;
+        }
+
+        return lastBaselineHeapBytes <= 0 || currentHeapBytes - lastBaselineHeapBytes >= MinPauseHeapGrowthBytes;
+    }
+
     internal static long ComputeEmergencyHeapFloorBytes(long totalAvailableMemoryBytes)
     {
         if (totalAvailableMemoryBytes <= 0)
@@ -384,6 +465,53 @@ internal static class GcTuningPatch
         }
         long scaled = (totalAvailableMemoryBytes / 100L) * 60L;
         return Math.Clamp(scaled, MinEmergencyHeapFloorBytes, MaxEmergencyHeapFloorBytes);
+    }
+
+    internal static void PollAndroidMemoryTrim()
+    {
+        IAndroidBridge? bridge = _bridge;
+        Func<IAndroidBridge, int>? consumeTrim = ConsumeMemoryTrimDelegate;
+        if (bridge is null || consumeTrim is null)
+        {
+            return;
+        }
+
+        int trimLevel = consumeTrim(bridge);
+        if (trimLevel < AndroidTrimMemoryRunningLow || trimLevel == AndroidTrimMemoryUiHidden)
+        {
+            return;
+        }
+
+        long now = Environment.TickCount64;
+        if (_lastTrimCollectTickMs != 0 && now - _lastTrimCollectTickMs < TrimMemoryCooldownMs)
+        {
+            return;
+        }
+        _lastTrimCollectTickMs = now;
+
+        long beforeMiB = GC.GetTotalMemory(false) / (1024L * 1024L);
+        bool critical = trimLevel >= AndroidTrimMemoryRunningCritical;
+        if (critical)
+        {
+            RenderTargetCachePatch.ReleaseIdleCachedTargetsHint();
+            bool safeToCompact = Main.gameMenu || Main.gamePaused;
+            if (safeToCompact)
+            {
+                RequestSafeBoundaryCollect($"android-trim-{trimLevel}", force: true, compact: true);
+            }
+            else
+            {
+                // Avoid freezing mid-boss fight; run non-blocking Gen2 collect immediately.
+                RequestSafeBoundaryCollect($"android-trim-{trimLevel}", force: true, compact: false);
+            }
+        }
+        else
+        {
+            RequestSafeBoundaryCollect($"android-trim-{trimLevel}", force: true, compact: false);
+        }
+
+        long afterMiB = GC.GetTotalMemory(false) / (1024L * 1024L);
+        Console.WriteLine($"[MobilePerfGC] Android onTrimMemory(level={trimLevel}): heap {beforeMiB}->{afterMiB} MiB.");
     }
 
     private static void CheckActiveGameplayMemoryPressure()
@@ -454,11 +582,13 @@ internal static class GcTuningPatch
             // Single compacting Gen2+LOH pass at loading boundaries; avoids double stop-the-world stalls.
             GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
             GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            Volatile.Write(ref _lastCollectHeapBytes, GC.GetTotalMemory(false));
             Console.WriteLine($"[MobilePerfGC] Triggered blocking compacting Gen2+LOH collect ({reason}); latency={GCSettings.LatencyMode}.");
             return;
         }
 
         GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+        Volatile.Write(ref _lastCollectHeapBytes, GC.GetTotalMemory(false));
         Console.WriteLine($"[MobilePerfGC] Triggered non-blocking Gen2 optimized collect ({reason}); latency={GCSettings.LatencyMode}.");
     }
 }

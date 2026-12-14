@@ -22,6 +22,10 @@ public static class AdpfPatch
     private const int ReportCadenceFrames = 4;
     private const long SpikeThresholdNanos = 14_000_000L;
     private const string ThermalPressureKey = "MobileLauncher.ThermalPressure";
+    private const float GovernorCoolThreshold = 0.88f;
+    private const float GovernorWarmThreshold = 0.94f;
+    private const float GovernorHotThreshold = 0.98f;
+    private const float GovernorFrameStressHeadroom = 0.90f;
 
     private delegate void DoUpdateOrig(Main main, ref GameTime gameTime);
     private delegate void DoUpdateHook(DoUpdateOrig orig, Main main, ref GameTime gameTime);
@@ -42,12 +46,61 @@ public static class AdpfPatch
     private static int _modLoadingDepth;
     private static int _framesSinceReport;
     private static long _windowMaxNanos;
+    private static long _smoothedFrameNanos;
+    private static int _governorState; // 0 = Cool, 1 = Warm, 2 = Hot
 
     public static AndroidThermalPressure CurrentThermalPressure =>
         _bridge?.GetThermalPressure() ?? AndroidThermalPressure.Normal;
 
     public static float CurrentThermalHeadroom =>
         _bridge?.GetThermalHeadroom() ?? float.NaN;
+
+    /// <summary>
+    /// Hysteresis thermal &amp; frame-budget governor state: 0 = Cool (&lt;0.88), 1 = Warm (&gt;=0.94), 2 = Hot (&gt;=0.98).
+    /// </summary>
+    public static int GovernorState => Volatile.Read(ref _governorState);
+
+    public static AndroidThermalPressure EffectiveThermalPressure =>
+        GovernorState switch
+        {
+            2 => AndroidThermalPressure.Throttling,
+            1 => AndroidThermalPressure.Warm,
+            _ => CurrentThermalPressure,
+        };
+
+    internal static float LastSmoothedFrameMs =>
+        (float)(Volatile.Read(ref _smoothedFrameNanos) / 1_000_000.0);
+
+    internal static int StepThermalGovernor(int currentState, float headroom, AndroidThermalPressure fallbackPressure, bool frameOverBudget)
+    {
+        if (float.IsNaN(headroom) || headroom < 0f)
+        {
+            return fallbackPressure switch
+            {
+                AndroidThermalPressure.Throttling => 2,
+                AndroidThermalPressure.Warm => 1,
+                _ => 0,
+            };
+        }
+
+        if (headroom >= GovernorHotThreshold)
+        {
+            return 2;
+        }
+
+        if (headroom >= GovernorWarmThreshold || (frameOverBudget && headroom >= GovernorFrameStressHeadroom))
+        {
+            return currentState >= 2 ? 2 : 1;
+        }
+
+        if (headroom < GovernorCoolThreshold)
+        {
+            return 0;
+        }
+
+        // Hysteresis band [0.88, 0.94): hold Warm/Hot until cooled below 0.88 (drop Hot -> Warm below 0.94).
+        return currentState >= 2 ? 1 : currentState;
+    }
 
     internal static int Initialize(IAndroidBridge bridge)
     {
@@ -65,13 +118,15 @@ public static class AdpfPatch
         try
         {
             createdHooks.Add(new Hook(Method(typeof(ModLoader), "Load", typeof(CancellationToken)), (LoadHook)OnModLoaderLoad));
+            // Always install lightweight DoUpdate/DoDraw frame-work timers so DRS and the graduated
+            // thermal governor keep working even when Android ADPF PowerHAL hints are toggled off.
+            createdHooks.Add(new Hook(Method(typeof(Main), "DoUpdate", typeof(GameTime).MakeByRefType()), (DoUpdateHook)OnMainDoUpdate));
+            createdHooks.Add(new Hook(Method(typeof(Main), "DoDraw", typeof(GameTime)), (DoDrawHook)OnMainDoDraw));
             if (adpfEnabled)
             {
                 createdHooks.Add(new Hook(Method(typeof(ModContent), "Load", typeof(CancellationToken)), (LoadHook)OnModContentLoad));
                 createdHooks.Add(new Hook(Method(typeof(WorldGen), "worldGenCallback", typeof(object)), (ThreadCallbackHook)OnWorldGenCallback));
                 createdHooks.Add(new Hook(Method(typeof(WorldGen), "playWorldCallBack", typeof(object)), (ThreadCallbackHook)OnPlayWorldCallback));
-                createdHooks.Add(new Hook(Method(typeof(Main), "DoUpdate", typeof(GameTime).MakeByRefType()), (DoUpdateHook)OnMainDoUpdate));
-                createdHooks.Add(new Hook(Method(typeof(Main), "DoDraw", typeof(GameTime)), (DoDrawHook)OnMainDoDraw));
             }
 
             lock (SyncLock)
@@ -137,11 +192,6 @@ public static class AdpfPatch
 
     internal static void OnBeforePresent(IAndroidBridge bridge)
     {
-        if (!_frameTimingEnabled)
-        {
-            return;
-        }
-
         long start = _frameWorkStartTimestamp;
         _frameWorkStartTimestamp = 0;
         if (start == 0 || Main.dedServ || Main.instance?.IsActive != true)
@@ -174,13 +224,29 @@ public static class AdpfPatch
         int targetFps = FrameRate.Patcher.ActiveTargetFps;
         if (targetFps == 0) targetFps = 120; // Retain the high-refresh CPU work budget for uncapped rendering.
         long targetNanos = (1_000_000_000L + targetFps / 2) / targetFps;
+        long smoothed = UpdateSmoothedWorkNanos(Volatile.Read(ref _smoothedFrameNanos), actualNanos);
+        Volatile.Write(ref _smoothedFrameNanos, smoothed);
+
         long spikeThresholdNanos = Math.Min(SpikeThresholdNanos, targetNanos * 85 / 100);
         if (++_framesSinceReport < ReportCadenceFrames && _windowMaxNanos < spikeThresholdNanos)
         {
             return;
         }
 
-        bridge.ReportFrameWorkDuration(targetNanos, _windowMaxNanos);
+        bool frameOverBudget = smoothed > (targetNanos * 135L) / 100L;
+        int prevGov = Volatile.Read(ref _governorState);
+        int nextGov = StepThermalGovernor(prevGov, bridge.GetThermalHeadroom(), bridge.GetThermalPressure(), frameOverBudget);
+        if (nextGov != prevGov)
+        {
+            Volatile.Write(ref _governorState, nextGov);
+            string label = nextGov == 2 ? "Hot" : nextGov == 1 ? "Warm" : "Cool";
+            Console.WriteLine($"[MobilePerfADPF] Thermal governor -> {label} (headroom={bridge.GetThermalHeadroom():F2}, emaMs={smoothed / 1_000_000.0:F1}).");
+        }
+
+        if (_frameTimingEnabled)
+        {
+            bridge.ReportFrameWorkDuration(targetNanos, _windowMaxNanos);
+        }
         _framesSinceReport = 0;
         _windowMaxNanos = 0;
     }
