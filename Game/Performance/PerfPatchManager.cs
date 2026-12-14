@@ -362,6 +362,7 @@ public static class PerfPatchManager
             SpatialGridAndRecipePatch.OnWorldUnload();
             SimdDustAndLiquidPatch.OnWorldUnload();
             PipelinedLightingAndTrailPatch.OnWorldUnload();
+            PersistentJitWarmupPatch.OnWorldUnload();
 
             PerfConfig cfg = CurrentConfig;
             if (!GcTuningPatch.IsInitialized)
@@ -643,6 +644,31 @@ public static class PerfPatchManager
         }
 
         foreach (IDisposable hook in PipelinedLightingAndTrailPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in Fna3dNativeBridgePatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in InstancedSpriteBatchPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in DirtyStripTileTargetPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in DynamicResolutionPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in PersistentJitWarmupPatch.Install(config))
         {
             RegisterModHook(hook);
         }

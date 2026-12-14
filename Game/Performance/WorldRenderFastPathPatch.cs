@@ -141,6 +141,9 @@ internal static class WorldRenderFastPathPatch
 
     private static WallGetTileDrawTextureDelegate? _wallGetTileDrawTexture;
 
+    internal static bool CanDrawWallsRect => _wallGetTileDrawTexture is not null;
+    internal static bool LastWallDrawSawAnimated { get; private set; }
+
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
@@ -884,26 +887,13 @@ internal static class WorldRenderFastPathPatch
 
     private static void OnDrawWalls(DrawWallsOrig orig, WallDrawing self)
     {
-        float gfxQuality = Main.gfxQuality;
         int offScreenRange = Main.offScreenRange;
         bool drawToScreen = Main.drawToScreen;
         Vector2 screenPosition = Main.screenPosition;
-        int screenPosX = (int)screenPosition.X;
-        int screenPosY = (int)screenPosition.Y;
         int screenWidth = Main.screenWidth;
         int screenHeight = Main.screenHeight;
         int maxTilesX = Main.maxTilesX;
         int maxTilesY = Main.maxTilesY;
-        int[] wallBlend = Main.wallBlend;
-        SpriteBatch spriteBatch = Main.spriteBatch;
-        TileBatch tileBatch = Main.tileBatch;
-        Tilemap tileArray = Main.tile;
-        WallDrawingTileArrayRef(self) = tileArray;
-
-        int outlineBase = (int)(120f * (1f - gfxQuality) + 40f * gfxQuality);
-        int outlineR = (int)(outlineBase * 0.4f);
-        int outlineG = (int)(outlineBase * 0.35f);
-        int outlineB = (int)(outlineBase * 0.3f);
 
         Vector2 offset = drawToScreen ? Vector2.Zero : new Vector2(offScreenRange, offScreenRange);
         int firstX = (int)((screenPosition.X - offset.X) / 16f - 1f);
@@ -922,6 +912,49 @@ internal static class WorldRenderFastPathPatch
         int xEnd = lastX + padX - overdraw.X;
         int yStart = firstY - padY + overdraw.Y;
         int yEnd = lastY + padY - overdraw.Y;
+
+        DrawWallsRange(self, xStart, xEnd, yStart, yEnd, drawTileCracks: true, out bool sawAnimated);
+        LastWallDrawSawAnimated = sawAnimated;
+    }
+
+    internal static void DrawWallsRange(
+        WallDrawing self,
+        int xStart,
+        int xEnd,
+        int yStart,
+        int yEnd,
+        bool drawTileCracks,
+        out bool sawAnimated)
+    {
+        sawAnimated = false;
+        float gfxQuality = Main.gfxQuality;
+        int offScreenRange = Main.offScreenRange;
+        bool drawToScreen = Main.drawToScreen;
+        Vector2 screenPosition = Main.screenPosition;
+        int screenPosX = (int)screenPosition.X;
+        int screenPosY = (int)screenPosition.Y;
+        int maxTilesX = Main.maxTilesX;
+        int maxTilesY = Main.maxTilesY;
+        int[] wallBlend = Main.wallBlend;
+        SpriteBatch spriteBatch = Main.spriteBatch;
+        TileBatch tileBatch = Main.tileBatch;
+        Tilemap tileArray = Main.tile;
+        WallDrawingTileArrayRef(self) = tileArray;
+
+        int minX = Math.Max(4, xStart);
+        int maxX = Math.Min(maxTilesX - 4, xEnd);
+        int minY = Math.Max(4, yStart);
+        int maxY = Math.Min(maxTilesY - 4, yEnd);
+        if (minX >= maxX || minY >= maxY)
+        {
+            return;
+        }
+
+        int outlineBase = (int)(120f * (1f - gfxQuality) + 40f * gfxQuality);
+        int outlineR = (int)(outlineBase * 0.4f);
+        int outlineG = (int)(outlineBase * 0.35f);
+        int outlineB = (int)(outlineBase * 0.3f);
+        Vector2 offset = drawToScreen ? Vector2.Zero : new Vector2(offScreenRange, offScreenRange);
 
         bool showInvisibleWalls = WallDrawingShowInvisibleRef(self);
         VertexColors glowPaintColors = WallDrawingGlowPaintRef(null);
@@ -943,10 +976,10 @@ internal static class WorldRenderFastPathPatch
         Rectangle outlineTop = new Rectangle(0, 0, 16, 2);
         Rectangle outlineBottom = new Rectangle(0, 14, 16, 2);
 
-        for (int x = xStart; x < xEnd; x++)
+        for (int x = minX; x < maxX; x++)
         {
             float drawBaseX = (x << 4) - screenPosX + offset.X;
-            for (int y = yStart; y < yEnd; y++)
+            for (int y = minY; y < maxY; y++)
             {
                 Tile tile = tileArray[x, y];
                 ushort wall = tile.WallType;
@@ -955,6 +988,11 @@ internal static class WorldRenderFastPathPatch
                     ((wall == 318 || tile.IsWallInvisible) && !showInvisibleWalls))
                 {
                     continue;
+                }
+
+                if (wall == 44 || wall == 346 || (uint)(wall - 242) <= 1u)
+                {
+                    sawAnimated = true;
                 }
 
                 bool drawWall = !TileDrawBatchPatch.MayHaveWallPreDraw(wall) || WallLoader.PreDraw(x, y, wall, spriteBatch);
@@ -1064,8 +1102,11 @@ internal static class WorldRenderFastPathPatch
             }
         }
 
-        Main.instance.DrawTileCracks(2, Main.LocalPlayer.hitReplace);
-        Main.instance.DrawTileCracks(2, Main.LocalPlayer.hitTile);
+        if (drawTileCracks)
+        {
+            Main.instance.DrawTileCracks(2, Main.LocalPlayer.hitReplace);
+            Main.instance.DrawTileCracks(2, Main.LocalPlayer.hitTile);
+        }
     }
 
     // =========================================================================
