@@ -5,6 +5,8 @@ using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using System.Threading;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
@@ -1258,6 +1260,80 @@ internal static class RenderHotPathPatch
         float depth,
         byte effects)
     {
+        float u0 = sourceX;
+        float u1 = sourceX + sourceW;
+        float v0 = sourceY;
+        float v1 = sourceY + sourceH;
+        if ((effects & 1) != 0)
+        {
+            (u0, u1) = (u1, u0);
+        }
+        if ((effects & 2) != 0)
+        {
+            (v0, v1) = (v1, v0);
+        }
+
+        if (Vector128.IsHardwareAccelerated)
+        {
+            Vector128<uint> xy01;
+            Vector128<uint> xy23;
+
+            if (rotationSin == 0f && rotationCos == 1f)
+            {
+                float x0 = destinationX - originX * destinationW;
+                float y0 = destinationY - originY * destinationH;
+                float x1 = x0 + destinationW;
+                float y1 = y0 + destinationH;
+                xy01 = Vector128.Create(x0, y0, x1, y0).AsUInt32();
+                xy23 = Vector128.Create(x0, y1, x1, y1).AsUInt32();
+            }
+            else
+            {
+                float dx0 = -originX * destinationW;
+                float dy0 = -originY * destinationH;
+                float dx1 = (1f - originX) * destinationW;
+                float dy1 = (1f - originY) * destinationH;
+
+                Vector128<float> lx = Vector128.Create(dx0, dx1, dx0, dx1);
+                Vector128<float> ly = Vector128.Create(dy0, dy0, dy1, dy1);
+                Vector128<float> xs;
+                Vector128<float> ys;
+                if (AdvSimd.Arm64.IsSupported)
+                {
+                    xs = AdvSimd.FusedMultiplyAdd(
+                        AdvSimd.FusedMultiplyAdd(Vector128.Create(destinationX), Vector128.Create(rotationCos), lx),
+                        Vector128.Create(-rotationSin), ly);
+                    ys = AdvSimd.FusedMultiplyAdd(
+                        AdvSimd.FusedMultiplyAdd(Vector128.Create(destinationY), Vector128.Create(rotationSin), lx),
+                        Vector128.Create(rotationCos), ly);
+                    xy01 = AdvSimd.Arm64.ZipLow(xs, ys).AsUInt32();
+                    xy23 = AdvSimd.Arm64.ZipHigh(xs, ys).AsUInt32();
+                }
+                else
+                {
+                    xs = Vector128.Create(destinationX) + Vector128.Create(rotationCos) * lx - Vector128.Create(rotationSin) * ly;
+                    ys = Vector128.Create(destinationY) + Vector128.Create(rotationSin) * lx + Vector128.Create(rotationCos) * ly;
+                    xy01 = Vector128.Create(xs.GetElement(0), ys.GetElement(0), xs.GetElement(1), ys.GetElement(1)).AsUInt32();
+                    xy23 = Vector128.Create(xs.GetElement(2), ys.GetElement(2), xs.GetElement(3), ys.GetElement(3)).AsUInt32();
+                }
+            }
+
+            Vector64<uint> zc = Vector64.Create(BitConverter.SingleToUInt32Bits(depth), color.PackedValue);
+            Vector64<uint> uv0 = Vector64.Create(u0, v0).AsUInt32();
+            Vector64<uint> uv1 = Vector64.Create(u1, v0).AsUInt32();
+            Vector64<uint> uv2 = Vector64.Create(u0, v1).AsUInt32();
+            Vector64<uint> uv3 = Vector64.Create(u1, v1).AsUInt32();
+
+            uint* dst = (uint*)spritePtr;
+            Vector128.Create(xy01.GetLower(), zc).Store(dst);
+            Vector128.Create(uv0, xy01.GetUpper()).Store(dst + 4);
+            Vector128.Create(zc, uv1).Store(dst + 8);
+            Vector128.Create(xy23.GetLower(), zc).Store(dst + 12);
+            Vector128.Create(uv2, xy23.GetUpper()).Store(dst + 16);
+            Vector128.Create(zc, uv3).Store(dst + 20);
+            return;
+        }
+
         FastSpriteQuad* sprite = (FastSpriteQuad*)spritePtr;
         if (rotationSin == 0f && rotationCos == 1f)
         {
@@ -1297,19 +1373,6 @@ internal static class RenderHotPathPatch
             sprite->Position2.Y = cosDy1 + sinDx0;
             sprite->Position3.X = negSinDy1 + cosDx1;
             sprite->Position3.Y = cosDy1 + sinDx1;
-        }
-
-        float u0 = sourceX;
-        float u1 = sourceX + sourceW;
-        float v0 = sourceY;
-        float v1 = sourceY + sourceH;
-        if ((effects & 1) != 0)
-        {
-            (u0, u1) = (u1, u0);
-        }
-        if ((effects & 2) != 0)
-        {
-            (v0, v1) = (v1, v0);
         }
 
         sprite->TextureCoordinate0.X = u0;
@@ -1447,6 +1510,32 @@ internal static class RenderHotPathPatch
         float y1 = y0 + destinationRectangle.W;
 
         ref VertexPositionColorTexture dst = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(vertices), vIdx);
+        if (Vector128.IsHardwareAccelerated && Unsafe.SizeOf<VertexPositionColorTexture>() == 24)
+        {
+            uint depthBits = BitConverter.SingleToUInt32Bits(depth);
+            Vector64<uint> p0 = Vector64.Create(x0, y0).AsUInt32();
+            Vector64<uint> p1 = Vector64.Create(x1, y0).AsUInt32();
+            Vector64<uint> p2 = Vector64.Create(x0, y1).AsUInt32();
+            Vector64<uint> p3 = Vector64.Create(x1, y1).AsUInt32();
+            Vector64<uint> zc0 = Vector64.Create(depthBits, colors.TopLeftColor.PackedValue);
+            Vector64<uint> zc1 = Vector64.Create(depthBits, colors.TopRightColor.PackedValue);
+            Vector64<uint> zc2 = Vector64.Create(depthBits, colors.BottomLeftColor.PackedValue);
+            Vector64<uint> zc3 = Vector64.Create(depthBits, colors.BottomRightColor.PackedValue);
+            Vector64<uint> uv0 = Vector64.Create(u0, v0).AsUInt32();
+            Vector64<uint> uv1 = Vector64.Create(u1, v0).AsUInt32();
+            Vector64<uint> uv2 = Vector64.Create(u0, v1).AsUInt32();
+            Vector64<uint> uv3 = Vector64.Create(u1, v1).AsUInt32();
+
+            ref byte dstBytes = ref Unsafe.As<VertexPositionColorTexture, byte>(ref dst);
+            Unsafe.WriteUnaligned(ref dstBytes, Vector128.Create(p0, zc0));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dstBytes, 16), Vector128.Create(uv0, p1));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dstBytes, 32), Vector128.Create(zc1, uv1));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dstBytes, 48), Vector128.Create(p2, zc2));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dstBytes, 64), Vector128.Create(uv2, p3));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dstBytes, 80), Vector128.Create(zc3, uv3));
+            return;
+        }
+
         dst.Position.X = x0; dst.Position.Y = y0; dst.Position.Z = depth;
         dst.Color = colors.TopLeftColor;
         dst.TextureCoordinate.X = u0; dst.TextureCoordinate.Y = v0;

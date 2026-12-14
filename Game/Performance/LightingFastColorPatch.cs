@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using Microsoft.Xna.Framework;
 using MonoMod.RuntimeDetour;
 using Terraria;
@@ -332,14 +334,53 @@ internal static class LightingFastColorPatch
         return true;
     }
 
+    private static readonly Vector128<float> VecZero = Vector128<float>.Zero;
+    private static readonly Vector128<float> Vec255 = Vector128.Create(255f);
+    private static readonly Vector128<uint> AlphaMaskVec = Vector128.Create(0xFF000000u);
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint PackColor(float r, float g, float b)
     {
+        if (AdvSimd.IsSupported)
+        {
+            Vector128<float> v = Vector128.Create(r, g, b, 255f);
+            v = Vector128.Min(Vector128.Max(v, VecZero), Vec255);
+            Vector128<int> iv = AdvSimd.ConvertToInt32RoundToZero(v);
+            Vector64<ushort> u16 = AdvSimd.ExtractNarrowingSaturateUnsignedLower(iv);
+            Vector64<byte> u8 = AdvSimd.ExtractNarrowingSaturateLower(u16.ToVector128Unsafe());
+            return u8.AsUInt32().ToScalar() | 0xFF000000u;
+        }
+
         uint ir = (uint)(int)Math.Clamp(r, 0f, 255f);
         uint ig = (uint)(int)Math.Clamp(g, 0f, 255f);
         uint ib = (uint)(int)Math.Clamp(b, 0f, 255f);
         return ir | (ig << 8) | (ib << 16) | 0xFF000000u;
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<uint> PackColor4Neon(
+        Vector128<float> c0,
+        Vector128<float> c1,
+        Vector128<float> c2,
+        Vector128<float> c3)
+    {
+        Vector128<int> i0 = AdvSimd.ConvertToInt32RoundToZero(Vector128.Min(Vector128.Max(c0, VecZero), Vec255));
+        Vector128<int> i1 = AdvSimd.ConvertToInt32RoundToZero(Vector128.Min(Vector128.Max(c1, VecZero), Vec255));
+        Vector128<int> i2 = AdvSimd.ConvertToInt32RoundToZero(Vector128.Min(Vector128.Max(c2, VecZero), Vec255));
+        Vector128<int> i3 = AdvSimd.ConvertToInt32RoundToZero(Vector128.Min(Vector128.Max(c3, VecZero), Vec255));
+
+        Vector128<ushort> u01 = AdvSimd.ExtractNarrowingSaturateUnsignedUpper(
+            AdvSimd.ExtractNarrowingSaturateUnsignedLower(i0), i1);
+        Vector128<ushort> u23 = AdvSimd.ExtractNarrowingSaturateUnsignedUpper(
+            AdvSimd.ExtractNarrowingSaturateUnsignedLower(i2), i3);
+        Vector128<byte> packed = AdvSimd.ExtractNarrowingSaturateUpper(
+            AdvSimd.ExtractNarrowingSaturateLower(u01), u23);
+        return packed.AsUInt32() | AlphaMaskVec;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<float> LoadRgbVec(ref Vector3 v) =>
+        Vector128.LoadUnsafe(ref Unsafe.As<Vector3, float>(ref v));
 
     private static Color OnGetColor(GetColorOrig orig, int x, int y)
     {
@@ -555,6 +596,24 @@ internal static class LightingFastColorPatch
         ref Vector3 cBR = ref Unsafe.Add(ref cRight, 1);
 
         float factor = Lighting.GlobalBrightness * scale * 63.75f;
+        if (AdvSimd.IsSupported && Unsafe.SizeOf<VertexColors>() == 16 && mid + mapH + 2 < colors.Length)
+        {
+            Vector128<float> vFactor = Vector128.Create(factor);
+            Vector128<float> vMid = LoadRgbVec(ref cMid);
+            Vector128<float> vUp = LoadRgbVec(ref cUp);
+            Vector128<float> vDown = LoadRgbVec(ref cDown);
+            Vector128<float> vLm = LoadRgbVec(ref cLeft) + vMid;
+            Vector128<float> vRm = LoadRgbVec(ref cRight) + vMid;
+            Vector128<float> vTL = (vUp + LoadRgbVec(ref cTL) + vLm) * vFactor;
+            Vector128<float> vTR = (vUp + LoadRgbVec(ref cTR) + vRm) * vFactor;
+            Vector128<float> vBL = (vDown + LoadRgbVec(ref cBL) + vLm) * vFactor;
+            Vector128<float> vBR = (vDown + LoadRgbVec(ref cBR) + vRm) * vFactor;
+
+            vertices = default;
+            Unsafe.As<VertexColors, Vector128<uint>>(ref vertices) = PackColor4Neon(vTL, vTR, vBL, vBR);
+            return;
+        }
+
         float lmX = cLeft.X + cMid.X, lmY = cLeft.Y + cMid.Y, lmZ = cLeft.Z + cMid.Z;
         float rmX = cRight.X + cMid.X, rmY = cRight.Y + cMid.Y, rmZ = cRight.Z + cMid.Z;
         vertices = default;
@@ -609,6 +668,25 @@ internal static class LightingFastColorPatch
         ref Vector3 v7 = ref Unsafe.Add(ref cMid, 1);
         ref Vector3 v2 = ref Unsafe.Add(ref cRight, -1);
         ref Vector3 v8 = ref Unsafe.Add(ref cRight, 1);
+
+        if (AdvSimd.IsSupported && mid + mapH + 2 < colors.Length)
+        {
+            Vector128<float> vf = Vector128.Create(factor);
+            Vector128<uint> row0 = PackColor4Neon(
+                LoadRgbVec(ref v0) * vf,
+                LoadRgbVec(ref v1) * vf,
+                LoadRgbVec(ref v2) * vf,
+                LoadRgbVec(ref cLeft) * vf);
+            Vector128<uint> row1 = PackColor4Neon(
+                LoadRgbVec(ref cMid) * vf,
+                LoadRgbVec(ref cRight) * vf,
+                LoadRgbVec(ref v6) * vf,
+                LoadRgbVec(ref v7) * vf);
+            Unsafe.WriteUnaligned(ref Unsafe.As<Color, byte>(ref outRef), row0);
+            Unsafe.WriteUnaligned(ref Unsafe.As<Color, byte>(ref Unsafe.Add(ref outRef, 4)), row1);
+            Unsafe.Add(ref outRef, 8).PackedValue = PackColor(v8.X * factor, v8.Y * factor, v8.Z * factor);
+            return;
+        }
 
         Unsafe.Add(ref outRef, 0).PackedValue = PackColor(v0.X * factor, v0.Y * factor, v0.Z * factor);
         Unsafe.Add(ref outRef, 3).PackedValue = PackColor(cLeft.X * factor, cLeft.Y * factor, cLeft.Z * factor);
@@ -696,6 +774,18 @@ internal static class LightingFastColorPatch
         ref Vector3 s1 = ref (sumUp >= sumRight ? ref cRight : ref cUp);
         ref Vector3 s2 = ref (sumDown >= sumLeft ? ref cLeft : ref cDown);
         ref Vector3 s3 = ref (sumDown >= sumRight ? ref cRight : ref cDown);
+
+        if (AdvSimd.IsSupported && mid + mapH + 1 < colors.Length)
+        {
+            Vector128<float> vf = Vector128.Create(factor);
+            Vector128<uint> packed4 = PackColor4Neon(
+                LoadRgbVec(ref s0) * vf,
+                LoadRgbVec(ref s1) * vf,
+                LoadRgbVec(ref s2) * vf,
+                LoadRgbVec(ref s3) * vf);
+            Unsafe.WriteUnaligned(ref Unsafe.As<Color, byte>(ref outRef), packed4);
+            return;
+        }
 
         Unsafe.Add(ref outRef, 0).PackedValue = PackColor(s0.X * factor, s0.Y * factor, s0.Z * factor);
         Unsafe.Add(ref outRef, 1).PackedValue = PackColor(s1.X * factor, s1.Y * factor, s1.Z * factor);

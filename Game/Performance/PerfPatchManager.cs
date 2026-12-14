@@ -339,6 +339,7 @@ public static class PerfPatchManager
         if (!Main.dedServ)
         {
             PerfFixes.ModPackFixesCoordinator.OnWorldLoad();
+            SimdDustAndLiquidPatch.OnWorldLoad();
         }
     }
 
@@ -359,6 +360,8 @@ public static class PerfPatchManager
             HudStringCachePatch.OnWorldUnload();
             AudioFastPathPatch.OnWorldUnload();
             SpatialGridAndRecipePatch.OnWorldUnload();
+            SimdDustAndLiquidPatch.OnWorldUnload();
+            PipelinedLightingAndTrailPatch.OnWorldUnload();
 
             PerfConfig cfg = CurrentConfig;
             if (!GcTuningPatch.IsInitialized)
@@ -630,6 +633,16 @@ public static class PerfPatchManager
         }
 
         foreach (IDisposable hook in AudioFastPathPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in SimdDustAndLiquidPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
+        foreach (IDisposable hook in PipelinedLightingAndTrailPatch.Install(config))
         {
             RegisterModHook(hook);
         }
