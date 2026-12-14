@@ -69,6 +69,8 @@ internal static class DynamicResolutionPatch
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_captureThisFrame")]
     private static extern ref bool FilterCaptureThisFrameRef(FilterManager self);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "OnPostDraw")]
+    private static extern ref Action? FilterOnPostDrawRef(FilterManager self);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "renderTargetCount")]
     private static extern ref int DeviceRenderTargetCountRef(GraphicsDevice dev);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "renderTargetBindings")]
@@ -78,6 +80,13 @@ internal static class DynamicResolutionPatch
     private static int _cooldownFrames;
     private static bool _captureActive;
     private static float _activeFrameScale = 1f;
+    private static float _activeScaleX = 1f;
+    private static float _activeScaleY = 1f;
+    private static bool _hasScaledScissor;
+    private static Rectangle _lastScaledScissor;
+    private static bool _checkLuminanceScreenModifiers;
+    private static bool _checkInfernumEndCapture;
+    private static bool _checkNoxusBossEndCapture;
     private static RenderTarget2D? _activeCaptureTarget;
     private static readonly RenderTarget2D?[] ScaledTargets = new RenderTarget2D?[ScaleLadder.Length];
     private static int _cachedBackbufferW;
@@ -110,18 +119,72 @@ internal static class DynamicResolutionPatch
 
         ResetState();
 
+        Type fmType = typeof(FilterManager);
+        if (fmType.GetField("_captureThisFrame", AnyFlags) is null ||
+            fmType.GetField("OnPostDraw", AnyFlags) is null)
+        {
+            return created;
+        }
+
+        MethodInfo beginCapture = PerfPatchManager.Method(fmType, nameof(FilterManager.BeginCapture), typeof(RenderTarget2D), typeof(Color));
+        MethodInfo endCapture = PerfPatchManager.Method(fmType, nameof(FilterManager.EndCapture), typeof(RenderTarget2D), typeof(RenderTarget2D), typeof(RenderTarget2D), typeof(Color));
+
+        // Refuse to bypass FilterManager.EndCapture if an unrecognized external mod hooked BeginCapture/EndCapture.
+        IlInspectionResult beginInfo = IlConflictGuard.Inspect(beginCapture);
+        if (beginInfo.HasExternalDetours || beginInfo.HasExternalILHooks)
+        {
+            Console.WriteLine("[MobilePerfDRS] Skipped: external hook on FilterManager.BeginCapture.");
+            return created;
+        }
+
+        IlInspectionResult endInfo = IlConflictGuard.Inspect(endCapture);
+        if (endInfo.HasExternalILHooks)
+        {
+            Console.WriteLine("[MobilePerfDRS] Skipped: external IL hook on FilterManager.EndCapture.");
+            return created;
+        }
+
+        bool checkLum = false;
+        bool checkInf = false;
+        bool checkNox = false;
+        if (endInfo.HasExternalDetours)
+        {
+            foreach (string src in endInfo.ExternalDetourSources)
+            {
+                if (src == "Luminance:Luminance.Core.Graphics.ScreenModifierManager.EndCaptureDetour" &&
+                    LuminancePerfPatch.CanInspectScreenModifiers)
+                {
+                    checkLum = true;
+                }
+                else if (src == InfernumPerfPatch.FilterCaptureEndCaptureSource &&
+                         InfernumPerfPatch.CanInspectEndCapture)
+                {
+                    checkInf = true;
+                }
+                else if (src == NoxusBossPerfPatch.ScreenShatterEndCaptureSource &&
+                         NoxusBossPerfPatch.CanInspectEndCapture)
+                {
+                    checkNox = true;
+                }
+                else
+                {
+                    Console.WriteLine($"[MobilePerfDRS] Skipped: external detour on FilterManager.EndCapture ({src}).");
+                    return created;
+                }
+            }
+        }
+        _checkLuminanceScreenModifiers = checkLum;
+        _checkInfernumEndCapture = checkInf;
+        _checkNoxusBossEndCapture = checkNox;
+
         // Priority 907 wraps outside GpuBandwidthFastPathPatch (902) and InstancedSpriteBatchPatch (906).
         var order = new DetourConfig("app.com.tmlpocket.perf.drs", priority: 907);
         try
         {
             created.Add(new Hook(PerfPatchManager.Method(typeof(Main), "DoDraw", typeof(GameTime)), (DoDrawHook)OnMainDoDraw, order));
-            created.Add(new Hook(PerfPatchManager.Method(typeof(FilterManager), nameof(FilterManager.CanCapture)), (FilterCanCaptureHook)OnFilterCanCapture, order));
-            created.Add(new Hook(
-                PerfPatchManager.Method(typeof(FilterManager), nameof(FilterManager.BeginCapture), typeof(RenderTarget2D), typeof(Color)),
-                (FilterBeginCaptureHook)OnFilterBeginCapture, order));
-            created.Add(new Hook(
-                PerfPatchManager.Method(typeof(FilterManager), nameof(FilterManager.EndCapture), typeof(RenderTarget2D), typeof(RenderTarget2D), typeof(RenderTarget2D), typeof(Color)),
-                (FilterEndCaptureHook)OnFilterEndCapture, order));
+            created.Add(new Hook(PerfPatchManager.Method(fmType, nameof(FilterManager.CanCapture)), (FilterCanCaptureHook)OnFilterCanCapture, order));
+            created.Add(new Hook(beginCapture, (FilterBeginCaptureHook)OnFilterBeginCapture, order));
+            created.Add(new Hook(endCapture, (FilterEndCaptureHook)OnFilterEndCapture, order));
             created.Add(new Hook(
                 PerfPatchManager.Method(typeof(SpriteBatch), nameof(SpriteBatch.Begin),
                     typeof(SpriteSortMode), typeof(BlendState), typeof(SamplerState),
@@ -148,6 +211,12 @@ internal static class DynamicResolutionPatch
         _cooldownFrames = 0;
         _captureActive = false;
         _activeFrameScale = 1f;
+        _activeScaleX = 1f;
+        _activeScaleY = 1f;
+        _hasScaledScissor = false;
+        _checkLuminanceScreenModifiers = false;
+        _checkInfernumEndCapture = false;
+        _checkNoxusBossEndCapture = false;
         _activeCaptureTarget = null;
         DisposeTargets();
         DisposeCas();
@@ -226,6 +295,7 @@ internal static class DynamicResolutionPatch
     private static void OnMainDoDraw(DoDrawOrig orig, Main self, GameTime gameTime)
     {
         _captureActive = false;
+        _hasScaledScissor = false;
         _activeCaptureTarget = null;
 
         if (Main.gameMenu || Main.mapFullscreen || Main.drawToScreen || Main.dedServ)
@@ -260,8 +330,18 @@ internal static class DynamicResolutionPatch
         finally
         {
             _captureActive = false;
+            _hasScaledScissor = false;
             _activeCaptureTarget = null;
         }
+    }
+
+    private static bool ShouldBypassDrs(FilterManager self)
+    {
+        if (FilterOnPostDrawRef(self) is not null) return true;
+        if (_checkLuminanceScreenModifiers && LuminancePerfPatch.HasActiveScreenModifiers()) return true;
+        if (_checkInfernumEndCapture && InfernumPerfPatch.HasActiveEndCaptureEffects()) return true;
+        if (_checkNoxusBossEndCapture && NoxusBossPerfPatch.HasActiveEndCaptureEffects()) return true;
+        return GpuBandwidthFastPathPatch.HasVisibleActiveFilter(self);
     }
 
     private static bool OnFilterCanCapture(FilterCanCaptureOrig orig, FilterManager self)
@@ -276,11 +356,12 @@ internal static class DynamicResolutionPatch
     private static void OnFilterBeginCapture(
         FilterBeginCaptureOrig orig, FilterManager self, RenderTarget2D screenTarget1, Color clearColor)
     {
-        // If a real scene filter is active (e.g. Moon Lord / boss distortion shader), keep native
-        // resolution for this frame so external screen shaders see exact screenTarget dimensions.
-        if (_scaleIndex <= 0 || self is null || screenTarget1 is null || GpuBandwidthFastPathPatch.HasVisibleActiveFilter(self))
+        // If a real scene filter or post-draw callback is active, keep native 1.0x resolution so
+        // external screen shaders and OnPostDraw hooks see exact screenTarget dimensions.
+        if (_scaleIndex <= 0 || self is null || screenTarget1 is null || ShouldBypassDrs(self))
         {
             _captureActive = false;
+            _hasScaledScissor = false;
             _activeCaptureTarget = null;
             orig(self!, screenTarget1!, clearColor);
             return;
@@ -294,7 +375,7 @@ internal static class DynamicResolutionPatch
         }
 
         RenderTarget2D? scaled = GetOrCreateScaledTarget(gd, screenTarget1, _scaleIndex);
-        if (scaled is null)
+        if (scaled is null || screenTarget1.Width <= 0 || screenTarget1.Height <= 0)
         {
             orig(self, screenTarget1, clearColor);
             return;
@@ -302,6 +383,9 @@ internal static class DynamicResolutionPatch
 
         FilterCaptureThisFrameRef(self) = true;
         _activeCaptureTarget = scaled;
+        _activeScaleX = (float)scaled.Width / screenTarget1.Width;
+        _activeScaleY = (float)scaled.Height / screenTarget1.Height;
+        _hasScaledScissor = false;
         _captureActive = true;
         gd.SetRenderTarget(scaled);
         gd.Clear(clearColor);
@@ -318,7 +402,9 @@ internal static class DynamicResolutionPatch
         }
 
         RenderTarget2D source = _activeCaptureTarget;
+        bool hadScaledScissor = _hasScaledScissor;
         _captureActive = false;
+        _hasScaledScissor = false;
         _activeCaptureTarget = null;
         if (self is not null)
         {
@@ -336,6 +422,10 @@ internal static class DynamicResolutionPatch
 
         int dstW = finalTexture is not null ? finalTexture.Width : gd.PresentationParameters.BackBufferWidth;
         int dstH = finalTexture is not null ? finalTexture.Height : gd.PresentationParameters.BackBufferHeight;
+        if (hadScaledScissor)
+        {
+            gd.ScissorRectangle = new Rectangle(0, 0, dstW, dstH);
+        }
         Effect? cas = TryGetCasEffect(gd);
         if (cas is not null && _casParam is not null)
         {
@@ -359,18 +449,35 @@ internal static class DynamicResolutionPatch
         SpriteSortMode sortMode, BlendState blendState, SamplerState samplerState,
         DepthStencilState depthStencilState, RasterizerState rasterizerState, Effect effect, Matrix transformMatrix)
     {
-        if (_captureActive && _activeFrameScale < 0.999f && _activeCaptureTarget is not null)
+        if (_captureActive && _activeCaptureTarget is not null &&
+            (_activeScaleX < 0.999f || _activeScaleY < 0.999f))
         {
             GraphicsDevice? gd = self.GraphicsDevice;
             if (gd is not null &&
                 DeviceRenderTargetCountRef(gd) == 1 &&
                 ReferenceEquals(DeviceRenderTargetBindingsRef(gd)[0].RenderTarget, _activeCaptureTarget))
             {
-                float s = _activeFrameScale;
-                // Scale world-space coordinates into the smaller DRS viewport so SpriteBatch's
-                // 2/Viewport.Width projection maps [0..screenWidth] -> [-1..1] with zero input drift,
-                // while leaving any mod offscreen render targets completely unscaled.
-                transformMatrix *= Matrix.CreateScale(s, s, 1f);
+                // Use the exact target/backbuffer ratio (accounts for even-pixel target rounding)
+                // so world coordinates map [0..screenWidth] -> [-1..1] with zero sub-pixel drift.
+                transformMatrix *= Matrix.CreateScale(_activeScaleX, _activeScaleY, 1f);
+
+                if (rasterizerState is not null && rasterizerState.ScissorTestEnable)
+                {
+                    Rectangle sc = gd.ScissorRectangle;
+                    if (!_hasScaledScissor || sc != _lastScaledScissor)
+                    {
+                        int tw = _activeCaptureTarget.Width;
+                        int th = _activeCaptureTarget.Height;
+                        int x = Math.Clamp((int)MathF.Floor(sc.X * _activeScaleX), 0, tw);
+                        int y = Math.Clamp((int)MathF.Floor(sc.Y * _activeScaleY), 0, th);
+                        int r = Math.Clamp((int)MathF.Ceiling(sc.Right * _activeScaleX), x, tw);
+                        int b = Math.Clamp((int)MathF.Ceiling(sc.Bottom * _activeScaleY), y, th);
+                        var scaledScissor = new Rectangle(x, y, r - x, b - y);
+                        gd.ScissorRectangle = scaledScissor;
+                        _lastScaledScissor = scaledScissor;
+                        _hasScaledScissor = true;
+                    }
+                }
             }
         }
 

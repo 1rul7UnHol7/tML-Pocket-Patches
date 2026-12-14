@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -144,12 +145,16 @@ internal static unsafe class InstancedSpriteBatchPatch
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "values")]
     private static extern ref nint EffectParamValuesRef(EffectParameter param);
 
-    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "vertexInfo")]
-    private static extern ref Array SpriteVertexInfoRef(SpriteBatch sb);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "vertexBuffer")]
+    private static extern ref DynamicVertexBuffer SpriteVertexBufferRef(SpriteBatch sb);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "indexBuffer")]
+    private static extern ref IndexBuffer SpriteIndexBufferRef(SpriteBatch sb);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "spriteMatrixTransform")]
+    private static extern ref nint SpriteMatrixTransformRef(SpriteBatch sb);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "spriteEffectPass")]
+    private static extern ref EffectPass SpriteEffectPassRef(SpriteBatch sb);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "textureInfo")]
     private static extern ref Texture2D[] SpriteTextureInfoRef(SpriteBatch sb);
-    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "spriteInfos")]
-    private static extern ref Array SpriteInfosRef(SpriteBatch sb);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "sortedSpriteInfos")]
     private static extern ref nint[] SpriteSortedInfosRef(SpriteBatch sb);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "numSprites")]
@@ -197,6 +202,66 @@ internal static unsafe class InstancedSpriteBatchPatch
     private static bool _instancingDisabledPermanently;
     private static int _spriteQuadElementSize;
 
+    // Compiled typed accessors for private nested-struct array fields (vertexInfo, spriteInfos)
+    // because [UnsafeAccessor] requires exact runtime field type matching and rejects base System.Array.
+    private static Func<SpriteBatch, Array>? _getVertexInfo;
+    private static Action<SpriteBatch, Array>? _setVertexInfo;
+    private static Func<SpriteBatch, Array>? _getSpriteInfos;
+    private static Action<SpriteBatch, Array>? _setSpriteInfos;
+    private static Type? _vertexInfoElementType;
+    private static Type? _spriteInfoElementType;
+
+    internal static bool EnsureTypedArrayAccessors()
+    {
+        if (_getVertexInfo is not null && _setVertexInfo is not null &&
+            _getSpriteInfos is not null && _setSpriteInfos is not null &&
+            _vertexInfoElementType is not null && _spriteInfoElementType is not null)
+        {
+            return true;
+        }
+
+        Type sbType = typeof(SpriteBatch);
+        FieldInfo? vField = sbType.GetField("vertexInfo", AnyFlags);
+        FieldInfo? sField = sbType.GetField("spriteInfos", AnyFlags);
+        if (vField is null || sField is null ||
+            !vField.FieldType.IsArray || !sField.FieldType.IsArray)
+        {
+            return false;
+        }
+
+        Type? vElem = vField.FieldType.GetElementType();
+        Type? sElem = sField.FieldType.GetElementType();
+        if (vElem is null || sElem is null)
+        {
+            return false;
+        }
+
+        ParameterExpression sbParam = Expression.Parameter(sbType, "sb");
+        ParameterExpression arrParam = Expression.Parameter(typeof(Array), "arr");
+
+        _getVertexInfo = Expression.Lambda<Func<SpriteBatch, Array>>(
+            Expression.Convert(Expression.Field(sbParam, vField), typeof(Array)), sbParam).Compile();
+        _setVertexInfo = Expression.Lambda<Action<SpriteBatch, Array>>(
+            Expression.Assign(Expression.Field(sbParam, vField), Expression.Convert(arrParam, vField.FieldType)),
+            sbParam, arrParam).Compile();
+        _getSpriteInfos = Expression.Lambda<Func<SpriteBatch, Array>>(
+            Expression.Convert(Expression.Field(sbParam, sField), typeof(Array)), sbParam).Compile();
+        _setSpriteInfos = Expression.Lambda<Action<SpriteBatch, Array>>(
+            Expression.Assign(Expression.Field(sbParam, sField), Expression.Convert(arrParam, sField.FieldType)),
+            sbParam, arrParam).Compile();
+        _vertexInfoElementType = vElem;
+        _spriteInfoElementType = sElem;
+        return true;
+    }
+
+    internal static void DemoteIfInstanced(SpriteBatch? batch)
+    {
+        if (batch is not null && BatchStates.TryGetValue(batch, out BatchState? state) && state.InstancedActive)
+        {
+            DemoteToVertexInfo(batch, state);
+        }
+    }
+
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
@@ -217,6 +282,14 @@ internal static unsafe class InstancedSpriteBatchPatch
         Type sbType = typeof(SpriteBatch);
         Type? quadType = sbType.GetNestedType("VertexPositionColorTexture4", AnyFlags);
         if (quadType is null || Marshal.SizeOf(quadType) != sizeof(RenderHotPathPatch.FastSpriteQuad))
+        {
+            return created;
+        }
+        if (sbType.GetField("vertexBuffer", AnyFlags) is null ||
+            sbType.GetField("indexBuffer", AnyFlags) is null ||
+            sbType.GetField("spriteMatrixTransform", AnyFlags) is null ||
+            sbType.GetField("spriteEffectPass", AnyFlags) is null ||
+            !EnsureTypedArrayAccessors())
         {
             return created;
         }
@@ -345,7 +418,12 @@ internal static unsafe class InstancedSpriteBatchPatch
         {
             if (texArr.Length >= MaxSpriteArraySize)
             {
-                FlushInstanced(self, state, forceStandard: false);
+                if (!FlushInstanced(self, state, endBatch: false))
+                {
+                    DemoteToVertexInfo(self, state);
+                    orig(self, texture, sourceX, sourceY, sourceW, sourceH, destinationX, destinationY, destinationW, destinationH, color, originX, originY, rotationSin, rotationCos, depth, effects);
+                    return;
+                }
                 texArr = SpriteTextureInfoRef(self);
             }
             else
@@ -418,7 +496,7 @@ internal static unsafe class InstancedSpriteBatchPatch
             return;
         }
 
-        if (!FlushInstanced(self, state, forceStandard: false))
+        if (!FlushInstanced(self, state, endBatch: true))
         {
             DemoteToVertexInfo(self, state);
             orig(self);
@@ -426,9 +504,8 @@ internal static unsafe class InstancedSpriteBatchPatch
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static bool FlushInstanced(SpriteBatch self, BatchState state, bool forceStandard)
+    private static bool FlushInstanced(SpriteBatch self, BatchState state, bool endBatch)
     {
-        if (forceStandard) return false;
         GraphicsDevice gd = self.GraphicsDevice;
         SharedResources? shared = TryGetSharedResources(gd);
         if (shared is null) return false;
@@ -437,7 +514,7 @@ internal static unsafe class InstancedSpriteBatchPatch
         int totalSprites = numSprites;
         if (totalSprites <= 0)
         {
-            state.InstancedActive = false;
+            if (endBatch) state.InstancedActive = false;
             return true;
         }
 
@@ -525,24 +602,44 @@ internal static unsafe class InstancedSpriteBatchPatch
             remaining -= chunk;
         }
 
+        // Restore SpriteBatch's standard VB/IB and SpriteEffect pass so downstream callers
+        // (e.g. TileBatch.DrawBatch writing to GetVertexBuffers()[0]) see vanilla bindings.
+        if (SpriteVertexBufferRef(self) is { } sbVb)
+        {
+            gd.SetVertexBuffer(sbVb);
+        }
+        if (SpriteIndexBufferRef(self) is { } sbIb)
+        {
+            gd.Indices = sbIb;
+        }
+        nint sbMatPtr = SpriteMatrixTransformRef(self);
+        if (sbMatPtr != 0)
+        {
+            Buffer.MemoryCopy(mat, (void*)sbMatPtr, 64, 64);
+        }
+        SpriteEffectPassRef(self)?.Apply();
+
         numSprites = 0;
-        state.InstancedActive = false;
+        if (endBatch)
+        {
+            state.InstancedActive = false;
+        }
         return true;
     }
 
     private static void GrowSpriteBatchArrays(SpriteBatch self, BatchState state, int newSize)
     {
-        ref Array vArr = ref SpriteVertexInfoRef(self);
-        Array newV = Array.CreateInstance(vArr.GetType().GetElementType()!, newSize);
-        Array.Copy(vArr, newV, vArr.Length);
-        vArr = newV;
+        Array vArr = _getVertexInfo!(self);
+        Array newV = Array.CreateInstance(_vertexInfoElementType!, newSize);
+        Array.Copy(vArr, newV, Math.Min(vArr.Length, newSize));
+        _setVertexInfo!(self, newV);
 
         Array.Resize(ref SpriteTextureInfoRef(self), newSize);
 
-        ref Array infoArr = ref SpriteInfosRef(self);
-        Array newInfo = Array.CreateInstance(infoArr.GetType().GetElementType()!, newSize);
-        Array.Copy(infoArr, newInfo, infoArr.Length);
-        infoArr = newInfo;
+        Array infoArr = _getSpriteInfos!(self);
+        Array newInfo = Array.CreateInstance(_spriteInfoElementType!, newSize);
+        Array.Copy(infoArr, newInfo, Math.Min(infoArr.Length, newSize));
+        _setSpriteInfos!(self, newInfo);
 
         Array.Resize(ref SpriteSortedInfosRef(self), newSize);
         Array.Resize(ref state.Instances, newSize);
@@ -550,7 +647,8 @@ internal static unsafe class InstancedSpriteBatchPatch
 
     /// <summary>
     /// Losslessly expands buffered <see cref="SpriteInstance40"/> items back into FNA's
-    /// <c>vertexInfo</c> 4-vertex quad array when a batch is demoted (small batch or rotated sprite).
+    /// <c>vertexInfo</c> 4-vertex quad array when a batch is demoted (small batch, rotated sprite,
+    /// or direct <c>vertexInfo</c> access by <c>EntityReplayPatch</c>).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void DemoteToVertexInfo(SpriteBatch self, BatchState state)
@@ -559,7 +657,12 @@ internal static unsafe class InstancedSpriteBatchPatch
         int count = SpriteNumSpritesRef(self);
         if (count <= 0) return;
 
-        Array vArr = SpriteVertexInfoRef(self);
+        Array vArr = _getVertexInfo!(self);
+        if (vArr.Length < count)
+        {
+            GrowSpriteBatchArrays(self, state, Math.Max(count, vArr.Length * 2));
+            vArr = _getVertexInfo!(self);
+        }
         ref byte rawBase = ref MemoryMarshal.GetArrayDataReference(vArr);
         fixed (byte* dstBytes = &rawBase)
         fixed (SpriteInstance40* srcBase = &state.Instances[0])

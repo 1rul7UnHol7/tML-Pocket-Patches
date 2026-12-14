@@ -39,6 +39,7 @@ internal static class PersistentJitWarmupPatch
         "ModifyLightingBrightness", "ModifyLight", "SpecialDraw",
     };
 
+    private static readonly object ManifestIoLock = new();
     private static int _runEpoch;
     private static volatile bool _startedThisSession;
 
@@ -70,7 +71,18 @@ internal static class PersistentJitWarmupPatch
         string? path = ResolveManifestPath();
         if (string.IsNullOrEmpty(path)) return;
 
-        ThreadPool.UnsafeQueueUserWorkItem(static state => PersistModManifest((string)state!), path);
+        // Snapshot loaded mod metadata synchronously on the game thread so background I/O
+        // never races with ModLoader.Unload().
+        List<string> entries = CollectModManifestEntries();
+        if (entries.Count == 0) return;
+
+        ThreadPool.UnsafeQueueUserWorkItem(
+            static state =>
+            {
+                var (manifestPath, lines) = ((string, List<string>))state!;
+                WriteModManifest(manifestPath, lines);
+            },
+            (path, entries));
     }
 
     private static void StartBackgroundWarmup(int epoch)
@@ -155,7 +167,13 @@ internal static class PersistentJitWarmupPatch
             {
                 Dictionary<string, Assembly> loadedByName = BuildLoadedModAssemblyMap();
                 string[] lines;
-                try { lines = File.ReadAllLines(manifestPath); }
+                try
+                {
+                    lock (ManifestIoLock)
+                    {
+                        lines = File.Exists(manifestPath) ? File.ReadAllLines(manifestPath) : Array.Empty<string>();
+                    }
+                }
                 catch { lines = Array.Empty<string>(); }
 
                 for (int i = 0; i < lines.Length; i++)
@@ -187,8 +205,8 @@ internal static class PersistentJitWarmupPatch
                         {
                             prepared++;
                             persistedHits++;
+                            break;
                         }
-                        break;
                     }
                 }
             }
@@ -262,15 +280,15 @@ internal static class PersistentJitWarmupPatch
         return map;
     }
 
-    private static void PersistModManifest(string path)
+    private static List<string> CollectModManifestEntries()
     {
+        var entries = new List<string>(MaxPersistedModEntries);
         try
         {
             Mod[]? mods = ModLoader.Mods;
-            if (mods is null || mods.Length == 0) return;
+            if (mods is null || mods.Length == 0) return entries;
 
             var hotNames = new HashSet<string>(HotModMethodNames, StringComparer.Ordinal);
-            var entries = new List<string>(MaxPersistedModEntries);
 
             for (int i = 0; i < mods.Length && entries.Count < MaxPersistedModEntries; i++)
             {
@@ -308,14 +326,26 @@ internal static class PersistentJitWarmupPatch
                     }
                 }
             }
+        }
+        catch
+        {
+        }
 
-            if (entries.Count == 0) return;
+        return entries;
+    }
 
-            string? dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            string tmp = path + ".tmp";
-            File.WriteAllLines(tmp, entries);
-            File.Move(tmp, path, overwrite: true);
+    private static void WriteModManifest(string path, List<string> entries)
+    {
+        try
+        {
+            lock (ManifestIoLock)
+            {
+                string? dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                string tmp = path + ".tmp";
+                File.WriteAllLines(tmp, entries);
+                File.Move(tmp, path, overwrite: true);
+            }
         }
         catch
         {

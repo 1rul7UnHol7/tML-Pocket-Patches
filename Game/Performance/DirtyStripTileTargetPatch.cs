@@ -36,11 +36,15 @@ internal static unsafe class DirtyStripTileTargetPatch
 
     private const float LightDiffThreshold = 0.012f; // ~3/255 channel delta
     private const float MaxDirtyAreaRatio = 0.45f;
+    private const int HitTypeTile = 1;
+    private const int HitTypeWall = 2;
 
     private delegate void MainNoArgOrig(Main self);
     private delegate void MainNoArgHook(MainNoArgOrig orig, Main self);
     private delegate void SquareFrameOrig(int i, int j, bool resetFrame);
     private delegate void SquareFrameHook(SquareFrameOrig orig, int i, int j, bool resetFrame);
+    private delegate void PaintPrepareOrig(TilePaintSystemV2 self);
+    private delegate void PaintPrepareHook(PaintPrepareOrig orig, TilePaintSystemV2 self);
 
     private static readonly RasterizerState ScissorRasterizer = new RasterizerState
     {
@@ -56,9 +60,17 @@ internal static unsafe class DirtyStripTileTargetPatch
     private static extern ref Rectangle EngineActiveAreaRef(LightingEngine engine);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_colors")]
     private static extern ref Vector3[] LightMapColorsRef(LightMap map);
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "RenderBlack")]
+    private static extern void CallRenderBlack(Main self);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "order")]
+    private static extern ref int[] HitTileOrderRef(HitTile hitTile);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_requests")]
+    private static extern ref List<TilePaintSystemV2.ARenderTargetHolder> PaintRequestsRef(TilePaintSystemV2 paintSystem);
 
     private static LightingEngine? _lightingEngine;
     private static bool _lightingEngineResolved;
+    private static bool _hasPaintRequestsField;
+    private static bool _hasHitTileOrderField;
 
     // ---- Shared edit & invalidation tracking ----
     private static bool _wallEditDirty;
@@ -72,6 +84,9 @@ internal static unsafe class DirtyStripTileTargetPatch
     private static int _wallScreenX, _wallScreenY, _wallOffScreen;
     private static int _wallWidth, _wallHeight;
     private static Vector2 _wallZoom;
+    private static float _wallBrightness;
+    private static int _wallVisualFlags;
+    private static bool _wallHadCrack;
     private static bool _wallSawAnimated;
     private static Vector3[] _wallPrevLight = Array.Empty<Vector3>();
     private static Rectangle _wallPrevLightArea;
@@ -81,6 +96,9 @@ internal static unsafe class DirtyStripTileTargetPatch
     private static bool _tileValid;
     private static int _tileScreenX, _tileScreenY, _tileOffScreen;
     private static Vector2 _tileZoom;
+    private static float _tileBrightness;
+    private static int _tileVisualFlags;
+    private static bool _tileHadCrack;
     private static Vector3[] _tilePrevLight = Array.Empty<Vector3>();
     private static Rectangle _tilePrevLightArea;
     private static int _tilePrevLightHeight;
@@ -89,6 +107,9 @@ internal static unsafe class DirtyStripTileTargetPatch
     private static bool _tile2Valid;
     private static int _tile2ScreenX, _tile2ScreenY, _tile2OffScreen;
     private static Vector2 _tile2Zoom;
+    private static float _tile2Brightness;
+    private static int _tile2VisualFlags;
+    private static bool _tile2HadCrack;
     private static Vector3[] _tile2PrevLight = Array.Empty<Vector3>();
     private static Rectangle _tile2PrevLightArea;
     private static int _tile2PrevLightHeight;
@@ -132,6 +153,14 @@ internal static unsafe class DirtyStripTileTargetPatch
             created.Add(new Hook(PerfPatchManager.Method(typeof(Main), "ReleaseTargets"), (MainNoArgHook)OnTargetsReset, order));
             created.Add(new Hook(PerfPatchManager.Method(typeof(WorldGen), "SquareTileFrame", typeof(int), typeof(int), typeof(bool)), (SquareFrameHook)OnSquareTileFrame, order));
             created.Add(new Hook(PerfPatchManager.Method(typeof(WorldGen), "SquareWallFrame", typeof(int), typeof(int), typeof(bool)), (SquareFrameHook)OnSquareWallFrame, order));
+
+            _hasPaintRequestsField = typeof(TilePaintSystemV2).GetField("_requests", AnyFlags) is not null;
+            _hasHitTileOrderField = typeof(HitTile).GetField("order", AnyFlags) is not null;
+            if (_hasPaintRequestsField &&
+                typeof(TilePaintSystemV2).GetMethod(nameof(TilePaintSystemV2.PrepareAllRequests), AnyFlags, null, Type.EmptyTypes, null) is { } prepPaint)
+            {
+                created.Add(new Hook(prepPaint, (PaintPrepareHook)OnPrepareAllPaintRequests, order));
+            }
 
             created.Insert(0, new StateResetDisposable());
             Console.WriteLine(
@@ -178,7 +207,8 @@ internal static unsafe class DirtyStripTileTargetPatch
         {
             MethodInfo? renderTiles = typeof(Main).GetMethod("RenderTiles", AnyFlags, null, Type.EmptyTypes, null);
             MethodInfo? renderTiles2 = typeof(Main).GetMethod("RenderTiles2", AnyFlags, null, Type.EmptyTypes, null);
-            _allowTileSkip = renderTiles is not null && !HasExternalHooks(renderTiles);
+            MethodInfo? renderBlack = typeof(Main).GetMethod("RenderBlack", AnyFlags, null, Type.EmptyTypes, null);
+            _allowTileSkip = renderTiles is not null && renderBlack is not null && !HasExternalHooks(renderTiles);
             _allowTile2Skip = renderTiles2 is not null && !HasExternalHooks(renderTiles2);
         }
         catch
@@ -218,6 +248,84 @@ internal static unsafe class DirtyStripTileTargetPatch
         _tileValid = false;
         _tile2Valid = false;
         orig(self);
+    }
+
+    private static void OnPrepareAllPaintRequests(PaintPrepareOrig orig, TilePaintSystemV2 self)
+    {
+        if (self is not null && PaintRequestsRef(self).Count > 0)
+        {
+            _wallValid = false;
+            _tileValid = false;
+            _tile2Valid = false;
+        }
+        orig(self!);
+    }
+
+    private static bool HasPendingPaintRequests()
+    {
+        if (!_hasPaintRequestsField) return false;
+        TilePaintSystemV2? tps = Main.instance?.TilePaintSystem;
+        return tps is not null && PaintRequestsRef(tps).Count > 0;
+    }
+
+    private static int CaptureVisualFlags()
+    {
+        int flags = Main.ShouldShowInvisibleWalls() ? 1 : 0;
+        Player? p = Main.LocalPlayer;
+        if (p is not null)
+        {
+            if (p.findTreasure) flags |= 1 << 1;
+            if (p.dangerSense) flags |= 1 << 2;
+            if (p.biomeSight) flags |= 1 << 3;
+        }
+        return flags;
+    }
+
+    private static bool HasActiveHitCrack(HitTile? ht, int hitType)
+    {
+        if (ht is null) return false;
+        HitTile.HitTileObject[]? data = ht.data;
+        if (data is null) return false;
+
+        if (_hasHitTileOrderField)
+        {
+            int[]? order = HitTileOrderRef(ht);
+            if (order is not null)
+            {
+                int len = Math.Min(data.Length, order.Length);
+                for (int i = 0; i < len; i++)
+                {
+                    int idx = order[i];
+                    if ((uint)idx >= (uint)data.Length) continue;
+                    HitTile.HitTileObject? obj = data[idx];
+                    if (obj is null) continue;
+                    if (obj.type == hitType && obj.damage > 0) return true;
+                    if (i != 0 && obj.type == 0) break;
+                }
+                return false;
+            }
+        }
+
+        for (int i = 0; i < data.Length; i++)
+        {
+            HitTile.HitTileObject? obj = data[i];
+            if (obj is not null && obj.type == hitType && obj.damage > 0) return true;
+        }
+        return false;
+    }
+
+    private static bool HasActiveWallCracks()
+    {
+        Player? p = Main.LocalPlayer;
+        if (p is null) return false;
+        return HasActiveHitCrack(p.hitTile, HitTypeWall) || HasActiveHitCrack(p.hitReplace, HitTypeWall);
+    }
+
+    private static bool HasActiveTileCracks()
+    {
+        Player? p = Main.LocalPlayer;
+        if (p is null) return false;
+        return HasActiveHitCrack(p.hitTile, HitTypeTile) || HasActiveHitCrack(p.hitReplace, HitTypeTile);
     }
 
     private static void OnSquareTileFrame(SquareFrameOrig orig, int i, int j, bool resetFrame)
@@ -270,7 +378,11 @@ internal static unsafe class DirtyStripTileTargetPatch
         }
 
         LightingEngine? engine = Lighting.Mode == LightMode.Color ? GetLightingEngine() : null;
-        if (engine is null || Main.renderNow || _wallSawAnimated || IsHammeringWalls())
+        float curBrightness = Lighting.GlobalBrightness;
+        int curVisualFlags = CaptureVisualFlags();
+        bool hasWallCrack = HasActiveWallCracks();
+        if (engine is null || Main.renderNow || _wallSawAnimated || IsHammeringWalls() ||
+            hasWallCrack || _wallHadCrack || HasPendingPaintRequests())
         {
             FullRenderWallsAndSnapshot(orig, self, engine);
             return;
@@ -283,7 +395,8 @@ internal static unsafe class DirtyStripTileTargetPatch
         int rtH = self.wallTarget.Height;
         Vector2 zoom = Main.GameViewMatrix.Zoom;
 
-        if (!_wallValid || _wallOffScreen != offScreen || _wallWidth != rtW || _wallHeight != rtH || _wallZoom != zoom)
+        if (!_wallValid || _wallOffScreen != offScreen || _wallWidth != rtW || _wallHeight != rtH ||
+            _wallZoom != zoom || _wallBrightness != curBrightness || _wallVisualFlags != curVisualFlags)
         {
             FullRenderWallsAndSnapshot(orig, self, engine);
             return;
@@ -476,6 +589,9 @@ internal static unsafe class DirtyStripTileTargetPatch
         _wallWidth = rtW;
         _wallHeight = rtH;
         _wallZoom = zoom;
+        _wallBrightness = curBrightness;
+        _wallVisualFlags = curVisualFlags;
+        _wallHadCrack = false;
         _wallSawAnimated = sawAnimated;
         _wallEditDirty = false;
         SnapshotLightMap(curColors, curArea, curHeight, ref _wallPrevLight, out _wallPrevLightArea, out _wallPrevLightHeight);
@@ -503,6 +619,9 @@ internal static unsafe class DirtyStripTileTargetPatch
         _wallWidth = self.wallTarget.Width;
         _wallHeight = self.wallTarget.Height;
         _wallZoom = Main.GameViewMatrix.Zoom;
+        _wallBrightness = Lighting.GlobalBrightness;
+        _wallVisualFlags = CaptureVisualFlags();
+        _wallHadCrack = HasActiveWallCracks();
         _wallSawAnimated = WorldRenderFastPathPatch.LastWallDrawSawAnimated;
         _wallValid = true;
     }
@@ -583,8 +702,11 @@ internal static unsafe class DirtyStripTileTargetPatch
             self, self.tileTarget,
             ref _tileValid, ref _tileEditDirty,
             ref _tileScreenX, ref _tileScreenY, ref _tileOffScreen, ref _tileZoom,
+            ref _tileBrightness, ref _tileVisualFlags, ref _tileHadCrack,
             ref _tilePrevLight, ref _tilePrevLightArea, ref _tilePrevLightHeight, ref _tilePrevAnimFrames))
         {
+            // Vanilla Main.RenderTiles() calls RenderBlack() at the end to refresh blackTarget.
+            CallRenderBlack(self);
             return;
         }
 
@@ -594,6 +716,7 @@ internal static unsafe class DirtyStripTileTargetPatch
             self.tileTarget,
             ref _tileValid,
             out _tileScreenX, out _tileScreenY, out _tileOffScreen, out _tileZoom,
+            out _tileBrightness, out _tileVisualFlags, out _tileHadCrack,
             ref _tilePrevLight, out _tilePrevLightArea, out _tilePrevLightHeight, ref _tilePrevAnimFrames);
     }
 
@@ -603,6 +726,7 @@ internal static unsafe class DirtyStripTileTargetPatch
             self, self.tile2Target,
             ref _tile2Valid, ref _tile2EditDirty,
             ref _tile2ScreenX, ref _tile2ScreenY, ref _tile2OffScreen, ref _tile2Zoom,
+            ref _tile2Brightness, ref _tile2VisualFlags, ref _tile2HadCrack,
             ref _tile2PrevLight, ref _tile2PrevLightArea, ref _tile2PrevLightHeight, ref _tile2PrevAnimFrames))
         {
             return;
@@ -614,6 +738,7 @@ internal static unsafe class DirtyStripTileTargetPatch
             self.tile2Target,
             ref _tile2Valid,
             out _tile2ScreenX, out _tile2ScreenY, out _tile2OffScreen, out _tile2Zoom,
+            out _tile2Brightness, out _tile2VisualFlags, out _tile2HadCrack,
             ref _tile2PrevLight, out _tile2PrevLightArea, out _tile2PrevLightHeight, ref _tile2PrevAnimFrames);
     }
 
@@ -621,6 +746,7 @@ internal static unsafe class DirtyStripTileTargetPatch
         Main self, RenderTarget2D? target,
         ref bool valid, ref bool editDirty,
         ref int prevX, ref int prevY, ref int prevOffScreen, ref Vector2 prevZoom,
+        ref float prevBrightness, ref int prevVisualFlags, ref bool prevHadCrack,
         ref Vector3[] prevLight, ref Rectangle prevLightArea, ref int prevLightHeight,
         ref int[] prevAnimFrames)
     {
@@ -629,15 +755,24 @@ internal static unsafe class DirtyStripTileTargetPatch
             return false;
         }
 
+        if (HasPendingPaintRequests() || prevHadCrack || HasActiveTileCracks())
+        {
+            return false;
+        }
+
         Player? p = Main.LocalPlayer;
-        if (p is not null && p.itemAnimation > 0 && p.HeldItem is not null && p.HeldItem.pick > 0)
+        if (p is not null && p.itemAnimation > 0 && p.HeldItem is not null &&
+            (p.HeldItem.pick > 0 || p.HeldItem.axe > 0))
         {
             return false;
         }
 
         int curX = (int)Main.screenPosition.X;
         int curY = (int)Main.screenPosition.Y;
-        if (curX != prevX || curY != prevY || Main.offScreenRange != prevOffScreen || Main.GameViewMatrix.Zoom != prevZoom)
+        if (curX != prevX || curY != prevY || Main.offScreenRange != prevOffScreen ||
+            Main.GameViewMatrix.Zoom != prevZoom ||
+            Lighting.GlobalBrightness != prevBrightness ||
+            CaptureVisualFlags() != prevVisualFlags)
         {
             return false;
         }
@@ -669,6 +804,7 @@ internal static unsafe class DirtyStripTileTargetPatch
         RenderTarget2D? target,
         ref bool valid,
         out int screenX, out int screenY, out int offScreen, out Vector2 zoom,
+        out float brightness, out int visualFlags, out bool hadCrack,
         ref Vector3[] prevLight, out Rectangle prevLightArea, out int prevLightHeight,
         ref int[] prevAnimFrames)
     {
@@ -676,6 +812,9 @@ internal static unsafe class DirtyStripTileTargetPatch
         screenY = (int)Main.screenPosition.Y;
         offScreen = Main.offScreenRange;
         zoom = Main.GameViewMatrix.Zoom;
+        brightness = Lighting.GlobalBrightness;
+        visualFlags = CaptureVisualFlags();
+        hadCrack = HasActiveTileCracks();
         prevLightArea = default;
         prevLightHeight = 0;
 
@@ -748,90 +887,229 @@ internal static unsafe class DirtyStripTileTargetPatch
             return true;
         }
 
-        int overlapMinX = Math.Max(xStart, Math.Max(curArea.Left, prevArea.Left));
-        int overlapMaxX = Math.Min(xEnd, Math.Min(curArea.Right, prevArea.Right));
-        int overlapMinY = Math.Max(yStart, Math.Max(curArea.Top, prevArea.Top));
-        int overlapMaxY = Math.Min(yEnd, Math.Min(curArea.Bottom, prevArea.Bottom));
-        if (overlapMinX >= overlapMaxX || overlapMinY >= overlapMaxY)
+        int curMinX = Math.Max(xStart, curArea.Left);
+        int curMaxX = Math.Min(xEnd, curArea.Right);
+        int curMinY = Math.Max(yStart, curArea.Top);
+        int curMaxY = Math.Min(yEnd, curArea.Bottom);
+        int prevMinX = Math.Max(xStart, prevArea.Left);
+        int prevMaxX = Math.Min(xEnd, prevArea.Right);
+        int prevMinY = Math.Max(yStart, prevArea.Top);
+        int prevMaxY = Math.Min(yEnd, prevArea.Bottom);
+
+        if (curMinX >= curMaxX || curMinY >= curMaxY)
         {
             dirtyMinX = xStart; dirtyMaxX = xEnd - 1;
             dirtyMinY = yStart; dirtyMaxY = yEnd - 1;
             return true;
         }
 
-        int rows = overlapMaxY - overlapMinY;
-        int floatLen = rows * 3;
-        bool useNeon = AdvSimd.IsSupported && floatLen >= 4;
+        int overlapMinX = Math.Max(curMinX, prevMinX);
+        int overlapMaxX = Math.Min(curMaxX, prevMaxX);
+        int overlapMinY = Math.Max(curMinY, prevMinY);
+        int overlapMaxY = Math.Min(curMaxY, prevMaxY);
+        bool hasOverlap = overlapMinX < overlapMaxX && overlapMinY < overlapMaxY;
+
+        bool useNeon = AdvSimd.IsSupported;
         Vector128<float> threshVec = useNeon ? Vector128.Create(LightDiffThreshold) : default;
 
         fixed (Vector3* curBase = curColors)
         fixed (Vector3* prevBase = prevColors)
         {
-            for (int wx = overlapMinX; wx < overlapMaxX; wx++)
+            // 1) Scan all visible columns inside curArea: overlapping band vs prevColors,
+            //    and newly entered bands outside prevArea directly against zero.
+            for (int wx = curMinX; wx < curMaxX; wx++)
             {
-                int curColStart = (wx - curArea.X) * curHeight + (overlapMinY - curArea.Y);
-                int prevColStart = (wx - prevArea.X) * prevHeight + (overlapMinY - prevArea.Y);
-                if (curColStart < 0 || curColStart + rows > curColors.Length ||
-                    prevColStart < 0 || prevColStart + rows > prevColors.Length)
+                bool colInPrev = hasOverlap && wx >= overlapMinX && wx < overlapMaxX;
+                if (!colInPrev)
                 {
+                    ScanColumnBandAgainstZero(
+                        curBase, curColors.Length, curArea, curHeight,
+                        wx, curMinY, curMaxY, useNeon, threshVec,
+                        ref dirtyMinX, ref dirtyMaxX, ref dirtyMinY, ref dirtyMaxY);
                     continue;
                 }
 
-                float* cf = (float*)(curBase + curColStart);
-                float* pf = (float*)(prevBase + prevColStart);
-
-                int firstFloatDiff = -1;
-                int lastFloatDiff = -1;
-
-                if (useNeon)
+                if (curMinY < overlapMinY)
                 {
-                    int f = 0;
-                    int vecEnd = floatLen - 3;
-                    // Fast SIMD scan to find if this column has ANY light change at all (~95% skip immediately).
-                    for (; f < vecEnd; f += 4)
-                    {
-                        Vector128<float> diff = AdvSimd.Abs(AdvSimd.Subtract(AdvSimd.LoadVector128(cf + f), AdvSimd.LoadVector128(pf + f)));
-                        Vector128<uint> gt = AdvSimd.CompareGreaterThan(diff, threshVec).AsUInt32();
-                        if ((gt.AsUInt64().GetElement(0) | gt.AsUInt64().GetElement(1)) != 0UL)
-                        {
-                            if (firstFloatDiff < 0) firstFloatDiff = f;
-                            lastFloatDiff = f + 3;
-                        }
-                    }
-                    for (; f < floatLen; f++)
-                    {
-                        if (MathF.Abs(cf[f] - pf[f]) > LightDiffThreshold)
-                        {
-                            if (firstFloatDiff < 0) firstFloatDiff = f;
-                            lastFloatDiff = f;
-                        }
-                    }
-                }
-                else
-                {
-                    for (int f = 0; f < floatLen; f++)
-                    {
-                        if (MathF.Abs(cf[f] - pf[f]) > LightDiffThreshold)
-                        {
-                            if (firstFloatDiff < 0) firstFloatDiff = f;
-                            lastFloatDiff = f;
-                        }
-                    }
+                    ScanColumnBandAgainstZero(
+                        curBase, curColors.Length, curArea, curHeight,
+                        wx, curMinY, overlapMinY, useNeon, threshVec,
+                        ref dirtyMinX, ref dirtyMaxX, ref dirtyMinY, ref dirtyMaxY);
                 }
 
-                if (firstFloatDiff >= 0)
+                int rows = overlapMaxY - overlapMinY;
+                int curColStart = (wx - curArea.X) * curHeight + (overlapMinY - curArea.Y);
+                int prevColStart = (wx - prevArea.X) * prevHeight + (overlapMinY - prevArea.Y);
+                if (curColStart >= 0 && curColStart + rows <= curColors.Length &&
+                    prevColStart >= 0 && prevColStart + rows <= prevColors.Length)
                 {
-                    int minWy = overlapMinY + (firstFloatDiff / 3);
-                    int maxWy = overlapMinY + Math.Min(rows - 1, lastFloatDiff / 3);
-                    if (wx < dirtyMinX) dirtyMinX = wx;
-                    if (wx > dirtyMaxX) dirtyMaxX = wx;
-                    if (minWy < dirtyMinY) dirtyMinY = minWy;
-                    if (maxWy > dirtyMaxY) dirtyMaxY = maxWy;
+                    ScanColumnBandDiff(
+                        (float*)(curBase + curColStart), (float*)(prevBase + prevColStart),
+                        wx, overlapMinY, rows, useNeon, threshVec,
+                        ref dirtyMinX, ref dirtyMaxX, ref dirtyMinY, ref dirtyMaxY);
+                }
+
+                if (overlapMaxY < curMaxY)
+                {
+                    ScanColumnBandAgainstZero(
+                        curBase, curColors.Length, curArea, curHeight,
+                        wx, overlapMaxY, curMaxY, useNeon, threshVec,
+                        ref dirtyMinX, ref dirtyMaxX, ref dirtyMinY, ref dirtyMaxY);
+                }
+            }
+
+            // 2) Scan any visible tiles that were lit in prevArea but fell outside curArea (now zero).
+            if (prevMinX < prevMaxX && prevMinY < prevMaxY)
+            {
+                for (int wx = prevMinX; wx < prevMaxX; wx++)
+                {
+                    bool colInCur = hasOverlap && wx >= overlapMinX && wx < overlapMaxX;
+                    if (!colInCur)
+                    {
+                        ScanColumnBandAgainstZero(
+                            prevBase, prevColors.Length, prevArea, prevHeight,
+                            wx, prevMinY, prevMaxY, useNeon, threshVec,
+                            ref dirtyMinX, ref dirtyMaxX, ref dirtyMinY, ref dirtyMaxY);
+                        continue;
+                    }
+
+                    if (prevMinY < overlapMinY)
+                    {
+                        ScanColumnBandAgainstZero(
+                            prevBase, prevColors.Length, prevArea, prevHeight,
+                            wx, prevMinY, overlapMinY, useNeon, threshVec,
+                            ref dirtyMinX, ref dirtyMaxX, ref dirtyMinY, ref dirtyMaxY);
+                    }
+                    if (overlapMaxY < prevMaxY)
+                    {
+                        ScanColumnBandAgainstZero(
+                            prevBase, prevColors.Length, prevArea, prevHeight,
+                            wx, overlapMaxY, prevMaxY, useNeon, threshVec,
+                            ref dirtyMinX, ref dirtyMaxX, ref dirtyMinY, ref dirtyMaxY);
+                    }
                 }
             }
         }
 
         return dirtyMinX <= dirtyMaxX;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ScanColumnBandDiff(
+        float* cf, float* pf,
+        int wx, int startWy, int rows, bool useNeon, Vector128<float> threshVec,
+        ref int dirtyMinX, ref int dirtyMaxX, ref int dirtyMinY, ref int dirtyMaxY)
+    {
+        int floatLen = rows * 3;
+        int firstFloatDiff = -1;
+        int lastFloatDiff = -1;
+
+        if (useNeon && floatLen >= 4)
+        {
+            int f = 0;
+            int vecEnd = floatLen - 3;
+            for (; f < vecEnd; f += 4)
+            {
+                Vector128<float> diff = AdvSimd.Abs(AdvSimd.Subtract(AdvSimd.LoadVector128(cf + f), AdvSimd.LoadVector128(pf + f)));
+                Vector128<uint> gt = AdvSimd.CompareGreaterThan(diff, threshVec).AsUInt32();
+                if ((gt.AsUInt64().GetElement(0) | gt.AsUInt64().GetElement(1)) != 0UL)
+                {
+                    if (firstFloatDiff < 0) firstFloatDiff = f;
+                    lastFloatDiff = f + 3;
+                }
+            }
+            for (; f < floatLen; f++)
+            {
+                if (MathF.Abs(cf[f] - pf[f]) > LightDiffThreshold)
+                {
+                    if (firstFloatDiff < 0) firstFloatDiff = f;
+                    lastFloatDiff = f;
+                }
+            }
+        }
+        else
+        {
+            for (int f = 0; f < floatLen; f++)
+            {
+                if (MathF.Abs(cf[f] - pf[f]) > LightDiffThreshold)
+                {
+                    if (firstFloatDiff < 0) firstFloatDiff = f;
+                    lastFloatDiff = f;
+                }
+            }
+        }
+
+        if (firstFloatDiff >= 0)
+        {
+            int minWy = startWy + (firstFloatDiff / 3);
+            int maxWy = startWy + Math.Min(rows - 1, lastFloatDiff / 3);
+            if (wx < dirtyMinX) dirtyMinX = wx;
+            if (wx > dirtyMaxX) dirtyMaxX = wx;
+            if (minWy < dirtyMinY) dirtyMinY = minWy;
+            if (maxWy > dirtyMaxY) dirtyMaxY = maxWy;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ScanColumnBandAgainstZero(
+        Vector3* bufBase, int bufLen, Rectangle area, int height,
+        int wx, int startWy, int endWy, bool useNeon, Vector128<float> threshVec,
+        ref int dirtyMinX, ref int dirtyMaxX, ref int dirtyMinY, ref int dirtyMaxY)
+    {
+        int rows = endWy - startWy;
+        if (rows <= 0) return;
+        int colStart = (wx - area.X) * height + (startWy - area.Y);
+        if (colStart < 0 || colStart + rows > bufLen) return;
+
+        float* cf = (float*)(bufBase + colStart);
+        int floatLen = rows * 3;
+        int firstFloatDiff = -1;
+        int lastFloatDiff = -1;
+
+        if (useNeon && floatLen >= 4)
+        {
+            int f = 0;
+            int vecEnd = floatLen - 3;
+            for (; f < vecEnd; f += 4)
+            {
+                Vector128<float> val = AdvSimd.Abs(AdvSimd.LoadVector128(cf + f));
+                Vector128<uint> gt = AdvSimd.CompareGreaterThan(val, threshVec).AsUInt32();
+                if ((gt.AsUInt64().GetElement(0) | gt.AsUInt64().GetElement(1)) != 0UL)
+                {
+                    if (firstFloatDiff < 0) firstFloatDiff = f;
+                    lastFloatDiff = f + 3;
+                }
+            }
+            for (; f < floatLen; f++)
+            {
+                if (MathF.Abs(cf[f]) > LightDiffThreshold)
+                {
+                    if (firstFloatDiff < 0) firstFloatDiff = f;
+                    lastFloatDiff = f;
+                }
+            }
+        }
+        else
+        {
+            for (int f = 0; f < floatLen; f++)
+            {
+                if (MathF.Abs(cf[f]) > LightDiffThreshold)
+                {
+                    if (firstFloatDiff < 0) firstFloatDiff = f;
+                    lastFloatDiff = f;
+                }
+            }
+        }
+
+        if (firstFloatDiff >= 0)
+        {
+            int minWy = startWy + (firstFloatDiff / 3);
+            int maxWy = startWy + Math.Min(rows - 1, lastFloatDiff / 3);
+            if (wx < dirtyMinX) dirtyMinX = wx;
+            if (wx > dirtyMaxX) dirtyMaxX = wx;
+            if (minWy < dirtyMinY) dirtyMinY = minWy;
+            if (maxWy > dirtyMaxY) dirtyMaxY = maxWy;
+        }
     }
 
     private sealed class StateResetDisposable : IDisposable

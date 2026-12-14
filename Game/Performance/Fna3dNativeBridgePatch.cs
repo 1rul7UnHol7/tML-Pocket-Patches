@@ -74,19 +74,22 @@ internal static unsafe class Fna3dNativeBridgePatch
     }
 
     // ---- Native function pointers ----
-    // Fast bounded stateless setters: SuppressGCTransition is safe (pure C struct write / dynamic cmd).
+    // Pure non-allocating, non-logging state setters: SuppressGCTransition is safe.
     private static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, FNA3D.FNA3D_Viewport*, void> _fnSetViewport;
     private static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, Rectangle*, void> _fnSetScissorRect;
     private static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, FNA3D.FNA3D_BlendState*, void> _fnSetBlendState;
     private static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, FNA3D.FNA3D_DepthStencilState*, void> _fnSetDepthStencilState;
     private static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, FNA3D.FNA3D_RasterizerState*, void> _fnApplyRasterizerState;
-    private static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, int, nint, FNA3D.FNA3D_SamplerState*, void> _fnVerifySampler;
-    private static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, int, nint, FNA3D.FNA3D_SamplerState*, void> _fnVerifyVertexSampler;
-    private static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, FNA3D.FNA3D_VertexBufferBinding*, int, byte, int, void> _fnApplyVertexBufferBindings;
-    private static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, nint, uint, nint, void> _fnApplyEffect;
     private static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, Color*, void> _fnSetBlendFactor;
     private static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, int, void> _fnSetMultiSampleMask;
     private static delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, int, void> _fnSetReferenceStencil;
+
+    // Direct Cdecl pointers (NOT SuppressGCTransition) for functions that may allocate,
+    // compile shaders, or invoke managed FNA3D_LogError reverse-P/Invoke callbacks.
+    private static delegate* unmanaged[Cdecl]<nint, int, nint, FNA3D.FNA3D_SamplerState*, void> _fnVerifySampler;
+    private static delegate* unmanaged[Cdecl]<nint, int, nint, FNA3D.FNA3D_SamplerState*, void> _fnVerifyVertexSampler;
+    private static delegate* unmanaged[Cdecl]<nint, FNA3D.FNA3D_VertexBufferBinding*, int, byte, int, void> _fnApplyVertexBufferBindings;
+    private static delegate* unmanaged[Cdecl]<nint, nint, uint, nint, void> _fnApplyEffect;
 
     // Batched draw submit: normal Cdecl (NOT SuppressGCTransition) because cold pipeline miss may compile shaders.
     private static delegate* unmanaged[Cdecl]<nint, DrawIndexedBatchPacket*, void> _fnSubmitDrawIndexedBatch;
@@ -168,6 +171,10 @@ internal static unsafe class Fna3dNativeBridgePatch
     private delegate void ApplyVbHook(ApplyVbOrig orig, nint device, FNA3D.FNA3D_VertexBufferBinding* bindings, int numBindings, byte bindingsUpdated, int baseVertex);
     private delegate void ApplyEffectOrig(nint device, nint effect, uint pass, nint stateChanges);
     private delegate void ApplyEffectHook(ApplyEffectOrig orig, nint device, nint effect, uint pass, nint stateChanges);
+    private delegate void BeginPassRestoreOrig(nint device, nint effect, nint stateChanges);
+    private delegate void BeginPassRestoreHook(BeginPassRestoreOrig orig, nint device, nint effect, nint stateChanges);
+    private delegate void EndPassRestoreOrig(nint device, nint effect);
+    private delegate void EndPassRestoreHook(EndPassRestoreOrig orig, nint device, nint effect);
     private delegate void SetBlendFactorOrig(nint device, ref Color blendFactor);
     private delegate void SetBlendFactorHook(SetBlendFactorOrig orig, nint device, ref Color blendFactor);
     private delegate void SetIntOrig(nint device, int value);
@@ -251,10 +258,10 @@ internal static unsafe class Fna3dNativeBridgePatch
         _fnSetBlendState = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, FNA3D.FNA3D_BlendState*, void>)TryExport(lib, "FNA3D_SetBlendState", ref setterCount);
         _fnSetDepthStencilState = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, FNA3D.FNA3D_DepthStencilState*, void>)TryExport(lib, "FNA3D_SetDepthStencilState", ref setterCount);
         _fnApplyRasterizerState = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, FNA3D.FNA3D_RasterizerState*, void>)TryExport(lib, "FNA3D_ApplyRasterizerState", ref setterCount);
-        _fnVerifySampler = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, int, nint, FNA3D.FNA3D_SamplerState*, void>)TryExport(lib, "FNA3D_VerifySampler", ref setterCount);
-        _fnVerifyVertexSampler = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, int, nint, FNA3D.FNA3D_SamplerState*, void>)TryExport(lib, "FNA3D_VerifyVertexSampler", ref setterCount);
-        _fnApplyVertexBufferBindings = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, FNA3D.FNA3D_VertexBufferBinding*, int, byte, int, void>)TryExport(lib, "FNA3D_ApplyVertexBufferBindings", ref setterCount);
-        _fnApplyEffect = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, nint, uint, nint, void>)TryExport(lib, "FNA3D_ApplyEffect", ref setterCount);
+        _fnVerifySampler = (delegate* unmanaged[Cdecl]<nint, int, nint, FNA3D.FNA3D_SamplerState*, void>)TryExport(lib, "FNA3D_VerifySampler", ref setterCount);
+        _fnVerifyVertexSampler = (delegate* unmanaged[Cdecl]<nint, int, nint, FNA3D.FNA3D_SamplerState*, void>)TryExport(lib, "FNA3D_VerifyVertexSampler", ref setterCount);
+        _fnApplyVertexBufferBindings = (delegate* unmanaged[Cdecl]<nint, FNA3D.FNA3D_VertexBufferBinding*, int, byte, int, void>)TryExport(lib, "FNA3D_ApplyVertexBufferBindings", ref setterCount);
+        _fnApplyEffect = (delegate* unmanaged[Cdecl]<nint, nint, uint, nint, void>)TryExport(lib, "FNA3D_ApplyEffect", ref setterCount);
         _fnSetBlendFactor = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, Color*, void>)TryExport(lib, "FNA3D_SetBlendFactor", ref setterCount);
         _fnSetMultiSampleMask = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, int, void>)TryExport(lib, "FNA3D_SetMultiSampleMask", ref setterCount);
         _fnSetReferenceStencil = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, int, void>)TryExport(lib, "FNA3D_SetReferenceStencil", ref setterCount);
@@ -350,6 +357,13 @@ internal static unsafe class Fna3dNativeBridgePatch
         hooks += TryHook(created, drawIndexed, (DrawIndexedHook)OnDrawIndexedPrimitives, order);
         hooks += TryHook(created, drawInstanced, (DrawInstancedHook)OnDrawInstancedPrimitives, order);
         hooks += TryHook(created, drawPrims, (DrawPrimitivesHook)OnDrawPrimitives, order);
+
+        if (hooks > 0)
+        {
+            Type fna3d = typeof(FNA3D);
+            TryHook(created, fna3d.GetMethod(nameof(FNA3D.FNA3D_BeginPassRestore), AnyFlags), (BeginPassRestoreHook)OnBeginPassRestore, order);
+            TryHook(created, fna3d.GetMethod(nameof(FNA3D.FNA3D_EndPassRestore), AnyFlags), (EndPassRestoreHook)OnEndPassRestore, order);
+        }
         return hooks;
     }
 
@@ -414,15 +428,30 @@ internal static unsafe class Fna3dNativeBridgePatch
 
     private static void OnApplyVertexBufferBindings(ApplyVbOrig orig, nint device, FNA3D.FNA3D_VertexBufferBinding* bindings, int numBindings, byte bindingsUpdated, int baseVertex)
     {
-        if (!ThreadCheck.IsMainThread) { orig(device, bindings, numBindings, bindingsUpdated, baseVertex); return; }
         _lastVbDevice = null;
+        if (!ThreadCheck.IsMainThread) { orig(device, bindings, numBindings, bindingsUpdated, baseVertex); return; }
         _fnApplyVertexBufferBindings(device, bindings, numBindings, bindingsUpdated, baseVertex);
     }
 
     private static void OnApplyEffect(ApplyEffectOrig orig, nint device, nint effect, uint pass, nint stateChanges)
     {
+        // Program/shader switches require ApplyVertexBufferBindings on the next draw
+        // (GLES3 runs MOJOSHADER_glProgramReady + attrib binds; Vulkan updates VB binding state).
+        _lastVbDevice = null;
         if (!ThreadCheck.IsMainThread) { orig(device, effect, pass, stateChanges); return; }
         _fnApplyEffect(device, effect, pass, stateChanges);
+    }
+
+    private static void OnBeginPassRestore(BeginPassRestoreOrig orig, nint device, nint effect, nint stateChanges)
+    {
+        _lastVbDevice = null;
+        orig(device, effect, stateChanges);
+    }
+
+    private static void OnEndPassRestore(EndPassRestoreOrig orig, nint device, nint effect)
+    {
+        _lastVbDevice = null;
+        orig(device, effect);
     }
 
     private static void OnSetBlendFactor(SetBlendFactorOrig orig, nint device, ref Color blendFactor)
@@ -561,11 +590,9 @@ internal static unsafe class Fna3dNativeBridgePatch
 
         ref BlendState? curBlend = ref DeviceCurrentBlendRef(dev);
         BlendState? nextBlend = DeviceNextBlendRef(dev);
-        bool allClean = true;
 
         if (!ReferenceEquals(curBlend, nextBlend))
         {
-            allClean = false;
             if (nextBlend is not null)
             {
                 blendCopy = BlendStateStructRef(nextBlend);
@@ -579,7 +606,6 @@ internal static unsafe class Fna3dNativeBridgePatch
         DepthStencilState? nextDepth = DeviceNextDepthRef(dev);
         if (!ReferenceEquals(curDepth, nextDepth))
         {
-            allClean = false;
             if (nextDepth is not null)
             {
                 depthCopy = DepthStateStructRef(nextDepth);
@@ -592,7 +618,6 @@ internal static unsafe class Fna3dNativeBridgePatch
         RasterizerState rs = dev.RasterizerState;
         if (!GpuBandwidthFastPathPatch.IsRasterizerClean(dev, rs))
         {
-            allClean = false;
             rasterCopy = RasterStateStructRef(rs);
             packet.RasterizerState = (IntPtr)(&rasterCopy);
             flags |= BatchFlagRasterState;
@@ -610,7 +635,6 @@ internal static unsafe class Fna3dNativeBridgePatch
             : true;
         if (hasDirtyFrag)
         {
-            allClean = false;
             Texture[] texArr = TexCollectionArrayRef(dev.Textures);
             SamplerState[] sampArr = SamplerCollectionArrayRef(dev.SamplerStates);
             int len = modS.Length;
@@ -646,7 +670,6 @@ internal static unsafe class Fna3dNativeBridgePatch
             : true;
         if (hasDirtyVert)
         {
-            allClean = false;
             Texture[] vTexArr = TexCollectionArrayRef(dev.VertexTextures);
             SamplerState[] vSampArr = SamplerCollectionArrayRef(dev.VertexSamplerStates);
             int len = modV.Length;
@@ -672,25 +695,36 @@ internal static unsafe class Fna3dNativeBridgePatch
             }
         }
 
-        if (allClean)
-        {
-            GpuBandwidthFastPathPatch.NotifyDirectDraw();
-        }
+        // Notify EntityReplayPatch unconditionally because SubmitBatchedDraw bypasses ApplySamplers.
+        GpuBandwidthFastPathPatch.NotifyDirectDraw();
 
         int vbCount = DeviceVertexBufferCountRef(dev);
         ref bool vbUpdated = ref DeviceVertexBuffersUpdatedRef(dev);
         int vbBaseVertex = (drawFlags & BatchFlagDrawNonIndexed) != 0 ? 0 : baseVertex;
         FNA3D.FNA3D_VertexBufferBinding[] nativeBindings = DeviceNativeBufferBindingsRef(dev);
 
-        bool needApplyVb = vbUpdated || !ReferenceEquals(dev, _lastVbDevice) || vbBaseVertex != _lastVbBaseVertex || vbCount != _lastVbCount;
-        if (vbUpdated)
+        if (vbCount < 0) vbCount = 0;
+        if (vbCount > nativeBindings.Length) vbCount = nativeBindings.Length;
+
+        if (vbUpdated && vbCount > 0)
         {
             VertexBufferBinding[] managedBindings = DeviceVertexBufferBindingsRef(dev);
-            for (int i = 0; i < vbCount; i++)
+            int limit = Math.Min(vbCount, managedBindings.Length);
+            for (int i = 0; i < limit; i++)
             {
-                VertexBuffer vb = managedBindings[i].VertexBuffer;
-                VertexDeclaration vd = vb.VertexDeclaration;
+                VertexBuffer? vb = managedBindings[i].VertexBuffer;
                 ref FNA3D.FNA3D_VertexBufferBinding dst = ref nativeBindings[i];
+                if (vb is null)
+                {
+                    dst.vertexBuffer = 0;
+                    dst.vertexDeclaration.vertexStride = 0;
+                    dst.vertexDeclaration.elementCount = 0;
+                    dst.vertexDeclaration.elements = 0;
+                    dst.vertexOffset = 0;
+                    dst.instanceFrequency = 0;
+                    continue;
+                }
+                VertexDeclaration vd = vb.VertexDeclaration;
                 dst.vertexBuffer = VertexBufferHandleRef(vb);
                 dst.vertexDeclaration.vertexStride = vd.VertexStride;
                 dst.vertexDeclaration.elementCount = VertexDeclElementsRef(vd).Length;
@@ -698,8 +732,11 @@ internal static unsafe class Fna3dNativeBridgePatch
                 dst.vertexOffset = managedBindings[i].VertexOffset;
                 dst.instanceFrequency = managedBindings[i].InstanceFrequency;
             }
+            vbCount = limit;
         }
 
+        bool needApplyVb = vbCount > 0 &&
+            (vbUpdated || !ReferenceEquals(dev, _lastVbDevice) || vbBaseVertex != _lastVbBaseVertex || vbCount != _lastVbCount);
         if (needApplyVb)
         {
             flags |= BatchFlagApplyVb;
@@ -711,6 +748,10 @@ internal static unsafe class Fna3dNativeBridgePatch
             _lastVbDevice = dev;
             _lastVbBaseVertex = vbBaseVertex;
             _lastVbCount = vbCount;
+        }
+        else if (vbUpdated)
+        {
+            vbUpdated = false;
         }
 
         packet.Indices = indices;
@@ -726,7 +767,7 @@ internal static unsafe class Fna3dNativeBridgePatch
         packet.IndexElementSize = (int)indexElementSize;
 
         nint glDevice = DeviceGlRef(dev);
-        if ((flags & BatchFlagApplyVb) != 0)
+        if ((flags & BatchFlagApplyVb) != 0 && vbCount > 0 && nativeBindings.Length > 0)
         {
             fixed (FNA3D.FNA3D_VertexBufferBinding* vbPtr = &nativeBindings[0])
             {

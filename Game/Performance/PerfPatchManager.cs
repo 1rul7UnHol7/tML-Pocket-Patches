@@ -668,56 +668,56 @@ public static class PerfPatchManager
             RegisterModHook(hook);
         }
 
-        foreach (IDisposable hook in PersistentJitWarmupPatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
         foreach (IDisposable hook in ShaderWarmupPatch.Install(config, bridge))
         {
             RegisterModHook(hook);
         }
-        if (HasStandalonePerformanceFixesMod())
+
+        if (!HasStandalonePerformanceFixesMod())
         {
-            return;
+            foreach (IDisposable hook in PerfFixes.LazyMusicPatch.Install(config))
+            {
+                RegisterModHook(hook);
+            }
+
+            foreach (IDisposable hook in PerfFixes.TextureAheadPatch.Install(config))
+            {
+                RegisterModHook(hook);
+            }
+
+            foreach (IDisposable hook in PerfFixes.TextAndUiFastPathPatch.Install(config))
+            {
+                RegisterModHook(hook);
+            }
+
+            foreach (IDisposable hook in PerfFixes.SectionsAheadPatch.Install(config))
+            {
+                RegisterModHook(hook);
+            }
+
+            foreach (IDisposable hook in PerfFixes.HighFpsFramePatch.Install(config))
+            {
+                RegisterModHook(hook);
+            }
+
+            foreach (IDisposable hook in PerfFixes.EntityReplayPatch.Install(config))
+            {
+                RegisterModHook(hook);
+            }
+
+            foreach (IDisposable hook in PerfFixes.MultiplayerPerfPatch.Install(config))
+            {
+                RegisterModHook(hook);
+            }
+
+            foreach (IDisposable hook in PerfFixes.ModPackFixesCoordinator.Install(config))
+            {
+                RegisterModHook(hook);
+            }
         }
 
-        foreach (IDisposable hook in PerfFixes.LazyMusicPatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
-        foreach (IDisposable hook in PerfFixes.TextureAheadPatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
-        foreach (IDisposable hook in PerfFixes.TextAndUiFastPathPatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
-        foreach (IDisposable hook in PerfFixes.SectionsAheadPatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
-        foreach (IDisposable hook in PerfFixes.HighFpsFramePatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
-        foreach (IDisposable hook in PerfFixes.EntityReplayPatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
-        foreach (IDisposable hook in PerfFixes.MultiplayerPerfPatch.Install(config))
-        {
-            RegisterModHook(hook);
-        }
-
-        foreach (IDisposable hook in PerfFixes.ModPackFixesCoordinator.Install(config))
+        // Install last so background PrepareMethod never races MonoMod detour installation.
+        foreach (IDisposable hook in PersistentJitWarmupPatch.Install(config))
         {
             RegisterModHook(hook);
         }
