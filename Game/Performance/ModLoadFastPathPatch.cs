@@ -8,6 +8,7 @@ using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -75,6 +76,45 @@ internal static class ModLoadFastPathPatch
     private static readonly object SyncLock = new();
     private static readonly Regex WeakRefRegex = new("'(\\w+), Version=", RegexOptions.Compiled);
     private static readonly List<string> PerfLogLines = new();
+
+    [DllImport("main", EntryPoint = "tml_pin_current_thread_performance", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int NativePinCurrentThreadPerformance([MarshalAs(UnmanagedType.LPUTF8Str)] string label, out ulong prevMask);
+
+    [DllImport("main", EntryPoint = "tml_restore_current_thread_affinity", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void NativeRestoreCurrentThreadAffinity(ulong prevMask);
+
+    private static bool TryPinModLoadThreadToPerformanceCores(out ulong prevMask)
+    {
+        prevMask = 0;
+        if (!OperatingSystem.IsAndroid())
+        {
+            return false;
+        }
+        try
+        {
+            return NativePinCurrentThreadPerformance("mod-load", out prevMask) != 0 && prevMask != 0;
+        }
+        catch
+        {
+            prevMask = 0;
+            return false;
+        }
+    }
+
+    private static void TryRestoreModLoadThreadAffinity(ulong prevMask)
+    {
+        if (prevMask == 0 || !OperatingSystem.IsAndroid())
+        {
+            return;
+        }
+        try
+        {
+            NativeRestoreCurrentThreadAffinity(prevMask);
+        }
+        catch
+        {
+        }
+    }
 
     private static FieldInfo? _modLoaderIsLoadingField;
     private static Func<bool>? _getModLoaderIsLoading;
@@ -253,6 +293,7 @@ internal static class ModLoadFastPathPatch
         ThreadPool.GetMinThreads(out int prevMinWorker, out int prevMinIo);
         int targetMinWorker = Math.Max(prevMinWorker, Math.Clamp(Environment.ProcessorCount * 2, 8, 24));
         bool raisedPool = targetMinWorker > prevMinWorker && ThreadPool.SetMinThreads(targetMinWorker, prevMinIo);
+        bool pinnedPerfCores = TryPinModLoadThreadToPerformanceCores(out ulong prevAffinityMask);
 
         try
         {
@@ -260,6 +301,10 @@ internal static class ModLoadFastPathPatch
         }
         finally
         {
+            if (pinnedPerfCores)
+            {
+                TryRestoreModLoadThreadAffinity(prevAffinityMask);
+            }
             _activeModLoading = false;
             if (raisedPool)
             {

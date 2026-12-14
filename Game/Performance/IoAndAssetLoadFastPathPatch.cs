@@ -807,6 +807,7 @@ internal static class IoAndAssetLoadFastPathPatch
             // Keep cold binary media assets (>= 4 KiB) out of managed Entry.cachedBytes heap RAM;
             // MmapEntryStream reads them zero-copy straight from the read-only mmap page cache.
             baseFs.Seek(table[0].Offset, SeekOrigin.Begin);
+            long pendingSkip = 0;
             for (int i = 0; i < table.Length; i++)
             {
                 TmodFile.FileEntry entry = table[i];
@@ -814,12 +815,21 @@ internal static class IoAndAssetLoadFastPathPatch
                 bool skipMedia = compLen >= MinCacheSkipMediaBytes && IsColdMediaAssetName(entry.Name);
                 if (compLen > 131072 || skipMedia || (skip is not null && skip.Contains(entry.Name)))
                 {
-                    baseFs.Seek(compLen, SeekOrigin.Current);
+                    pendingSkip += compLen;
                 }
                 else
                 {
+                    if (pendingSkip != 0)
+                    {
+                        baseFs.Seek(pendingSkip, SeekOrigin.Current);
+                        pendingSkip = 0;
+                    }
                     EntryCachedBytesRef(entry) = baseFs.ReadBytes(compLen);
                 }
+            }
+            if (pendingSkip != 0)
+            {
+                baseFs.Seek(pendingSkip, SeekOrigin.Current);
             }
         }
         catch
@@ -955,7 +965,7 @@ internal static class IoAndAssetLoadFastPathPatch
 
     private static Stream OnTmodGetStream(TmodGetStreamOrig orig, TmodFile self, TmodFile.FileEntry entry, bool newFileStream)
     {
-        if (!newFileStream || self is null || entry is null || EntryCachedBytesRef(entry) is not null)
+        if (self is null || entry is null || EntryCachedBytesRef(entry) is not null)
         {
             return orig(self!, entry!, newFileStream);
         }
@@ -966,8 +976,8 @@ internal static class IoAndAssetLoadFastPathPatch
             return orig(self, entry, newFileStream);
         }
 
-        // Fast zero-copy mmap path: eliminates pread64 syscalls and lets OGG music stream
-        // directly from compressed file-backed page cache with MADV_DONTNEED reclamation.
+        // Fast zero-copy mmap path: serves both newFileStream=true and newFileStream=false
+        // without touching baseFs position/locks or issuing pread64 syscalls.
         if (_mmapEnabled && entry.Offset >= 0 && entry.CompressedLength >= 0)
         {
             MmapTmodBacking? backing = TryGetOrCreateMmap(self, baseFs);
@@ -988,6 +998,11 @@ internal static class IoAndAssetLoadFastPathPatch
                 }
                 backing.ReleaseRef();
             }
+        }
+
+        if (!newFileStream)
+        {
+            return orig(self, entry, newFileStream);
         }
 
         SafeFileHandle handle = baseFs.SafeFileHandle;

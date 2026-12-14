@@ -267,7 +267,7 @@ internal static unsafe class InstancedSpriteBatchPatch
         ArgumentNullException.ThrowIfNull(config);
         var created = new List<IDisposable>();
 
-        if (string.Equals(Environment.GetEnvironmentVariable("TML_INSTANCED_SPRITEBATCH"), "0", StringComparison.Ordinal))
+        if (!string.Equals(Environment.GetEnvironmentVariable("TML_INSTANCED_SPRITEBATCH"), "1", StringComparison.Ordinal))
         {
             return created;
         }

@@ -123,7 +123,7 @@ internal static unsafe class DirtyStripTileTargetPatch
         ArgumentNullException.ThrowIfNull(config);
         var created = new List<IDisposable>();
 
-        if (string.Equals(Environment.GetEnvironmentVariable("TML_DIRTY_STRIP_TARGETS"), "0", StringComparison.Ordinal))
+        if (!string.Equals(Environment.GetEnvironmentVariable("TML_DIRTY_STRIP_TARGETS"), "1", StringComparison.Ordinal))
         {
             return created;
         }
@@ -208,8 +208,17 @@ internal static unsafe class DirtyStripTileTargetPatch
             MethodInfo? renderTiles = typeof(Main).GetMethod("RenderTiles", AnyFlags, null, Type.EmptyTypes, null);
             MethodInfo? renderTiles2 = typeof(Main).GetMethod("RenderTiles2", AnyFlags, null, Type.EmptyTypes, null);
             MethodInfo? renderBlack = typeof(Main).GetMethod("RenderBlack", AnyFlags, null, Type.EmptyTypes, null);
-            _allowTileSkip = renderTiles is not null && renderBlack is not null && !HasExternalHooks(renderTiles);
-            _allowTile2Skip = renderTiles2 is not null && !HasExternalHooks(renderTiles2);
+            bool hasTileDrawingHooks = false;
+            foreach (MethodInfo m in typeof(Terraria.GameContent.Drawing.TileDrawing).GetMethods(AnyFlags))
+            {
+                if ((m.Name == "Draw" || m.Name == "PreDrawTiles") && HasExternalHooks(m))
+                {
+                    hasTileDrawingHooks = true;
+                    break;
+                }
+            }
+            _allowTileSkip = renderTiles is not null && renderBlack is not null && !hasTileDrawingHooks && !HasExternalHooks(renderTiles);
+            _allowTile2Skip = renderTiles2 is not null && !hasTileDrawingHooks && !HasExternalHooks(renderTiles2);
         }
         catch
         {

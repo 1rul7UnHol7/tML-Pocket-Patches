@@ -629,12 +629,17 @@ internal static unsafe class Fna3dNativeBridgePatch
         FNA3D.FNA3D_SamplerState* fragStates = stackalloc FNA3D.FNA3D_SamplerState[16];
         int fragCount = 0;
 
+        bool lazyActive = PerfFixes.LazyTexturesPatch.Active;
         bool[] modS = DeviceModifiedSamplersRef(dev);
         bool hasDirtyFrag = modS.Length == 16
             ? ((Unsafe.As<bool, ulong>(ref modS[0]) | Unsafe.As<bool, ulong>(ref modS[8])) != 0UL)
             : true;
         if (hasDirtyFrag)
         {
+            if (lazyActive)
+            {
+                PerfFixes.LazyTexturesPatch.PreResolveSamplers(dev);
+            }
             Texture[] texArr = TexCollectionArrayRef(dev.Textures);
             SamplerState[] sampArr = SamplerCollectionArrayRef(dev.SamplerStates);
             int len = modS.Length;
@@ -680,6 +685,15 @@ internal static unsafe class Fna3dNativeBridgePatch
                 if (vertCount < 4)
                 {
                     Texture? tex = vTexArr[j];
+                    if (lazyActive && tex is not null)
+                    {
+                        Texture resolved = PerfFixes.LazyTexturesPatch.Bind(tex);
+                        if (!ReferenceEquals(resolved, tex))
+                        {
+                            vTexArr[j] = resolved;
+                            tex = resolved;
+                        }
+                    }
                     vertStates[vertCount] = SamplerStateStructRef(vSampArr[j]);
                     vertSlots[vertCount].Texture = tex is not null ? TextureHandleRef(tex) : IntPtr.Zero;
                     vertSlots[vertCount].Sampler = (IntPtr)(vertStates + vertCount);
