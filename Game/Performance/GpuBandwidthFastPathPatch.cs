@@ -177,12 +177,39 @@ internal static class GpuBandwidthFastPathPatch
         }
     }
 
+    private static readonly Action? NotifyEntityReplayDirectDraw = ResolveNotifyDirectDraw();
+
+    private static Action? ResolveNotifyDirectDraw()
+    {
+        try
+        {
+            MethodInfo? m = typeof(PerfFixes.EntityReplayPatch).GetMethod(
+                "NotifyDirectDraw",
+                BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,
+                null,
+                Type.EmptyTypes,
+                null);
+            return m is not null ? (Action)Delegate.CreateDelegate(typeof(Action), m) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static void OnDoDrawFlushPendingMap(MainDoDrawOrig orig, Main self, GameTime gameTime)
     {
-        if (Main.mapFullscreen && _hasPendingMapBounds && Main.mapEnabled)
+        if (_hasPendingMapBounds && Main.mapEnabled && Main.mapReady && !Main.gameMenu)
         {
-            _mapThrottleCounter = MinimapCoalesceIntervalHidden;
-            Main.updateMap = true;
+            if (Main.mapFullscreen)
+            {
+                _mapThrottleCounter = MinimapCoalesceIntervalHidden;
+                Main.updateMap = true;
+            }
+            else if (Main.mapStyle != 0 && ++_mapThrottleCounter >= MinimapCoalesceIntervalVisible)
+            {
+                Main.updateMap = true;
+            }
         }
 
         orig(self, gameTime);
@@ -624,7 +651,7 @@ internal static class GpuBandwidthFastPathPatch
                     uint vDirty = Unsafe.As<bool, uint>(ref modV[0]);
                     if ((sDirty | vDirty) == 0UL)
                     {
-                        PerfFixes.EntityReplayPatch.NotifyDirectDraw();
+                        NotifyEntityReplayDirectDraw?.Invoke();
                         return true;
                     }
                 }

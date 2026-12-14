@@ -27,7 +27,7 @@ public sealed partial class MobileExternalUiSystem
 		PropertyInfo position = configField?.FieldType.GetProperty("BossLogPos", Flags);
 		MethodInfo save = (configField == null ? null : modType.GetMethod("SaveConfig", Flags, null, [configField.FieldType], null))
 			?? typeof(Terraria.ModLoader.Config.ConfigManager).GetMethod("Save", Flags, null, [typeof(Terraria.ModLoader.Config.ModConfig)], null);
-		if (position?.CanWrite != true || position.PropertyType != typeof(Vector2) || save == null) return;
+		if (position?.CanWrite != true || position.GetMethod == null || position.PropertyType != typeof(Vector2) || save == null) return;
 
 		FieldInfo dragging = button.GetType().GetField("dragging", Flags);
 		Func<object> getConfig = EmitStaticFieldGetter(configField);

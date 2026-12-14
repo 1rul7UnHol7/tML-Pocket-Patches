@@ -52,6 +52,8 @@ internal static class ModLoadFastPathPatch
 
     private delegate void ModLoaderLoadOrig(CancellationToken token);
     private delegate void ModLoaderLoadHook(ModLoaderLoadOrig orig, CancellationToken token);
+    private delegate bool ModLoaderUnloadOrig();
+    private delegate bool ModLoaderUnloadHook(ModLoaderUnloadOrig orig);
     private delegate void ModContentLoadOrig(CancellationToken token);
     private delegate void ModContentLoadHook(ModContentLoadOrig orig, CancellationToken token);
     private delegate void LoadModContentOrig(CancellationToken token, Action<Mod> loadAction);
@@ -151,6 +153,7 @@ internal static class ModLoadFastPathPatch
             var created = new List<IDisposable>
             {
                 new Hook(Method(typeof(ModLoader), "Load", typeof(CancellationToken)), (ModLoaderLoadHook)OnModLoaderLoad, outerOrder),
+                new Hook(Method(typeof(ModLoader), "Unload"), (ModLoaderUnloadHook)OnModLoaderUnload, outerOrder),
                 new Hook(Method(typeof(ModContent), "Load", typeof(CancellationToken)), (ModContentLoadHook)OnModContentLoad, contentOrder),
                 new Hook(Method(typeof(ModContent), "LoadModContent", typeof(CancellationToken), typeof(Action<Mod>)), (LoadModContentHook)OnLoadModContent, outerOrder),
                 new Hook(Method(typeof(ModContent), "SetupRecipes", typeof(CancellationToken)), (SetupRecipesHook)OnSetupRecipes, outerOrder),
@@ -195,6 +198,7 @@ internal static class ModLoadFastPathPatch
         }
 
         CancelAndDrainPendingJit();
+        SetupContentFastPathPatch.ClearGlobalCaches();
 
         foreach (IDisposable hook in toDispose)
         {
@@ -223,6 +227,18 @@ internal static class ModLoadFastPathPatch
         Type? loggingType = typeof(ModLoader).Assembly.GetType("Terraria.ModLoader.Logging");
         _loggingTmlProperty = loggingType?.GetProperty("tML", anyStatic);
         _logInfoMethod = _loggingTmlProperty?.PropertyType.GetMethod("Info", new[] { typeof(object) });
+    }
+
+    private static bool OnModLoaderUnload(ModLoaderUnloadOrig orig)
+    {
+        try
+        {
+            return orig();
+        }
+        finally
+        {
+            SetupContentFastPathPatch.ClearGlobalCaches();
+        }
     }
 
     private static void OnModLoaderLoad(ModLoaderLoadOrig orig, CancellationToken token)

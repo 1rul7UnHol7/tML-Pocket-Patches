@@ -109,10 +109,6 @@ internal static class CalamityPerfPatch
     private static Func<object, int>? _getMetaballDrawLayer;
     private static Func<object, bool>? _getMetaballIgnoreFps;
     private static Action<object>? _metaballUpdate;
-    private static Action<object, SpriteBatch>? _metaballPrepareSpriteBatch;
-    private static Func<object, IList?>? _getMetaballLayerTargets;
-    private static Action<object>? _metaballDrawInstances;
-    private static Func<object, RenderTarget2D?>? _getLeaseTarget;
 
     // ---- PrimitiveRenderer ring-buffer state ----
     private static Func<DynamicVertexBuffer?>? _getPrimVb;
@@ -1063,20 +1059,8 @@ internal static class CalamityPerfPatch
 
             // 3c. PrepareMetaballTargets: zero-LINQ idle fast-exit.
             MethodInfo? prepTargetsM = mgrType.GetMethod("PrepareMetaballTargets", AnyFlags, null, Type.EmptyTypes, null);
-            FieldInfo? targetsF = metaballType.GetField("LayerTargets", AnyFlags);
-            MethodInfo? prepSbM = metaballType.GetMethod("PrepareSpriteBatch", AnyFlags, null, new[] { typeof(SpriteBatch) }, null);
-            MethodInfo? drawInstM = metaballType.GetMethod("DrawInstances", AnyFlags, null, Type.EmptyTypes, null);
-            MethodInfo? leaseTargetGet = leaseType?.GetProperty("Target", AnyFlags)?.GetGetMethod(true);
             if (prepTargetsM is not null)
             {
-                if (targetsF is not null && prepSbM is not null && drawInstM is not null && leaseTargetGet is not null)
-                {
-                    _getMetaballLayerTargets = CompileInstanceRefFieldGetter<IList>(metaballType, targetsF);
-                    _metaballPrepareSpriteBatch = CompileInstanceObjectArgAction<SpriteBatch>(metaballType, prepSbM, typeof(SpriteBatch));
-                    _metaballDrawInstances = CompileInstanceVoidAction(metaballType, drawInstM);
-                    _getLeaseTarget = CompileInstanceRefGetter<RenderTarget2D>(leaseType!, leaseTargetGet);
-                }
-
                 created.Add(new Hook(prepTargetsM, (VoidInstanceHook)OnPrepareMetaballTargets, order));
                 count++;
             }
@@ -1336,13 +1320,13 @@ internal static class CalamityPerfPatch
             return;
         }
 
-        if (!ReferenceEquals(_lastPrimVb, vb))
+        if (!ReferenceEquals(_lastPrimVb, vb) || vb.IsContentLost || vb.IsDisposed)
         {
             _lastPrimVb = vb;
             _primVertCursor = 0;
         }
 
-        if (!ReferenceEquals(_lastPrimIb, ib))
+        if (!ReferenceEquals(_lastPrimIb, ib) || ib.IsContentLost || ib.IsDisposed)
         {
             _lastPrimIb = ib;
             _primIdxCursor = 0;
@@ -1354,7 +1338,7 @@ internal static class CalamityPerfPatch
 
         SetDataOptions vbOpt;
         int baseVertex;
-        if (_primVertCursor + vertCount <= vbCap)
+        if (_primVertCursor > 0 && _primVertCursor + vertCount <= vbCap)
         {
             baseVertex = _primVertCursor;
             vbOpt = SetDataOptions.NoOverwrite;
@@ -1370,7 +1354,7 @@ internal static class CalamityPerfPatch
 
         SetDataOptions ibOpt;
         int startIndex;
-        if (_primIdxCursor + idxCount <= ibCap)
+        if (_primIdxCursor > 0 && _primIdxCursor + idxCount <= ibCap)
         {
             startIndex = _primIdxCursor;
             ibOpt = SetDataOptions.NoOverwrite;
@@ -1805,10 +1789,6 @@ internal static class CalamityPerfPatch
         _getMetaballDrawLayer = null;
         _getMetaballIgnoreFps = null;
         _metaballUpdate = null;
-        _metaballPrepareSpriteBatch = null;
-        _getMetaballLayerTargets = null;
-        _metaballDrawInstances = null;
-        _getLeaseTarget = null;
 
         _getPrimVb = null;
         _getPrimIb = null;

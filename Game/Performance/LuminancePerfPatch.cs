@@ -1757,20 +1757,45 @@ internal static class LuminancePerfPatch
         int maxP = _getMaxParticlesConfig!();
         if (active is not null && active.Count > maxP)
         {
-            // Evict the next live oldest particle instead of calling ActiveParticles.First().Kill()
-            // repeatedly on index 0 when many particles spawn in one frame.
             int count = active.Count;
-            int start = _particleEvictHint;
-            if ((uint)start >= (uint)count) start = 0;
-            for (int i = start; i < count; i++)
+            // Only intervene when ActiveParticles[0] is already dead (so Luminance's
+            // ActiveParticles.First().Kill() would be a wasted no-op instead of evicting
+            // the next live oldest particle). When index 0 is still live, let orig(self)
+            // kill it once without double-killing.
+            if (count > 0 && _isParticleDead!(active[0]!))
             {
-                object p = active[i]!;
-                if (!_isParticleDead!(p))
+                int start = _particleEvictHint;
+                if ((uint)start >= (uint)count) start = 1;
+                bool evicted = false;
+                for (int i = start; i < count; i++)
                 {
-                    _particleKill!(p);
-                    _particleEvictHint = i + 1;
-                    break;
+                    object p = active[i]!;
+                    if (!_isParticleDead!(p))
+                    {
+                        _particleKill!(p);
+                        _particleEvictHint = i + 1;
+                        evicted = true;
+                        break;
+                    }
                 }
+
+                if (!evicted)
+                {
+                    for (int i = 1; i < start; i++)
+                    {
+                        object p = active[i]!;
+                        if (!_isParticleDead!(p))
+                        {
+                            _particleKill!(p);
+                            _particleEvictHint = i + 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                _particleEvictHint = 1;
             }
         }
 
@@ -2064,12 +2089,16 @@ internal static class LuminancePerfPatch
             }
         }
 
-        EffectPass? pass = passName == "AutoloadPass"
+        EffectPass? pass = (passName is null || passName == "AutoloadPass")
             ? slots.DefaultPass
             : (slots.Passes.TryGetValue(passName, out EffectPass? found) ? found : null);
         if (pass is not null)
         {
             pass.Apply();
+        }
+        else if (passName is null)
+        {
+            effect.CurrentTechnique.Passes[0].Apply();
         }
         else
         {
@@ -2406,22 +2435,45 @@ internal static class LuminancePerfPatch
         Func<object, bool> stepAndKill = _stepAndCheckMetaballDead!;
         int n = particles.Count;
         int write = 0;
-        for (int i = 0; i < n; i++)
+        bool mutated = false;
+        try
         {
-            object inst = particles[i]!;
-            // Pass (self, inst) packed via thread-local or dedicated 2-arg delegate — see EmitStepAndCheckMetaballDead.
-            _currentMetaballOwner = self;
-            if (!stepAndKill(inst))
+            for (int i = 0; i < n; i++)
             {
-                if (write != i) particles[write] = inst;
-                write++;
+                if (i >= particles.Count)
+                {
+                    mutated = true;
+                    break;
+                }
+
+                object inst = particles[i]!;
+                // Pass (self, inst) packed via thread-local or dedicated 2-arg delegate — see EmitStepAndCheckMetaballDead.
+                _currentMetaballOwner = self;
+                bool dead = stepAndKill(inst);
+                if (particles.Count != n)
+                {
+                    mutated = true;
+                    break;
+                }
+
+                if (!dead)
+                {
+                    if (write != i) particles[write] = inst;
+                    write++;
+                }
             }
         }
-
-        _currentMetaballOwner = null;
-        for (int i = n - 1; i >= write; i--)
+        finally
         {
-            particles.RemoveAt(i);
+            _currentMetaballOwner = null;
+        }
+
+        if (!mutated)
+        {
+            for (int i = n - 1; i >= write; i--)
+            {
+                particles.RemoveAt(i);
+            }
         }
     }
 

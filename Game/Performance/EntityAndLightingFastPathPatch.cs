@@ -258,6 +258,7 @@ internal static class EntityAndLightingFastPathPatch
                     Main.Transform);
                 shader.Apply(null);
 
+                bool needReapply = false;
                 for (int j = i; j < shadedCount; j++)
                 {
                     if (!ReferenceEquals(_shadedDustShaders[j], shader))
@@ -266,7 +267,18 @@ internal static class EntityAndLightingFastPathPatch
                     }
 
                     _shadedDustShaders[j] = null!;
-                    DrawSingleDust(sb, dustTex, dusts[_shadedDustIndices[j]], screenPosition);
+                    Dust d = dusts[_shadedDustIndices[j]];
+                    if (needReapply)
+                    {
+                        shader.Apply(null);
+                        needReapply = false;
+                    }
+
+                    DrawSingleDust(sb, dustTex, d, screenPosition);
+                    if (d.type >= Terraria.ID.DustID.Count)
+                    {
+                        needReapply = true;
+                    }
                 }
 
                 sb.End();

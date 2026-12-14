@@ -99,7 +99,27 @@ internal static class ShaderWarmupPatch
     private static volatile bool _orbitStageArmed;
     private static volatile bool _orbitStageActive;
     private static volatile bool _skipRequested;
+    private static int _orbitFinishedEmitted;
     private static bool _orbitIsReload;
+    private static readonly Action<bool>? SetStartupHoldDelegate = ResolveSetStartupHold();
+
+    private static Action<bool>? ResolveSetStartupHold()
+    {
+        try
+        {
+            MethodInfo? m = typeof(FirstFrameSignal).GetMethod(
+                "SetStartupHold",
+                BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,
+                null,
+                new[] { typeof(bool) },
+                null);
+            return m is not null ? (Action<bool>)Delegate.CreateDelegate(typeof(Action<bool>), m) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
     private static int _orbitHighestPercent;
     private static long _lastOrbitEmitTicks;
     private static long _deviceUnavailableSinceTicks;
@@ -178,7 +198,7 @@ internal static class ShaderWarmupPatch
             if (bridge is not null && bridge is not NullAndroidBridge && ModLoadUiSyncPatch.IsSyncActive)
             {
                 _orbitStageArmed = true;
-                FirstFrameSignal.SetStartupHold(true);
+                SetStartupHoldDelegate?.Invoke(true);
             }
 
             var order = new DetourConfig("app.com.tmlpocket.perf.shaderwarmup", priority: 910);
@@ -218,6 +238,7 @@ internal static class ShaderWarmupPatch
         _lastOrbitEmitTicks = 0;
         _deviceUnavailableSinceTicks = 0;
         Interlocked.Exchange(ref _orbitSkipHandled, 0);
+        Interlocked.Exchange(ref _orbitFinishedEmitted, 0);
         _orbitHighestPercent = ModLoadUiSyncPatch.ComputeWeightedPercent(ShaderStageIndex, 0f, isReload);
         _activeModId = string.Empty;
         _activeModName = "Terraria";
@@ -236,7 +257,7 @@ internal static class ShaderWarmupPatch
         _orbitStageArmed = false;
         _orbitStageActive = false;
         _skipRequested = false;
-        FirstFrameSignal.SetStartupHold(false);
+        SetStartupHoldDelegate?.Invoke(false);
     }
 
     private static void SkipOrbitStage()
@@ -694,7 +715,7 @@ internal static class ShaderWarmupPatch
 
     private static void EmitOrbitFinished(IAndroidBridge? bridge, bool wasReload)
     {
-        if (bridge is null)
+        if (bridge is null || Interlocked.Exchange(ref _orbitFinishedEmitted, 1) != 0)
         {
             return;
         }
@@ -1363,6 +1384,7 @@ internal static class ShaderWarmupPatch
         _lastOrbitEmitTicks = 0;
         _deviceUnavailableSinceTicks = 0;
         Interlocked.Exchange(ref _orbitSkipHandled, 0);
+        Interlocked.Exchange(ref _orbitFinishedEmitted, 0);
         Array.Clear(SavedSamplers, 0, SavedSamplers.Length);
         _activeModId = string.Empty;
         _activeModName = "Terraria";

@@ -33,6 +33,26 @@ internal static class GcTuningPatch
     private const long TrimMemoryCooldownMs = 10000;
     private const int AndroidTrimMemoryRunningLow = 10;
     private const int AndroidTrimMemoryRunningCritical = 15;
+    private const int AndroidTrimMemoryUiHidden = 20;
+    private static readonly Func<IAndroidBridge, int>? ConsumeMemoryTrimDelegate = ResolveConsumeMemoryTrim();
+
+    private static Func<IAndroidBridge, int>? ResolveConsumeMemoryTrim()
+    {
+        try
+        {
+            MethodInfo? m = typeof(IAndroidBridge).GetMethod(
+                "ConsumeMemoryTrimLevel",
+                BindingFlags.Instance | BindingFlags.Public,
+                null,
+                Type.EmptyTypes,
+                null);
+            return m is not null ? (Func<IAndroidBridge, int>)Delegate.CreateDelegate(typeof(Func<IAndroidBridge, int>), m) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
     private const long MinEmergencyHeapFloorBytes = 384L * 1024L * 1024L;
     private const long MaxEmergencyHeapFloorBytes = 6144L * 1024L * 1024L;
 
@@ -450,13 +470,14 @@ internal static class GcTuningPatch
     internal static void PollAndroidMemoryTrim()
     {
         IAndroidBridge? bridge = _bridge;
-        if (bridge is null)
+        Func<IAndroidBridge, int>? consumeTrim = ConsumeMemoryTrimDelegate;
+        if (bridge is null || consumeTrim is null)
         {
             return;
         }
 
-        int trimLevel = bridge.ConsumeMemoryTrimLevel();
-        if (trimLevel < AndroidTrimMemoryRunningLow)
+        int trimLevel = consumeTrim(bridge);
+        if (trimLevel < AndroidTrimMemoryRunningLow || trimLevel == AndroidTrimMemoryUiHidden)
         {
             return;
         }

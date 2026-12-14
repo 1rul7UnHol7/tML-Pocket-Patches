@@ -414,10 +414,11 @@ internal static class IoAndAssetLoadFastPathPatch
         }
 
         bool addedRef = false;
+        Stream? raw = null;
         try
         {
             handle.DangerousAddRef(ref addedRef);
-            Stream raw = new RandomAccessEntryStream(handle, entry.Offset, entry.CompressedLength);
+            raw = new RandomAccessEntryStream(handle, entry.Offset, entry.CompressedLength);
             if (entry.IsCompressed)
             {
                 return new DeflateStream(raw, CompressionMode.Decompress, leaveOpen: false);
@@ -427,7 +428,11 @@ internal static class IoAndAssetLoadFastPathPatch
         }
         catch
         {
-            if (addedRef)
+            if (raw is not null)
+            {
+                raw.Dispose();
+            }
+            else if (addedRef)
             {
                 handle.DangerousRelease();
             }

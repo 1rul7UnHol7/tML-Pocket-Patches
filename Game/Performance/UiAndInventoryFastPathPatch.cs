@@ -287,7 +287,7 @@ internal static class UiAndInventoryFastPathPatch
                 BlendState.AlphaBlend,
                 defaultSampler,
                 DepthStencilState.None,
-                overflowRasterizer,
+                rasterizerState,
                 null,
                 Main.UIScaleMatrix);
         }
@@ -332,7 +332,6 @@ internal static class UiAndInventoryFastPathPatch
 
         _uiDrawChildren(self, spriteBatch);
 
-        rasterizerState = gd.RasterizerState;
         spriteBatch.End();
         gd.ScissorRectangle = scissorRectangle;
         gd.RasterizerState = rasterizerState;
@@ -420,6 +419,11 @@ internal static class UiAndInventoryFastPathPatch
         if (!Main.SmartCursorIsUsed || player is null)
         {
             return true;
+        }
+
+        if (player.inventory is null || (uint)player.selectedItem >= (uint)player.inventory.Length)
+        {
+            return false;
         }
 
         Item held = player.inventory[player.selectedItem];
