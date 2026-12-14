@@ -16,7 +16,7 @@ namespace MobileLauncher.Patches.Hosting;
 // serializers continue observing the real server role and the shared world.
 internal static class HostPlayerPatches
 {
-    internal static void Install(Action<MethodInfo, ILContext.Manipulator> install)
+    internal static void Install(Action<MethodInfo, ILContext.Manipulator> install, Action<MethodInfo, ILContext.Manipulator> installOther)
     {
         // Select each implementation independently; some releases move only one overload.
         PatchPlayerVariant(install, "DoBootsEffect_PlaceFlowersOnTile",
@@ -78,7 +78,7 @@ internal static class HostPlayerPatches
         Patch(install, typeof(Player), "PutItemInInventoryFromItemUsage", 352, (0x00e6, 1));
         Patch(install, typeof(Player), "ItemCheck_Inner", 6376, (0x0c29, 0), (0x0db8, 0), (0x0f18, 0), (0x13b6, 0), (0x147b, 1));
         Patch(install, typeof(Player), "UnityTeleport", 53, (0x0002, 0));
-        SyncUnityTeleport(install);
+        SyncUnityTeleport(installOther);
         Patch(install, typeof(Player), "ItemCheck_UseEventItems", 1623, (0x0366, 0), (0x0457, 0), (0x0544, 0));
         Patch(install, typeof(Player), "ItemCheck_UseCombatBook", 268, (0x003a, 0), (0x00c0, 0));
         Patch(install, typeof(Player), "ItemCheck_UsePeddlersSatchel", 134, (0x003a, 0));
@@ -128,11 +128,11 @@ internal static class HostPlayerPatches
 
         // These singleplayer branches set world progression fields themselves;
         // announce the committed state rather than broadcasting client requests.
-        BroadcastStoredFields(install, "ItemCheck_UseEventItems", 1623,
+        BroadcastStoredFields(installOther, "ItemCheck_UseEventItems", 1623,
             "eclipse", "bloodMoon");
-        BroadcastStoredFields(install, "ItemCheck_UseCombatBook", 268,
+        BroadcastStoredFields(installOther, "ItemCheck_UseCombatBook", 268,
             "combatBookWasUsed", "combatBookVolumeTwoWasUsed");
-        BroadcastStoredFields(install, "ItemCheck_UsePeddlersSatchel", 134,
+        BroadcastStoredFields(installOther, "ItemCheck_UsePeddlersSatchel", 134,
             "peddlersSatchelWasUsed");
     }
 
@@ -146,7 +146,10 @@ internal static class HostPlayerPatches
                        from variant in variants
                        where variant.Size == size
                        select (method, variant.Projections)).ToArray();
-        if (matches.Length != 1) throw new NotSupportedException($"Unrecognized player hosting method: {name}.");
+        if (matches.Length != 1) {
+            Patcher.Log($"Skipping unrecognized host player adaptation: {name}.");
+            return;
+        }
         PatchReads(install, matches[0].method, matches[0].Projections);
     }
 
@@ -155,15 +158,18 @@ internal static class HostPlayerPatches
         MethodInfo[] matches = type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic |
             BindingFlags.Instance | BindingFlags.Static).Where(method => method.Name == name &&
             method.GetMethodBody()?.GetILAsByteArray()?.Length == codeSize).ToArray();
-        if (matches.Length != 1)
-            throw new InvalidOperationException($"Unsupported tModLoader method: {type.FullName}.{name} ({codeSize} bytes).");
+        if (matches.Length != 1) {
+            Patcher.Log($"Skipping unrecognized host player adaptation: {type.FullName}.{name} ({codeSize} bytes).");
+            return null;
+        }
         return matches[0];
     }
 
     private static void Patch(Action<MethodInfo, ILContext.Manipulator> install,
         Type type, string name, int codeSize, params (int Offset, int Role)[] projections)
     {
-        PatchReads(install, FindMethod(type, name, codeSize), projections);
+        var method = FindMethod(type, name, codeSize);
+        if (method != null) PatchReads(install, method, projections);
     }
 
     private static void PatchReads(Action<MethodInfo, ILContext.Manipulator> install, MethodInfo method,
@@ -171,15 +177,7 @@ internal static class HostPlayerPatches
     {
         install(method, il =>
         {
-            Instruction[] reads = projections.Select(projection =>
-            {
-                Instruction instruction = il.Body.Instructions.SingleOrDefault(candidate => candidate.Offset == projection.Offset);
-                if (instruction == null || instruction.OpCode != OpCodes.Ldsfld ||
-                    instruction.Operand is not FieldReference field || field.DeclaringType.FullName != typeof(Main).FullName ||
-                    field.Name != nameof(Main.netMode) || field.FieldType.FullName != "System.Int32")
-                    throw new InvalidOperationException($"Unsupported tModLoader IL: {il.Method.FullName} at IL_{projection.Offset:x4}.");
-                return instruction;
-            }).ToArray();
+            if (!HostSession.TryFindRoleReads(il, projections, out var reads)) return;
             var cursor = new ILCursor(il);
             for (int i = 0; i < projections.Length; i++)
             {
@@ -202,21 +200,27 @@ internal static class HostPlayerPatches
     private static void BroadcastStoredFields(Action<MethodInfo, ILContext.Manipulator> install,
         string name, int codeSize, params string[] fieldNames)
     {
-        install(FindMethod(typeof(Player), name, codeSize), il =>
+        var method = FindMethod(typeof(Player), name, codeSize);
+        if (method == null) return;
+        install(method, il =>
         {
             Instruction[] stores = il.Body.Instructions.Where(instruction =>
                 instruction.OpCode == OpCodes.Stsfld && instruction.Operand is FieldReference field &&
                 (field.DeclaringType.FullName == typeof(Main).FullName || field.DeclaringType.FullName == typeof(NPC).FullName) &&
                 fieldNames.Contains(field.Name)).ToArray();
-            if (stores.Length != fieldNames.Length)
-                throw new InvalidOperationException($"Unsupported progression stores in {il.Method.FullName}.");
+            if (stores.Length != fieldNames.Length) {
+                Patcher.Log($"Skipping changed progression stores in {il.Method.FullName}.");
+                return;
+            }
             Instruction[] eventStarts = name == "ItemCheck_UseEventItems"
                 ? il.Body.Instructions.Where(instruction => instruction.OpCode == OpCodes.Call &&
                     instruction.Operand is MethodReference method && method.DeclaringType.FullName == typeof(Main).FullName &&
                     method.Name is "StartInvasion" or "startPumpkinMoon" or "startSnowMoon").ToArray()
                 : Array.Empty<Instruction>();
-            if (name == "ItemCheck_UseEventItems" && eventStarts.Length != 5)
-                throw new InvalidOperationException("Unsupported world event actions.");
+            if (name == "ItemCheck_UseEventItems" && eventStarts.Length != 5) {
+                Patcher.Log($"Skipping changed world event actions in {il.Method.FullName}.");
+                return;
+            }
             var changed = new VariableDefinition(il.Import(typeof(bool)));
             il.Body.Variables.Add(changed);
             il.Body.InitLocals = true;
@@ -243,13 +247,17 @@ internal static class HostPlayerPatches
 
     private static void SyncUnityTeleport(Action<MethodInfo, ILContext.Manipulator> install)
     {
-        install(FindMethod(typeof(Player), "UnityTeleport", 53), il =>
+        var method = FindMethod(typeof(Player), "UnityTeleport", 53);
+        if (method == null) return;
+        install(method, il =>
         {
             Instruction[] calls = il.Body.Instructions.Where(instruction =>
                 instruction.OpCode == OpCodes.Call && instruction.Operand is MethodReference method &&
                 method.DeclaringType.FullName == typeof(Player).FullName && method.Name == "Teleport").ToArray();
-            if (calls.Length != 1)
-                throw new InvalidOperationException("Unsupported UnityTeleport action.");
+            if (calls.Length != 1) {
+                Patcher.Log($"Skipping changed UnityTeleport action in {il.Method.FullName}.");
+                return;
+            }
             var cursor = new ILCursor(il);
             cursor.Goto(calls[0], MoveType.After);
             cursor.Emit(OpCodes.Ldarg_0);

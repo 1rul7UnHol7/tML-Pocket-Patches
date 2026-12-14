@@ -83,48 +83,58 @@ internal static class ModLoadUiSyncPatch
         if (bridge is NullAndroidBridge)
             return;
 
+        bool uiSyncEnabled = string.Equals(Environment.GetEnvironmentVariable("TML_MODLOAD_UI_SYNC"), "1", StringComparison.Ordinal);
+        bool muteMusicEnabled = string.Equals(Environment.GetEnvironmentVariable("TML_MUTE_LOADING_MUSIC"), "1", StringComparison.Ordinal);
+        if (!uiSyncEnabled && !muteMusicEnabled)
+            return;
+
         try
         {
-            var tmlAssembly = typeof(Mod).Assembly;
-            var loadModsType = tmlAssembly.GetType("Terraria.ModLoader.UI.UILoadMods", throwOnError: false);
-            var progressType = tmlAssembly.GetType("Terraria.ModLoader.UI.UIProgress", throwOnError: false);
-            if (loadModsType is null || progressType is null)
-                return;
-
-            var onActivate = loadModsType.GetMethod("OnActivate", AnyInstance, null, Type.EmptyTypes, null);
-            var onDeactivate = loadModsType.GetMethod("OnDeactivate", AnyInstance, null, Type.EmptyTypes, null);
-            var setLoadStage = loadModsType.GetMethod("SetLoadStage", AnyInstance, null, new[] { typeof(string), typeof(int) }, null);
-            var setCurrentMod = loadModsType.GetMethod("SetCurrentMod", AnyInstance, null,
-                new[] { typeof(int), typeof(string), typeof(string), typeof(Version) }, null);
-            var setSubProgress = progressType.GetProperty("SubProgressText", AnyInstance)?.GetSetMethod(true);
-            var update = progressType.GetMethod("Update", AnyInstance, null, new[] { typeof(GameTime) }, null);
-            var uiDraw = typeof(UserInterface).GetMethod("Draw", AnyInstance, null, new[] { typeof(SpriteBatch), typeof(GameTime) }, null);
-
-            if (onActivate is null || onDeactivate is null || setLoadStage is null || setCurrentMod is null || uiDraw is null)
-                return;
-
             _bridge = bridge;
-            _ctsField = loadModsType.GetField("_cts", AnyInstance);
-            _setLoadStageMethod = setLoadStage;
-            _muteMusicDuringLoad = Environment.GetEnvironmentVariable("TML_MUTE_LOADING_MUSIC") != "0";
+            _muteMusicDuringLoad = muteMusicEnabled;
             _musicPausedByLoader = false;
 
-            var updateAudio = typeof(Main).GetMethod("UpdateAudio", AnyInstance, null, Type.EmptyTypes, null);
+            var created = new List<IDisposable>(8);
 
-            var created = new List<IDisposable>(8)
+            if (uiSyncEnabled)
             {
-                new Hook(onActivate, (VoidSelfHook)OnActivateHook),
-                new Hook(onDeactivate, (VoidSelfHook)OnDeactivateHook),
-                new Hook(setLoadStage, (SetLoadStageHook)OnSetLoadStageHook),
-                new Hook(setCurrentMod, (SetCurrentModHook)OnSetCurrentModHook),
-                new Hook(uiDraw, (UserInterfaceDrawHook)OnUserInterfaceDrawHook),
-            };
-            if (setSubProgress is not null)
-                created.Add(new Hook(setSubProgress, (SetSubProgressHook)OnSetSubProgressHook));
-            if (update is not null)
-                created.Add(new Hook(update, (UpdateHook)OnUpdateHook));
-            if (updateAudio is not null)
-                created.Add(new Hook(updateAudio, (UpdateAudioHook)OnUpdateAudioHook));
+                var tmlAssembly = typeof(Mod).Assembly;
+                var loadModsType = tmlAssembly.GetType("Terraria.ModLoader.UI.UILoadMods", throwOnError: false);
+                var progressType = tmlAssembly.GetType("Terraria.ModLoader.UI.UIProgress", throwOnError: false);
+                if (loadModsType is not null && progressType is not null)
+                {
+                    var onActivate = loadModsType.GetMethod("OnActivate", AnyInstance, null, Type.EmptyTypes, null);
+                    var onDeactivate = loadModsType.GetMethod("OnDeactivate", AnyInstance, null, Type.EmptyTypes, null);
+                    var setLoadStage = loadModsType.GetMethod("SetLoadStage", AnyInstance, null, new[] { typeof(string), typeof(int) }, null);
+                    var setCurrentMod = loadModsType.GetMethod("SetCurrentMod", AnyInstance, null,
+                        new[] { typeof(int), typeof(string), typeof(string), typeof(Version) }, null);
+                    var setSubProgress = progressType.GetProperty("SubProgressText", AnyInstance)?.GetSetMethod(true);
+                    var update = progressType.GetMethod("Update", AnyInstance, null, new[] { typeof(GameTime) }, null);
+                    var uiDraw = typeof(UserInterface).GetMethod("Draw", AnyInstance, null, new[] { typeof(SpriteBatch), typeof(GameTime) }, null);
+
+                    if (onActivate is not null && onDeactivate is not null && setLoadStage is not null && setCurrentMod is not null && uiDraw is not null)
+                    {
+                        _ctsField = loadModsType.GetField("_cts", AnyInstance);
+                        _setLoadStageMethod = setLoadStage;
+                        created.Add(new Hook(onActivate, (VoidSelfHook)OnActivateHook));
+                        created.Add(new Hook(onDeactivate, (VoidSelfHook)OnDeactivateHook));
+                        created.Add(new Hook(setLoadStage, (SetLoadStageHook)OnSetLoadStageHook));
+                        created.Add(new Hook(setCurrentMod, (SetCurrentModHook)OnSetCurrentModHook));
+                        created.Add(new Hook(uiDraw, (UserInterfaceDrawHook)OnUserInterfaceDrawHook));
+                        if (setSubProgress is not null)
+                            created.Add(new Hook(setSubProgress, (SetSubProgressHook)OnSetSubProgressHook));
+                        if (update is not null)
+                            created.Add(new Hook(update, (UpdateHook)OnUpdateHook));
+                    }
+                }
+            }
+
+            if (muteMusicEnabled)
+            {
+                var updateAudio = typeof(Main).GetMethod("UpdateAudio", AnyInstance, null, Type.EmptyTypes, null);
+                if (updateAudio is not null)
+                    created.Add(new Hook(updateAudio, (UpdateAudioHook)OnUpdateAudioHook));
+            }
 
             hooks.AddRange(created);
         }

@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using MobileLauncher.Bootstrap.Compatibility;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.Localization;
@@ -70,6 +71,7 @@ internal static class DedicatedServer
         try
         {
             var elapsed = Stopwatch.StartNew();
+            string stage = Lang.menu[8].Value;
             int pid = await Task.Run(() => StartService(request)).ConfigureAwait(false);
             if (pid <= 0) throw new InvalidOperationException(HostSession.Localize("无法启动服务器。若刚刚关闭房间，请稍后重试。", "Failed to start server. If you just closed a room, wait a moment and try again."));
             server = Process.GetProcessById(pid);
@@ -79,13 +81,15 @@ internal static class DedicatedServer
                 if (signal.Length > 0 && signal[0] == 0)
                     throw new IOException(HostSession.Localize("服务器无法监听所选端口，请更换端口后重试。", "Server could not listen on the selected port. Try a different port."));
                 if (server.HasExited) throw new IOException(HostSession.Localize("服务器在连接前退出，请查看 dotnet-server.log。", "Server exited before connecting. Check dotnet-server.log."));
+                if (signal.Length == 0 && File.Exists(path + ".progress"))
+                    stage = File.ReadAllText(path + ".progress");
                 if (elapsed.Elapsed >= TimeSpan.FromMinutes(5))
                     throw new TimeoutException(HostSession.Localize("等待服务器监听超时，请检查世界、已启用的模组及 dotnet-server.log。", "Timed out waiting for server startup. Check the world, enabled mods, and dotnet-server.log."));
                 bool waiting = await Main.RunOnMainThread(() => {
                     if (pendingStartup != id || !Main.gameMenu || Main.menuMode != WaitingMenu) return false;
                     if (signal.Length == 0)
                     {
-                        Main.statusText = $"{Lang.menu[8].Value} ({(int)elapsed.Elapsed.TotalSeconds}s)";
+                        Main.statusText = $"{stage} ({(int)elapsed.Elapsed.TotalSeconds}s)";
                         return true;
                     }
                     try
@@ -136,8 +140,40 @@ internal static class DedicatedServer
         finally
         {
             if (!connected) File.Delete(path);
+            File.Delete(path + ".progress");
             Main.QueueMainThreadAction(() => { if (pendingStartup == id) pendingStartup = null; });
         }
+    }
+
+    internal static void InstallLoadProgress(List<IDisposable> hooks)
+    {
+        string id = Environment.GetEnvironmentVariable("TML_SERVER_STARTUP_ID");
+        if (!Guid.TryParseExact(id, "N", out _)) return;
+        string path = StartupFile(id);
+        var method = typeof(Main).Assembly.GetType("Terraria.ModLoader.UI.UILoadMods")?
+            .GetMethod("SetProgressText", BindingFlags.NonPublic | BindingFlags.Instance, null,
+                [typeof(string), typeof(string)], null);
+        if (method == null) return;
+        try
+        {
+            hooks.Add(new RuntimeMethodHook(method, (args, next) =>
+            {
+                var result = next();
+                try
+                {
+                    if (new FileInfo(path) is { Exists: true, Length: 0 } && args[1] is string text)
+                    {
+                        string message = text.ReplaceLineEndings(" ");
+                        File.WriteAllText(path + ".progress.tmp", message);
+                        File.Move(path + ".progress.tmp", path + ".progress", overwrite: true);
+                        if (!File.Exists(path)) File.Delete(path + ".progress");
+                    }
+                }
+                catch (IOException) { /* Progress is advisory. */ }
+                return result;
+            }));
+        }
+        catch (Exception error) { Patcher.Log("Server loading progress unavailable.", error); }
     }
 
     internal static IDisposable InstallServerListener()

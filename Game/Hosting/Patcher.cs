@@ -18,8 +18,7 @@ public static class Patcher
     private static readonly List<IDisposable> bootstrapHooks = new();
     private static bool defaultIntegrated;
 
-    internal static bool CanStartIntegrated() => bootstrapHooks.Count > 0 &&
-        HostSession.IsAvailable && !ModLoader.Mods.Any(mod => mod.Name == "MobileServer");
+    internal static bool CanStartIntegrated() => bootstrapHooks.Count > 0 && !Main.dedServ;
 
     internal static void StartIntegrated()
     {
@@ -54,9 +53,9 @@ public static class Patcher
     private static void LoadContent(LoadOrig orig, CancellationToken token)
     {
         OnGameThread(HostSession.Unload);
-        if (Main.dedServ || ModLoader.Mods.Any(mod => mod.Name == "MobileServer"))
+        if (Main.dedServ)
         {
-            Log(Main.dedServ ? "Dedicated server: integrated host skipped." : "MobileServer mod is loaded; patch yields to the mod.");
+            Log("Dedicated server: integrated host skipped.");
             orig(token);
             return;
         }

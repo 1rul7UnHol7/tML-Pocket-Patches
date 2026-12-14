@@ -542,6 +542,22 @@ internal static class GcTuningPatch
 
         if (compact)
         {
+            PerfConfig cfg = PerfPatchManager.CurrentConfig;
+            if (cfg.CompactMemory)
+            {
+                PerfFixes.AssetMemoryPatch.TrimSharedPools();
+            }
+
+            if (cfg.PoolAssetBuffers)
+            {
+                PerfFixes.AssetMemoryPatch.TrimXnbPool();
+            }
+
+            if (cfg.BackgroundXnbPreload)
+            {
+                PerfFixes.TextureAheadPatch.Trim();
+            }
+
             // Single compacting Gen2+LOH pass at loading boundaries; avoids double stop-the-world stalls.
             GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
             GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);

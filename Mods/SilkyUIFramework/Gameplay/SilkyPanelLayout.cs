@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Mono.Cecil;
@@ -16,6 +18,12 @@ namespace MobileJoystick;
 public sealed partial class MobileExternalUiSystem
 {
 	private static Hook silkyInputHook;
+	[ThreadStatic] private static bool dispatchingSilkyPointer;
+	private static readonly ConditionalWeakTable<object, DrawCoordinates> silkyCoordinates = new();
+	private sealed class DrawCoordinates
+	{
+		internal Matrix Matrix = Matrix.Identity, Inverse = Matrix.Identity;
+	}
 	private static readonly List<IDisposable> silkyLayoutHooks = new();
 	private static readonly Dictionary<string, SilkyPlacement> silkyPlacements = new(StringComparer.Ordinal);
 	private static readonly Dictionary<object, SilkyPlacement> silkyByUi = new(ReferenceEqualityComparer.Instance);
@@ -53,7 +61,7 @@ public sealed partial class MobileExternalUiSystem
 	private static Rectangle SilkyScreenBounds(Vector4 box, LegacyUiTransform transform)
 	{
 		var position = transform.Place(new Vector2(box.X, box.Y));
-		return ScreenBounds(position.X, position.Y, box.Z * transform.Scale, box.W * transform.Scale, Main.UIScale);
+		return ScreenBounds(position.X, position.Y, box.Z * transform.Scale, box.W * transform.Scale, MobileUiScale.EffectiveModScale);
 	}
 
 	private static SilkyPlacement ObserveSilkyLayout(object ui, object root, string owner, string layer, Rectangle screen)
@@ -66,14 +74,14 @@ public sealed partial class MobileExternalUiSystem
 		var native = SilkyScreenBounds(silkyBoundsRect(root), LegacyUiTransform.Identity);
 		if (CoversViewport(native, screen)) {
 			silkyMeasurement.Clear();
-			CollectSilkyChildren(silkyMeasurement, root, layer, Main.UIScale, screen, owner, LegacyUiTransform.Identity);
+			CollectSilkyChildren(silkyMeasurement, root, layer, MobileUiScale.EffectiveModScale, screen, owner, LegacyUiTransform.Identity);
 			native = Rectangle.Empty;
 			foreach (var child in silkyMeasurement) native = native.IsEmpty ? child.Bounds : Rectangle.Union(native, child.Bounds);
 		}
 		if (native.Width <= 1 || native.Height <= 1) return null;
 		string id = owner + ".Silky/" + type.FullName;
 		if (!silkyPlacements.TryGetValue(id, out var panel)) {
-			panel = new SilkyPlacement(id) { Native = native, DrawScale = Main.UIScale };
+			panel = new SilkyPlacement(id) { Native = native, DrawScale = MobileUiScale.EffectiveModScale };
 			if (!ExternalUiLayoutRegistry.RegisterProfile(id, "ModUI", () => panel.Seen == observedFrame,
 				panel.Bounds, () => { }, true, layer)) return null;
 			silkyPlacements.Add(id, panel);
@@ -84,8 +92,8 @@ public sealed partial class MobileExternalUiSystem
 			panel.Ui = ui;
 		}
 		panel.Native = native;
-		// Hit testing runs outside the draw scope, where Main.UIScale can be the HUD scale.
-		panel.DrawScale = Main.UIScale;
+		// Preserve the mod layer's coordinate scale when drawing has finished.
+		panel.DrawScale = MobileUiScale.EffectiveModScale;
 		panel.Seen = observedFrame;
 		return panel;
 	}
@@ -105,17 +113,80 @@ public sealed partial class MobileExternalUiSystem
 		return (point - transform.Offset) / transform.Scale;
 	}
 
+	private static void RememberSilkyMatrix(object ui, Matrix matrix)
+	{
+		var coords = silkyCoordinates.GetOrCreateValue(ui);
+		if (coords.Matrix == matrix) return;
+		float determinant = matrix.Determinant();
+		if (!float.IsFinite(determinant) || determinant == 0f) {
+			silkyCoordinates.Remove(ui);
+			return;
+		}
+		coords.Matrix = matrix;
+		coords.Inverse = Matrix.Invert(matrix);
+	}
+
+	private static Vector2 SilkyScreenPoint(object ui, Vector2 screen)
+	{
+		var point = silkyCoordinates.TryGetValue(ui, out var coords)
+			? Vector2.Transform(screen, coords.Inverse) : screen / MobileUiScale.EffectiveModScale;
+		return SilkyLocalPoint(ui, point);
+	}
+
+	private static Vector2 SilkyEventPoint(Vector2 position, object source)
+	{
+		if (source == null || silkyViewUi(source) is not { } ui) return position;
+		return dispatchingSilkyPointer && silkyCoordinates.TryGetValue(ui, out _)
+			? SilkyScreenPoint(ui, SilkyScreenPointer(ui))
+			: SilkyLocalPoint(ui, position);
+	}
+
 	private static Vector2 SilkyHitPoint(Vector2 point, object ui)
 	{
-		if (MobileModPopupTouch.Current is { SilkyUi: { } owner }) {
-			// Silky tests every open root again when dispatching each edge. Keep the
-			// gesture on its captured layer and still let that root test its children.
-			if (!ReferenceEquals(owner, ui)) return new Vector2(-10000f);
-			// Silky has just applied this UI's own draw matrix in HitTest; Main.mouseX/Y
-			// now reflect the scoped touch in this layer, unlike its cached argument.
+		var owner = MobileModPopupTouch.Current?.SilkyUi;
+		if (owner != null && !ReferenceEquals(owner, ui)) return new Vector2(-10000f);
+		if (dispatchingSilkyPointer && silkyCoordinates.TryGetValue(ui, out _))
+			return SilkyScreenPoint(ui, SilkyScreenPointer(ui));
+		// HitTest has applied this layer's draw matrix. The manager's argument
+		// still uses the zoom at which it sampled the mouse before visiting layers.
+		if (owner != null || dispatchingSilkyPointer)
 			point = new Vector2(Main.mouseX, Main.mouseY);
-		}
 		return SilkyLocalPoint(ui, point);
+	}
+
+	private static Vector2 SilkyScreenPointer(object ui) =>
+		MobileModPopupTouch.Current is { } sample && ReferenceEquals(sample.SilkyUi, ui)
+			? sample.Point : MobileModPopupTouch.PointerScope.ScreenPosition;
+
+	private static int silkyPressTraceCount;
+	private static void HookSilkyLeftEvent(ILCursor cursor, Type view, Type mouseEvent, string name)
+	{
+		var method = view.GetMethod(name, [mouseEvent]);
+		cursor.GotoNext(MoveType.Before, i => i.MatchCallvirt(method));
+		// Preserve virtual dispatch, including bubbling from the thumb or track to its slider.
+		var target = Expression.Parameter(typeof(object));
+		var argument = Expression.Parameter(typeof(object));
+		var invoke = Expression.Lambda<Action<object, object>>(Expression.Call(Expression.Convert(target, view),
+			method, Expression.Convert(argument, mouseEvent)), target, argument).Compile();
+		cursor.Remove();
+		cursor.EmitDelegate<Action<object, object>>((element, evt) => {
+			var ui = silkyViewUi(element);
+			if (!dispatchingSilkyPointer || ui == null || !silkyCoordinates.TryGetValue(ui, out _)) {
+				invoke(element, evt);
+				return;
+			}
+			int x = Main.mouseX, y = Main.mouseY, lastX = Main.lastMouseX, lastY = Main.lastMouseY;
+			try {
+				MapSilkyDrawPointer(ui);
+				if (name == "OnLeftMouseDown" && silkyPressTraceCount < 48 && MobileModPopupTouch.Current is { } sample) {
+					silkyPressTraceCount++;
+					Console.WriteLine($"[SilkyTouch] down screen={sample.Point} local={Main.MouseScreen} target={element.GetType().FullName} inventory={Main.playerInventory}");
+				}
+				invoke(element, evt);
+			} finally {
+				Main.mouseX = x; Main.mouseY = y; Main.lastMouseX = lastX; Main.lastMouseY = lastY;
+			}
+		});
 	}
 
 	private static void LoadSilkyLayout(Mod mod, Type ui, Type root)
@@ -148,7 +219,7 @@ public sealed partial class MobileExternalUiSystem
 				c.EmitDelegate<Func<Matrix, object, Matrix>>((matrix, body) => {
 					var t = SilkyTransform(silkyViewUi(body));
 					return matrix * Matrix.CreateScale(t.Scale, t.Scale, 1f)
-						* Matrix.CreateTranslation(t.Offset.X * Main.UIScale, t.Offset.Y * Main.UIScale, 0f);
+						* Matrix.CreateTranslation(t.Offset.X * MobileUiScale.EffectiveModScale, t.Offset.Y * MobileUiScale.EffectiveModScale, 0f);
 				});
 			}));
 			// HitTest's argument and UIMouseEvent's captured point are independent of Main.mouseX/Y.
@@ -162,7 +233,15 @@ public sealed partial class MobileExternalUiSystem
 				var c = new ILCursor(il);
 				c.GotoNext(MoveType.Before, i => i.MatchStfld(mouseEvent, "<MousePosition>k__BackingField"));
 				c.Emit(OpCodes.Ldarg_1);
-				c.EmitDelegate<Func<Vector2, object, Vector2>>((position, source) => source == null ? position : SilkyLocalPoint(silkyViewUi(source), position));
+				c.EmitDelegate<Func<Vector2, object, Vector2>>(SilkyEventPoint);
+			}));
+			var inputState = mod.Code.GetType("SilkyUIFramework.SilkyUIInputState", true);
+			silkyLayoutHooks.Add(new ILHook(inputState.GetMethod("HandleMouseDown", Flags), il =>
+				HookSilkyLeftEvent(new ILCursor(il), view, mouseEvent, "OnLeftMouseDown")));
+			silkyLayoutHooks.Add(new ILHook(inputState.GetMethod("HandleMouseUp", Flags), il => {
+				var c = new ILCursor(il);
+				HookSilkyLeftEvent(c, view, mouseEvent, "OnLeftMouseUp");
+				HookSilkyLeftEvent(c, view, mouseEvent, "OnLeftMouseClick");
 			}));
 			// Preserve screen dimensions from the framework's SetZoom, then remap the mouse
 			// before it updates dragging, sliders and text selection.
@@ -200,6 +279,19 @@ public sealed partial class MobileExternalUiSystem
 
 	private static void MapSilkyDrawPointer(object ui)
 	{
+		if (!Main.gameMenu && MobileJoystickConfig.Instance?.EnableMobileControls == true && silkyCoordinates.TryGetValue(ui, out _)) {
+			var screen = SilkyScreenPointer(ui);
+			var previous = MobileModPopupTouch.PointerScope.LastScreenPosition;
+			if (MobileModPopupTouch.Current is { } sample && ReferenceEquals(sample.SilkyUi, ui)) {
+				previous = sample.Phase is MobileModPopupTouch.Phase.Hold or MobileModPopupTouch.Phase.Up
+					&& MobileModPopupTouch.Previous is { } prior && ReferenceEquals(prior.SilkyUi, ui) ? prior.Point : screen;
+			}
+			var point = SilkyScreenPoint(ui, screen);
+			var last = SilkyScreenPoint(ui, previous);
+			Main.mouseX = (int)point.X; Main.mouseY = (int)point.Y;
+			Main.lastMouseX = (int)last.X; Main.lastMouseY = (int)last.Y;
+			return;
+		}
 		var t = SilkyTransform(ui);
 		if (t == LegacyUiTransform.Identity) return;
 		Main.mouseX = (int)MathF.Round((Main.mouseX - t.Offset.X) / t.Scale);
@@ -211,22 +303,24 @@ public sealed partial class MobileExternalUiSystem
 	private static void UpdateSilkyManager<T>(Action<T, GameTime> next, T manager, GameTime time) where T : class
 	{
 		// InputState caches Main.mouseX/Y before any SilkyUI.HitTest calls SetZoom.
-		// The virtual mouse has no popup contact: its screen position was cached by
-		// PositionPointer, then Terraria switched back to world zoom.
-		bool virtualMouse = InputDeviceHud.MouseVisible && MobileTouchInput.UsingTouch && !Main.gameMenu;
-		using var scale = new MobileUiScale.ModScope(MobileModPopupTouch.Current.HasValue || virtualMouse);
+		// Hover and mouse-button events also run on frames with no captured touch.
+		bool mobileUi = !Main.gameMenu && MobileJoystickConfig.Instance?.EnableMobileControls == true;
+		using var scale = new MobileUiScale.ModScope(mobileUi);
 		var sample = MobileModPopupTouch.Current;
 		// CreateWand already received its native events in the touch update. Keep hover and dragging coordinates.
 		if (sample is { } tap && IsCreateWandUi(tap.SilkyUi)) sample = tap with { Phase = MobileModPopupTouch.Phase.Hover };
-		using var pointer = new MobileModPopupTouch.PointerScope(sample, Main.UIScale, null, customPanel: true, silky: true);
-		next(manager, time);
+		using var pointer = new MobileModPopupTouch.PointerScope(sample, MobileUiScale.EffectiveModScale, null, customPanel: true, silky: true);
+		bool previous = dispatchingSilkyPointer;
+		dispatchingSilkyPointer = mobileUi;
+		try { next(manager, time); }
+		finally { dispatchingSilkyPointer = previous; }
 	}
 
 	private static void DrawSilkyUi<T>(Action<T, GameTime, SpriteBatch> next, T ui, GameTime time, SpriteBatch batch) where T : class
 	{
+		RememberSilkyMatrix(ui, MobileItemDrawing.Transform(batch));
 		bool owner = ReferenceEquals(MobileModPopupTouch.Current?.SilkyUi, ui);
-		using var pointer = new MobileModPopupTouch.PointerScope(true, Main.UIScale, customPanel: owner, silky: true);
-		if (SilkyTransform(ui) == LegacyUiTransform.Identity) { next(ui, time, batch); return; }
+		using var pointer = new MobileModPopupTouch.PointerScope(true, MobileUiScale.EffectiveModScale, customPanel: owner, silky: true);
 		int x = Main.mouseX, y = Main.mouseY, lastX = Main.lastMouseX, lastY = Main.lastMouseY;
 		try { next(ui, time, batch); }
 		finally {
@@ -237,6 +331,17 @@ public sealed partial class MobileExternalUiSystem
 
 	private static void UpdateSilkyUi<T>(Action<T, GameTime> next, T ui, GameTime time) where T : class
 	{
+		if (dispatchingSilkyPointer && silkyCoordinates.TryGetValue(ui, out _)) {
+			int x = Main.mouseX, y = Main.mouseY, lastX = Main.lastMouseX, lastY = Main.lastMouseY;
+			try {
+				MapSilkyDrawPointer(ui);
+				next(ui, time);
+			} finally {
+				Main.mouseX = x; Main.mouseY = y;
+				Main.lastMouseX = lastX; Main.lastMouseY = lastY;
+			}
+			return;
+		}
 		var t = SilkyTransform(ui);
 		if (t == LegacyUiTransform.Identity) { next(ui, time); return; }
 		using var pointer = t.MapPointer();
@@ -248,6 +353,8 @@ public sealed partial class MobileExternalUiSystem
 		foreach (var hook in silkyLayoutHooks) hook.Dispose();
 		foreach (var id in silkyPlacements.Keys) ExternalUiLayoutRegistry.Remove(id);
 		silkyPlacements.Clear(); silkyByUi.Clear(); silkyMeasurement.Clear(); silkyLayoutHooks.Clear();
+		silkyCoordinates.Clear();
+		silkyPressTraceCount = 0;
 		silkyViewUi = null;
 		silkyBaseDraw = silkyTargetDraw = null;
 	}

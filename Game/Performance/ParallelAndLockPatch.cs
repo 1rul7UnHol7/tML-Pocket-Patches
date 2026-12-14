@@ -68,6 +68,8 @@ public static class ParallelAndLockPatch
 
     private delegate void FastParallelForOrig(int fromInclusive, int toExclusive, ParallelForAction callback, object? context);
     private delegate void FastParallelForHook(FastParallelForOrig orig, int fromInclusive, int toExclusive, ParallelForAction callback, object? context);
+    private delegate void TileLightExportOrig(TileLightScanner self, Rectangle area, LightMap outputMap, TileLightScannerOptions options);
+    private delegate void TileLightExportHook(TileLightExportOrig orig, TileLightScanner self, Rectangle area, LightMap outputMap, TileLightScannerOptions options);
     private delegate LightMaskMode GetTileMaskDelegate(TileLightScanner self, Tile tile);
     private delegate void GetTileLightDelegate(TileLightScanner self, int x, int y, out Vector3 outputColor);
     private delegate void ApplySurfaceLightDelegate(TileLightScanner self, Tile tile, int x, int y, ref Vector3 lightColor);
@@ -1313,6 +1315,11 @@ public static class ParallelAndLockPatch
         _getTileLightRandom = null;
         _getLightMapColors = null;
         _getLightMapMasks = null;
+        _getTileLight = null;
+        _useGetTileLightDelegate = false;
+        _getTileLightOnlyInSubworld = false;
+        _getTileLightOnlyOnLiquids = false;
+        _tileLightSubworldCurrentProp = null;
         _getTileMask = null;
         _getTileLight = null;
         _useGetTileLightDelegate = false;
@@ -1668,6 +1675,11 @@ public static class ParallelAndLockPatch
             if (drawInvField is null || randomField is null || colorsField is null || maskField is null ||
                 getTileMask is null || applySurface is null || applyHell is null ||
                 applyWall is null || applyTile is null || applyLiquid is null || fastExport is null)
+            {
+                return;
+            }
+
+            if ((externalGetTileLightHook || onlyInSubworld || onlyOnLiquids) && getTileLight is null)
             {
                 return;
             }

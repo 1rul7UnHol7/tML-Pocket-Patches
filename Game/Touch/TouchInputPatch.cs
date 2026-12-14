@@ -43,6 +43,10 @@ internal static class TouchInputPatch
     private static Terraria.UI.UIState? _menuPressState;
     [DllImport("main", EntryPoint = "tml_pocket_hardware_input_active")]
     private static extern int HardwareInputActive();
+    [DllImport("main", EntryPoint = "tml_pocket_read_surface_mouse")]
+    private static extern int ReadSurfaceMouse(out float x, out float y, out int buttons);
+    private static bool _hasSurfaceMouseBridge = true;
+    private static MouseState? _surfaceMouse;
     private static bool _usingHardwareMouse;
     private static long _hardwareMouseSeq;
     private static bool _hasNativeMouse;
@@ -177,7 +181,7 @@ internal static class TouchInputPatch
 
     private static bool ShouldShowMouseCursor()
     {
-        if (PlayerInput.UsingGamepad)
+        if (PlayerInput.UsingGamepad || _surfaceMouse.HasValue)
         {
             return true;
         }
@@ -392,7 +396,29 @@ internal static class TouchInputPatch
                 var scale = PlayerInput.RawMouseScale;
                 pointer = (new Vector2(screen.X / scale.X, screen.Y / scale.Y), false);
             }
-            if (pointer is { } sample)
+            int status = 0, buttons = 0;
+            float x = 0, y = 0;
+            if (_hasSurfaceMouseBridge)
+            {
+                try { status = ReadSurfaceMouse(out x, out y, out buttons); }
+                catch (EntryPointNotFoundException) { _hasSurfaceMouseBridge = false; }
+            }
+            _surfaceMouse = null;
+            if (status != 0 && (status == 2 || !PlayerInput.UsingGamepad))
+            {
+                // Android absolute positions are normalized in the game view. Map to the
+                // backbuffer once, independent of FNA's cached SDL window dimensions.
+                nativeMouse = SurfaceMouseState(x, y, buttons, nativeMouse.ScrollWheelValue,
+                    PlayerInput.RealScreenWidth, PlayerInput.RealScreenHeight);
+                _surfaceMouse = nativeMouse;
+                _lastPosition = new Vector2(nativeMouse.X, nativeMouse.Y);
+                _usingHardwareMouse = true;
+                _touchInputActive = _touchPressed = _mapRightDown = false;
+                _primaryFingerId = NO_FINGER;
+                pointer = null;
+                if (status == 2) Interlocked.Increment(ref _hardwareMouseSeq);
+            }
+            else if (pointer is { } sample)
             {
                 _primaryFingerId = NO_FINGER;
                 _lastPosition = sample.Position;
@@ -466,7 +492,7 @@ internal static class TouchInputPatch
                     "adapter",
                     $"calls={_mouseInputCalls}, pressSamples={_pressedSamples}, releaseSamples={_releasedSamples}, " +
                     $"selected={_primaryFingerId}, active={_touchInputActive}, pressed={pressed}, touch={position}, " +
-                    $"rawScale={PlayerInput.RawMouseScale}, mouse={PlayerInput.MouseInfo.X},{PlayerInput.MouseInfo.Y}, " +
+                    $"surfaceMouse={_surfaceMouse.HasValue}, buttons={buttons}, rawScale={PlayerInput.RawMouseScale}, mouse={PlayerInput.MouseInfo.X},{PlayerInput.MouseInfo.Y}, " +
                     $"keys=[{string.Join(",", PlayerInput.MouseKeys)}], gameActive={Main.instance?.IsActive}, " +
                     $"menu={Main.gameMenu}/{Main.menuMode}, screen={Main.screenWidth}x{Main.screenHeight}",
                     edge);
@@ -504,6 +530,15 @@ internal static class TouchInputPatch
 
     public static void MouseGetStatePostfix(ref MouseState __result)
     {
+        if (_surfaceMouse is { } mouse)
+        {
+            // Consumers of Mouse.GetState apply RawMouseScale themselves.
+            var scale = PlayerInput.RawMouseScale;
+            __result = new MouseState((int)MathF.Round(mouse.X / (scale.X > 0 ? scale.X : 1)),
+                (int)MathF.Round(mouse.Y / (scale.Y > 0 ? scale.Y : 1)), __result.ScrollWheelValue,
+                mouse.LeftButton, mouse.MiddleButton, mouse.RightButton, mouse.XButton1, mouse.XButton2);
+            return;
+        }
         bool blockMenuPress = MenuPressConsumed();
         if ((_usingHardwareMouse || PlayerInput.UsingGamepad) && !_touchInputActive && !blockMenuPress)
         {
@@ -640,7 +675,7 @@ internal static class TouchInputPatch
             PlayerInput.Triggers.Current.UsedMovementKey = false;
             return;
         }
-        var scaledPosition = ScaleTouchPosition(position);
+        var scaledPosition = _surfaceMouse.HasValue ? position : ScaleTouchPosition(position);
         var scaledX = (int)scaledPosition.X;
         var scaledY = (int)scaledPosition.Y;
         var oldMouse = PlayerInput.MouseInfo;
@@ -703,6 +738,13 @@ internal static class TouchInputPatch
         PlayerInput.Triggers.Current.UsedMovementKey = false;
     }
 
+    private static MouseState SurfaceMouseState(float x, float y, int buttons, int wheel, int width, int height)
+    {
+        ButtonState Button(int mask) => (buttons & mask) != 0 ? ButtonState.Pressed : ButtonState.Released;
+        return new MouseState((int)MathF.Round(x * Math.Max(0, width - 1)), (int)MathF.Round(y * Math.Max(0, height - 1)),
+            wheel, Button(1), Button(4), Button(2), Button(8), Button(16));
+    }
+
     private static Vector2 ScaleTouchPosition(Vector2 position)
     {
         return new Vector2(
@@ -715,6 +757,7 @@ internal static class TouchInputPatch
     {
         _primaryFingerId = NO_FINGER;
         _lastPosition = default;
+        _surfaceMouse = null;
         _mapRightDown = false;
         _menuPressHeld = _menuPressConsumed = false;
         _menuPressState = null;

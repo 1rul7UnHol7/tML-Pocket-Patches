@@ -6,6 +6,7 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
 using Microsoft.Xna.Framework;
+using Mono.Cecil.Cil;
 using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using Terraria;
@@ -25,6 +26,9 @@ internal static class HostSession
     private delegate void SectionOrig(int playerIndex, Vector2 position, int fluff);
     private delegate void SectionHook(SectionOrig orig, int playerIndex, Vector2 position, int fluff);
     private static readonly List<IDisposable> hooks = new();
+    // These projections use offsets from the original tML body. Apply them before
+    // other IL edits move those reads, including when hosting is enabled mid-session.
+    private static readonly DetourConfig roleReadOrder = new("app.com.tmlpocket.host.roles", priority: int.MaxValue);
     private static readonly FieldInfo NetworkMods = typeof(ModNet).GetField("netMods", BindingFlags.NonPublic | BindingFlags.Static);
     private static readonly FieldInfo ModNetworkID = typeof(Mod).GetField("netID", BindingFlags.NonPublic | BindingFlags.Instance);
     private static int nextILHookPriority = int.MaxValue;
@@ -103,7 +107,8 @@ internal static class HostSession
 
     internal static void Load(bool installMenuAndCommand = true)
     {
-        if (hooks.Count > 0) return;
+        if (hooks.Count > 0 && IsAvailable) return;
+        if (!IsAvailable) DisposeHooks(); // Remove the error-only entry hooks before retrying.
         UnavailableReason = null;
         if (Main.dedServ)
             return;
@@ -111,8 +116,8 @@ internal static class HostSession
         {
             terminate = (Action<RemoteClient, string>)Method(typeof(RemoteClient), "SetPendingTermination", typeof(string))
                 .CreateDelegate(typeof(Action<RemoteClient, string>));
-            HostVisualPatches.Install(AddILHook);
-            HostPlayerPatches.Install(AddILHook);
+            HostVisualPatches.Install(AddRoleHook);
+            HostPlayerPatches.Install(AddRoleHook, AddILHook);
             HostNetworkPatches.Install(AddILHook);
             HostChatPatches.Install(AddHook);
             HostNetModulePatches.Install(AddHook, AddILHook);
@@ -148,6 +153,23 @@ internal static class HostSession
     internal static MethodInfo Method(Type type, string name, params Type[] arguments) =>
         type.GetMethod(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance,
             null, arguments, null) ?? throw new MissingMethodException(type.FullName, name);
+    // A mod can replace a role read or insert instructions with duplicate offsets.
+    // Resolve all sites before writing any IL for this method.
+    internal static bool TryFindRoleReads(ILContext il, (int Offset, int Role)[] sites, out Instruction[] reads)
+    {
+        reads = new Instruction[sites.Length];
+        for (int i = 0; i < sites.Length; i++) {
+            int offset = sites[i].Offset;
+            var matches = il.Body.Instructions.Where(instruction => instruction.Offset == offset &&
+                instruction.MatchLdsfld<Main>(nameof(Main.netMode))).Take(2).ToArray();
+            if (matches.Length != 1) {
+                Patcher.Log($"Skipping changed hosting adaptation: {il.Method.FullName} at IL_{offset:x4}.");
+                return false;
+            }
+            reads[i] = matches[0];
+        }
+        return true;
+    }
     private static void AddHook(MethodInfo target, Delegate hook) => hooks.Add(new Hook(target, hook));
     private static void AddILHook(MethodInfo target, ILContext.Manipulator patch)
     {
@@ -156,6 +178,7 @@ internal static class HostSession
         int priority = nextILHookPriority--;
         hooks.Add(new ILHook(target, patch, new DetourConfig($"app.com.tmlpocket.hosting.il.{priority}", priority: priority)));
     }
+    private static void AddRoleHook(MethodInfo target, ILContext.Manipulator patch) => hooks.Add(new ILHook(target, patch, roleReadOrder));
     private static void DisposeHooks()
     {
         foreach (IDisposable hook in hooks.AsEnumerable().Reverse())

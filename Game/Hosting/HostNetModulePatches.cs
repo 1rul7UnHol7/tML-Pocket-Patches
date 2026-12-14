@@ -38,8 +38,10 @@ internal static class HostNetModulePatches
             var reads = il.Body.Instructions.Where(instruction => instruction.OpCode == OpCodes.Ldsfld &&
                 instruction.Operand is FieldReference field && field.DeclaringType.FullName == typeof(Main).FullName &&
                 field.Name == nameof(Main.netMode)).ToArray();
-            if (reads.Length != 1)
-                throw new InvalidOperationException("Unsupported SpawnParticlesDirect: expected one netMode guard.");
+            if (reads.Length != 1) {
+                Patcher.Log("Skipping changed SpawnParticlesDirect host visuals.");
+                return;
+            }
             var cursor = new ILCursor(il);
             cursor.Goto(reads[0], MoveType.After);
             cursor.EmitDelegate<Func<int, int>>(value => HostSession.IsHosting ? 0 : value);

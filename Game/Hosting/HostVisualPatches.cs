@@ -1,9 +1,6 @@
 using System;
-using System.Linq;
 using System.Reflection;
 using Microsoft.Xna.Framework;
-using Mono.Cecil;
-using Mono.Cecil.Cil;
 using MonoMod.Cil;
 using Terraria;
 using Terraria.DataStructures;
@@ -63,28 +60,12 @@ internal static class HostVisualPatches
 
     private static void ProjectReads(ILContext il, (int Offset, int Role)[] projections)
     {
-        // Capture every original instruction before inserting delegates so earlier
-        // insertions cannot change the locations used by subsequent projections.
-        Instruction[] originalReads = projections.Select(projection =>
-        {
-            Instruction instruction = il.Body.Instructions.SingleOrDefault(candidate => candidate.Offset == projection.Offset);
-            if (instruction == null || instruction.OpCode != OpCodes.Ldsfld ||
-                instruction.Operand is not FieldReference field ||
-                field.DeclaringType.FullName != typeof(Main).FullName ||
-                field.Name != nameof(Main.netMode) || field.FieldType.FullName != "System.Int32")
-            {
-                throw new InvalidOperationException(
-                    $"Unsupported tModLoader IL: {il.Method.FullName} at IL_{projection.Offset:x4} must read Main.netMode.");
-            }
-
-            return instruction;
-        }).ToArray();
-
+        if (!HostSession.TryFindRoleReads(il, projections, out var reads)) return;
         var cursor = new ILCursor(il);
         for (int index = 0; index < projections.Length; index++)
         {
             int desiredRole = projections[index].Role;
-            cursor.Goto(originalReads[index], MoveType.After);
+            cursor.Goto(reads[index], MoveType.After);
             cursor.EmitDelegate<Func<int, int>>(value => HostSession.IsHosting ? desiredRole : value);
         }
     }
