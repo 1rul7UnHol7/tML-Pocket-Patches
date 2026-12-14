@@ -17,9 +17,6 @@ namespace MobileLauncher.Patches.Performance;
 /// <summary>
 /// Eliminates UI, inventory, tooltip, and Smart Cursor CPU/GPU overhead:
 /// <list type="bullet">
-/// <item><c>#34 Player.AdjTiles</c>: uses SIMD <see cref="Span{T}.CopyTo"/>/<see cref="Array.Clear"/>/
-/// <see cref="MemoryExtensions.SequenceEqual{T}"/> on 2k–4k modded <c>adjTile</c> arrays and reads
-/// each nearby <c>Main.tile[x, y]</c> once instead of 11 times.</item>
 /// <item><c>#41 UIElement.Draw</c>: skips redundant <c>SpriteBatch.End()/Begin()</c> scissor flushes
 /// when an <c>OverflowHidden</c> element has no children or clips to an empty rectangle, and uses
 /// <see cref="SamplerState.LinearClamp"/> instead of expensive mobile 4x–16x <c>AnisotropicClamp</c>.</item>
@@ -40,9 +37,6 @@ internal static class UiAndInventoryFastPathPatch
     private delegate string[] WordwrapHook(WordwrapOrig orig, string text, DynamicSpriteFont font, int maxWidth, int maxLines, out int lineAmount);
 
     private delegate void UiDrawProtectedDelegate(UIElement self, SpriteBatch spriteBatch);
-
-    private delegate void PlayerNoArgOrig(Player self);
-    private delegate void PlayerNoArgHook(PlayerNoArgOrig orig, Player self);
 
     private delegate void RefreshInfoItemOrig(Player self, Item item);
     private delegate void RefreshInfoItemHook(RefreshInfoItemOrig orig, Player self, Item item);
@@ -123,7 +117,6 @@ internal static class UiAndInventoryFastPathPatch
         bool wrapOk = TryInstallWordwrapCache(created, order);
         bool uiDrawOk = TryInstallUiElementDraw(created, order);
         bool smartOk = TryInstallSmartCursorFastSkip(created, order);
-        bool adjOk = TryInstallAdjTilesFast(created, order);
         int infoHooks = InstallInfoAccLookupTables(created, order);
 
         if (created.Count > 0)
@@ -133,7 +126,6 @@ internal static class UiAndInventoryFastPathPatch
                 $"[MobilePerfUiInv] Active: wordwrapCache={(wrapOk ? "on" : "off")}, " +
                 $"uiScissorFast={(uiDrawOk ? "on" : "off")}, " +
                 $"smartCursorSkip={(smartOk ? "on" : "off")}, " +
-                $"adjTilesFast={(adjOk ? "on" : "off")}, " +
                 $"infoAccTables={infoHooks}/3.");
         }
 
@@ -432,140 +424,6 @@ internal static class UiAndInventoryFastPathPatch
 
         Item held = player.inventory[player.selectedItem];
         return IsPureCombatWeaponForSmartCursor(held);
-    }
-
-    // =========================================================================
-    // #34: SIMD Player.AdjTiles + single Main.tile[x, y] lookup per cell
-    // =========================================================================
-
-    private static bool TryInstallAdjTilesFast(List<IDisposable> created, DetourConfig order)
-    {
-        try
-        {
-            MethodInfo? adjTiles = typeof(Player).GetMethod(
-                nameof(Player.AdjTiles), AnyFlags, null, Type.EmptyTypes, null);
-            if (adjTiles is null || HasExternalHooks(adjTiles))
-            {
-                return false;
-            }
-
-            created.Add(new Hook(adjTiles, (PlayerNoArgHook)OnAdjTiles, order));
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[MobilePerfUiInv] adjTilesFast skipped: {ex.Message}");
-            return false;
-        }
-    }
-
-    private static void OnAdjTiles(PlayerNoArgOrig orig, Player self)
-    {
-        int rangeX = self.ateArtisanBread ? 8 : 4;
-        int rangeY = self.ateArtisanBread ? 7 : 3;
-
-        bool[] adjTile = self.adjTile;
-        bool[] oldAdjTile = self.oldAdjTile;
-        adjTile.AsSpan().CopyTo(oldAdjTile);
-        Array.Clear(adjTile, 0, adjTile.Length);
-
-        self.oldAdjWater = self.adjWater;
-        self.adjWater = false;
-        self.oldAdjHoney = self.adjHoney;
-        self.adjHoney = false;
-        self.oldAdjLava = self.adjLava;
-        self.adjLava = false;
-        self.oldAdjShimmer = self.adjShimmer;
-        self.adjShimmer = false;
-        self.alchemyTable = false;
-
-        int centerX = (int)((self.position.X + self.width * 0.5f) / 16f);
-        int centerY = (int)((self.position.Y + self.height) / 16f);
-        int minX = Math.Max(0, centerX - rangeX);
-        int maxX = Math.Min(Main.maxTilesX - 1, centerX + rangeX);
-        int minY = Math.Max(0, centerY - rangeY);
-        int maxY = Math.Min(Main.maxTilesY, centerY + rangeY);
-
-        Tilemap tilemap = Main.tile;
-        bool[] waterSrc = TileID.Sets.CountsAsWaterSource;
-        bool[] honeySrc = TileID.Sets.CountsAsHoneySource;
-        bool[] lavaSrc = TileID.Sets.CountsAsLavaSource;
-        bool[] shimmerSrc = TileID.Sets.CountsAsShimmerSource;
-
-        for (int x = minX; x <= maxX; x++)
-        {
-            for (int y = minY; y < maxY; y++)
-            {
-                Tile t = tilemap[x, y];
-                ushort type = t.TileType;
-                if (t.HasTile)
-                {
-                    adjTile[type] = true;
-                    switch (type)
-                    {
-                        case 77:
-                        case 302:
-                            adjTile[17] = true;
-                            break;
-                        case 133:
-                            adjTile[17] = true;
-                            adjTile[77] = true;
-                            break;
-                        case 134:
-                            adjTile[16] = true;
-                            break;
-                        case 354:
-                        case 469:
-                        case 487:
-                            adjTile[14] = true;
-                            break;
-                        case 355:
-                            adjTile[13] = true;
-                            adjTile[14] = true;
-                            self.alchemyTable = true;
-                            break;
-                    }
-
-                    TileLoader.AdjTiles(self, type);
-                }
-
-                if (t.LiquidAmount > 200)
-                {
-                    switch (t.LiquidType)
-                    {
-                        case LiquidID.Water: self.adjWater = true; break;
-                        case LiquidID.Lava: self.adjLava = true; break;
-                        case LiquidID.Honey: self.adjHoney = true; break;
-                        case LiquidID.Shimmer: self.adjShimmer = true; break;
-                    }
-                }
-
-                if (t.HasTile)
-                {
-                    if (waterSrc[type]) self.adjWater = true;
-                    if (honeySrc[type]) self.adjHoney = true;
-                    if (lavaSrc[type]) self.adjLava = true;
-                    if (shimmerSrc[type]) self.adjShimmer = true;
-                }
-            }
-        }
-
-        if (!Main.playerInventory)
-        {
-            return;
-        }
-
-        bool changed =
-            self.oldAdjWater != self.adjWater ||
-            self.oldAdjHoney != self.adjHoney ||
-            self.oldAdjLava != self.adjLava ||
-            self.oldAdjShimmer != self.adjShimmer ||
-            !adjTile.AsSpan().SequenceEqual(oldAdjTile);
-
-        if (changed)
-        {
-            Recipe.FindRecipes();
-        }
     }
 
     // =========================================================================

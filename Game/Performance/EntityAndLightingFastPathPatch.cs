@@ -94,7 +94,8 @@ internal static class EntityAndLightingFastPathPatch
 
         var order = new DetourConfig("app.com.tmlpocket.perf.entitylight", priority: 900);
 
-        bool dustOk = TryInstallDrawDust(created, order);
+        bool deferDustToReplay = config.ReplayEntityDraws && !PerfPatchManager.HasStandalonePerformanceFixesMod();
+        bool dustOk = !deferDustToReplay && TryInstallDrawDust(created, order);
         bool dustHintOk = TryInstallDustSlotHint(created, order);
         bool waveOk = TryInstallWaveMaskGate(created, order);
         bool itemsOk = TryInstallDrawItemsCull(created, order);
@@ -829,7 +830,8 @@ internal static class EntityAndLightingFastPathPatch
         bool ignoreErrors = Main.ignoreErrors;
         int shadedCount = 0;
 
-        for (int i = 0; i < 1000; i++)
+        int projLimit = Math.Min(Main.maxProjectiles, Math.Min(projectiles.Length, ShadedProjIndices.Length));
+        for (int i = 0; i < projLimit; i++)
         {
             Projectile p = projectiles[i];
             if (!p.active || p.type <= 0 || p.hide)

@@ -81,6 +81,9 @@ internal static class CalamityPerfPatch
     private static Func<object, int>? _getPixelLayerMask;
     private static Action<object, SpriteBatch, int>? _renderPixelatedPrimitives;
     private static Action<bool>? _setPixelCurrentlyRendering;
+    private static bool _pixelationHookActive;
+
+    internal static bool IsPixelationHookActive => _pixelationHookActive;
 
     // ---- GeneralParticleHandler state ----
     private static Func<IList?>? _getActiveParticles;
@@ -167,6 +170,7 @@ internal static class CalamityPerfPatch
         RestoreVanillaRasterizerSingletons();
 
         bool pixelOk = TryInstallPrimitivePixelation(calamityAsm, created, order);
+        _pixelationHookActive = pixelOk;
         int particleHooks = InstallGeneralParticleHandler(calamityAsm, created, order);
         int metaballHooks = InstallMetaballManager(calamityAsm, created, order);
         bool primRingOk = TryInstallPrimitiveRendererRing(calamityAsm, created, order);
@@ -1155,6 +1159,7 @@ internal static class CalamityPerfPatch
 
         if (!anyActive)
         {
+            PerfFixes.ModPackFixesCalamity.MaintainIdleMetaballTargets();
             return;
         }
 
@@ -1776,6 +1781,7 @@ internal static class CalamityPerfPatch
         _getPixelLayerMask = null;
         _renderPixelatedPrimitives = null;
         _setPixelCurrentlyRendering = null;
+        _pixelationHookActive = false;
 
         _getActiveParticles = null;
         _getParticlesToKill = null;

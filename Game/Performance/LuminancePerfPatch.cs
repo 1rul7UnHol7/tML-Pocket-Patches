@@ -96,6 +96,9 @@ internal static class LuminancePerfPatch
     private static Func<object?>? _getPixelTargetBeforeProjs;
     private static Func<object?>? _getPixelTargetAfterProjs;
     private static Action<bool>? _setPixelCurrentlyRendering;
+    private static bool _pixelationHookActive;
+
+    internal static bool IsPixelationHookActive => _pixelationHookActive;
     private static IDictionary? _pixelCustomActions;
     private static Queue<Action>?[] _pixelActionQueues = new Queue<Action>?[4];
 
@@ -394,6 +397,7 @@ internal static class LuminancePerfPatch
 
         bool rasterOk = TryFixRasterizerSingletons(luminanceAsm);
         bool pixelOk = TryInstallPixelationFastPath(luminanceAsm, created, order);
+        _pixelationHookActive = pixelOk;
         bool rtOk = TryInstallRenderTargetFixes(luminanceAsm, created, order);
         int primCount = TryInstallPrimitiveRendererFastPaths(luminanceAsm, created, order);
         int partCount = TryInstallParticleManagerFastPaths(luminanceAsm, created, order);
@@ -3215,6 +3219,7 @@ internal static class LuminancePerfPatch
         _getPixelTargetBeforeProjs = null;
         _getPixelTargetAfterProjs = null;
         _setPixelCurrentlyRendering = null;
+        _pixelationHookActive = false;
         _pixelCustomActions = null;
 
         _getRtIsUninitialized = null;

@@ -423,6 +423,8 @@ internal static class EntityReplayPatch
 
     private static void CountDraw() => _appliedDraws++;
 
+    internal static void NotifyDirectDraw() => _appliedDraws++;
+
     private static void OnCountFrame(DoDrawOrig orig, Main self, GameTime gameTime)
     {
         _frame++;

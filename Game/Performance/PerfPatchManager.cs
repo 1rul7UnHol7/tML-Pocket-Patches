@@ -228,7 +228,7 @@ public static class PerfPatchManager
         Console.WriteLine($"[MobilePerfSuite] ModContent.Load synced: {config.ToSummary()}.");
     }
 
-    private static bool HasStandalonePerformanceFixesMod()
+    internal static bool HasStandalonePerformanceFixesMod()
     {
         try
         {

@@ -624,6 +624,7 @@ internal static class GpuBandwidthFastPathPatch
                     uint vDirty = Unsafe.As<bool, uint>(ref modV[0]);
                     if ((sDirty | vDirty) == 0UL)
                     {
+                        PerfFixes.EntityReplayPatch.NotifyDirectDraw();
                         return true;
                     }
                 }

@@ -79,6 +79,7 @@ internal static class IoAndAssetLoadFastPathPatch
     private static readonly Vector128<ushort> One16 = Vector128.Create((ushort)1);
 
     // ---- #50 WorldFile accessors ----
+    private static MethodInfo? _internalSaveWorldMethod;
     private static Func<bool>? _worldFileGetHasCache;
     private static Action? _worldFileSetTempToCache;
     private static Action? _worldFileSetTempToOngoing;
@@ -170,6 +171,7 @@ internal static class IoAndAssetLoadFastPathPatch
             _worldIoSave = (Action<string, bool>)Delegate.CreateDelegate(typeof(Action<string, bool>), worldIoSave);
             _logTerrariaError = ResolveTerrariaErrorLogger();
 
+            _internalSaveWorldMethod = internalSave;
             created.Add(new Hook(internalSave, (InternalSaveWorldHook)OnInternalSaveWorld, order));
             return true;
         }
@@ -201,6 +203,7 @@ internal static class IoAndAssetLoadFastPathPatch
     private static void OnInternalSaveWorld(InternalSaveWorldOrig orig, bool useCloudSaving, bool resetTime)
     {
         if (useCloudSaving ||
+            (_internalSaveWorldMethod is not null && IlConflictGuard.Inspect(_internalSaveWorldMethod).HasExternalILHooks) ||
             _worldFileGetHasCache is null ||
             _worldFileSetTempToCache is null ||
             _worldFileSetTempToOngoing is null ||

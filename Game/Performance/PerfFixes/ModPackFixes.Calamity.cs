@@ -71,6 +71,7 @@ internal static class ModPackFixesCalamity
     private static readonly Dictionary<object, double> MetaballLastActive = new(ReferenceEqualityComparer.Instance);
     private static readonly Dictionary<object, List<MetaballSpec>> MetaballReleased = new(ReferenceEqualityComparer.Instance);
     private static readonly Stopwatch MetaballClock = Stopwatch.StartNew();
+    private static double _lastIdleMetaballMaintenanceSec;
 
     // ---- PixelationLayers (Luminance + CalamityMod) ----
     private static readonly RenderTarget2D?[] ClearPixelTargets = new RenderTarget2D?[32];
@@ -149,6 +150,7 @@ internal static class ModPackFixesCalamity
 
         MetaballLastActive.Clear();
         MetaballReleased.Clear();
+        _lastIdleMetaballMaintenanceSec = 0.0;
         _metaballs = null;
         _layerTargets = null;
         _anythingToDraw = null;
@@ -534,6 +536,15 @@ internal static class ModPackFixesCalamity
         return true;
     }
 
+    internal static void MaintainIdleMetaballTargets()
+    {
+        if (_metaballs is null) return;
+        double now = MetaballClock.Elapsed.TotalSeconds;
+        if (now - _lastIdleMetaballMaintenanceSec < 1.0) return;
+        _lastIdleMetaballMaintenanceSec = now;
+        BeforePrepareMetaballs();
+    }
+
     private static void BeforePrepareMetaballs()
     {
         if (_metaballs is null || _layerTargets is null || _anythingToDraw is null || !Program.IsMainThread)
@@ -665,7 +676,7 @@ internal static class ModPackFixesCalamity
     // ---- 8 & 9. PixelationLayers (Luminance + CalamityMod, Android IsContentLost safe) ----
     private static bool ApplyLuminancePixelation(List<IDisposable> created, DetourConfig order)
     {
-        if (Main.dedServ) return false;
+        if (Main.dedServ || LuminancePerfPatch.IsPixelationHookActive) return false;
         Type? system = ModPackFixesCoordinator.FindType("Luminance", "Luminance.Core.Graphics.PrimitivePixelationSystem");
         Type? managed = ModPackFixesCoordinator.FindType("Luminance", "Luminance.Core.Graphics.ManagedRenderTarget");
         MethodInfo? fill = FindStaticByParamCount(system, "DrawPrimsToRenderTarget", 3);
@@ -710,7 +721,7 @@ internal static class ModPackFixesCalamity
 
     private static bool ApplyCalamityPixelation(List<IDisposable> created, DetourConfig order)
     {
-        if (Main.dedServ) return false;
+        if (Main.dedServ || CalamityPerfPatch.IsPixelationHookActive) return false;
         Type? system = ModPackFixesCoordinator.FindType("CalamityMod", "CalamityMod.Graphics.Primitives.PrimitivePixelationSystem");
         MethodInfo? fill = FindStaticByParamCount(system, "DrawPrimsToRenderTarget", 3);
         MethodInfo? show = FindStaticByParamCount(system, "DrawTargetScaled", 1);

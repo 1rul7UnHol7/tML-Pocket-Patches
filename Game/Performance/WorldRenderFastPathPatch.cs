@@ -146,6 +146,7 @@ internal static class WorldRenderFastPathPatch
         ArgumentNullException.ThrowIfNull(config);
 
         var created = new List<IDisposable>();
+        ResetState();
         if (!config.TileBatching && !config.HotLoopPooling)
         {
             return created;
@@ -162,6 +163,7 @@ internal static class WorldRenderFastPathPatch
 
         if (created.Count > 0)
         {
+            created.Insert(0, new StateResetDisposable());
             Console.WriteLine(
                 $"[MobilePerfWorldRender] Active: bgSingleQuad={bgSliceHooks}/2, " +
                 $"darkTileSkip={(darkTileOk ? "on" : "off")}, " +
@@ -1151,5 +1153,19 @@ internal static class WorldRenderFastPathPatch
     {
         IlInspectionResult info = IlConflictGuard.Inspect(method);
         return info.HasExternalDetours || info.HasExternalILHooks;
+    }
+
+    private static void ResetState()
+    {
+        _plainDarkSkippableMask = Array.Empty<bool>();
+        _hasGlobalEmitParticles = false;
+        _getScreenDrawArea = null;
+        _drawTileLiquidBehind = null;
+        _wallGetTileDrawTexture = null;
+    }
+
+    private sealed class StateResetDisposable : IDisposable
+    {
+        public void Dispose() => ResetState();
     }
 }
