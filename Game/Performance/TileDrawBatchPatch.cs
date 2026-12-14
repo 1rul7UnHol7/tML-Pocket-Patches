@@ -56,6 +56,11 @@ public static class TileDrawBatchPatch
     private static bool[] _wallModifyLightMask = Array.Empty<bool>();
     private static bool[] _modMusicBoxMask = Array.Empty<bool>();
     private static bool _hasModMusicBoxes;
+    private static bool _hasGlobalTilePreDraw;
+    private static bool _hasGlobalTilePostDraw;
+    private static bool _hasGlobalTileDrawEffects;
+    private static bool _hasGlobalWallPreDraw;
+    private static bool _hasGlobalWallPostDraw;
 
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
     {
@@ -260,6 +265,17 @@ public static class TileDrawBatchPatch
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool MayHaveWallPreDraw(int type) => _hasGlobalWallPreDraw || HasWallPreDraw(type);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool MayHaveWallPostDraw(int type) => _hasGlobalWallPostDraw || HasWallPostDraw(type);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool MayHaveTileDrawHooks(int type) =>
+        _hasGlobalTilePreDraw || _hasGlobalTilePostDraw || _hasGlobalTileDrawEffects ||
+        HasTilePreDraw(type) || HasTilePostDraw(type) || HasTileDrawEffects(type);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool HasTileModifyLight(int type)
     {
         bool[] mask = _tileModifyLightMask;
@@ -309,6 +325,27 @@ public static class TileDrawBatchPatch
         }
     }
 
+    internal static void SetVertexDataDiscard4Arg(
+        VertexBuffer buffer,
+        VertexPositionColorTexture[] data,
+        int startIndex,
+        int elementCount,
+        SetDataOptions options)
+    {
+        if (buffer is DynamicVertexBuffer dynamicBuffer)
+        {
+            dynamicBuffer.SetData(
+                data,
+                startIndex,
+                elementCount,
+                options == SetDataOptions.None ? SetDataOptions.Discard : options);
+        }
+        else
+        {
+            buffer.SetData(data, startIndex, elementCount, options);
+        }
+    }
+
     internal static void SetIndexDataDiscard(
         IndexBuffer buffer,
         short[] data,
@@ -340,7 +377,8 @@ public static class TileDrawBatchPatch
                 new[] { typeof(int), typeof(int), typeof(SpriteBatch) },
                 nameof(HasTilePreDraw),
                 returnsTrueOnSkip: true,
-                ref _tilePreDrawMask))
+                ref _tilePreDrawMask,
+                out _hasGlobalTilePreDraw))
         {
             installed++;
         }
@@ -356,7 +394,8 @@ public static class TileDrawBatchPatch
                 new[] { typeof(int), typeof(int), typeof(SpriteBatch) },
                 nameof(HasTilePostDraw),
                 returnsTrueOnSkip: false,
-                ref _tilePostDrawMask))
+                ref _tilePostDrawMask,
+                out _hasGlobalTilePostDraw))
         {
             installed++;
         }
@@ -372,7 +411,8 @@ public static class TileDrawBatchPatch
                 new[] { typeof(int), typeof(int), typeof(SpriteBatch), typeof(TileDrawInfo).MakeByRefType() },
                 nameof(HasTileDrawEffects),
                 returnsTrueOnSkip: false,
-                ref _tileDrawEffectsMask))
+                ref _tileDrawEffectsMask,
+                out _hasGlobalTileDrawEffects))
         {
             installed++;
         }
@@ -388,7 +428,8 @@ public static class TileDrawBatchPatch
                 new[] { typeof(int), typeof(int), typeof(SpriteBatch) },
                 nameof(HasWallPreDraw),
                 returnsTrueOnSkip: true,
-                ref _wallPreDrawMask))
+                ref _wallPreDrawMask,
+                out _hasGlobalWallPreDraw))
         {
             installed++;
         }
@@ -404,7 +445,8 @@ public static class TileDrawBatchPatch
                 new[] { typeof(int), typeof(int), typeof(SpriteBatch) },
                 nameof(HasWallPostDraw),
                 returnsTrueOnSkip: false,
-                ref _wallPostDrawMask))
+                ref _wallPostDrawMask,
+                out _hasGlobalWallPostDraw))
         {
             installed++;
         }
@@ -421,6 +463,7 @@ public static class TileDrawBatchPatch
                 nameof(HasTileModifyLight),
                 returnsTrueOnSkip: false,
                 ref _tileModifyLightMask,
+                out _,
                 guardBeforeGetEntryOnGlobals: true))
         {
             installed++;
@@ -437,7 +480,8 @@ public static class TileDrawBatchPatch
                 new[] { typeof(int), typeof(int), typeof(float).MakeByRefType(), typeof(float).MakeByRefType(), typeof(float).MakeByRefType() },
                 nameof(HasWallModifyLight),
                 returnsTrueOnSkip: false,
-                ref _wallModifyLightMask))
+                ref _wallModifyLightMask,
+                out _))
         {
             installed++;
         }
@@ -453,7 +497,8 @@ public static class TileDrawBatchPatch
                 new[] { typeof(int), typeof(int), typeof(bool) },
                 nameof(HasTileNearbyEffects),
                 returnsTrueOnSkip: false,
-                ref _tileNearbyEffectsMask))
+                ref _tileNearbyEffectsMask,
+                out _))
         {
             installed++;
         }
@@ -542,8 +587,10 @@ public static class TileDrawBatchPatch
         string predicateName,
         bool returnsTrueOnSkip,
         ref bool[] maskField,
+        out bool hasGlobalHooksOut,
         bool guardBeforeGetEntryOnGlobals = false)
     {
+        hasGlobalHooksOut = true;
         try
         {
             FieldInfo? hookField = typeof(TileLoader).GetField(globalHookFieldName, BindingFlags.Static | BindingFlags.NonPublic);
@@ -553,6 +600,7 @@ public static class TileDrawBatchPatch
             }
 
             bool hasGlobalHooks = globalHooks.Length > 0;
+            hasGlobalHooksOut = hasGlobalHooks;
 
             int tileCount = TileLoader.TileCount;
             if (tileCount <= 0)
@@ -616,8 +664,10 @@ public static class TileDrawBatchPatch
         Type[] modWallArgs,
         string predicateName,
         bool returnsTrueOnSkip,
-        ref bool[] maskField)
+        ref bool[] maskField,
+        out bool hasGlobalHooksOut)
     {
+        hasGlobalHooksOut = true;
         try
         {
             FieldInfo? hookField = typeof(WallLoader).GetField(globalHookFieldName, BindingFlags.Static | BindingFlags.NonPublic);
@@ -627,6 +677,7 @@ public static class TileDrawBatchPatch
             }
 
             bool hasGlobalHooks = globalHooks.Length > 0;
+            hasGlobalHooksOut = hasGlobalHooks;
 
             int wallCount = WallLoader.WallCount;
             if (wallCount <= 0)
@@ -803,10 +854,24 @@ public static class TileDrawBatchPatch
     }
 
     internal static bool TryApplySortedVertexBufferDiscard(ILContext il) =>
-        TryReplaceBufferSetData3Arg(
+        TryReplaceBufferSetData(
             il,
             expectedTypeName: typeof(VertexBuffer).FullName!,
             altTypeName: typeof(DynamicVertexBuffer).FullName!,
+            expectedArgCount: 4,
+            replacement: PerfPatchManager.Method(
+                typeof(TileDrawBatchPatch),
+                nameof(SetVertexDataDiscard4Arg),
+                typeof(VertexBuffer),
+                typeof(VertexPositionColorTexture[]),
+                typeof(int),
+                typeof(int),
+                typeof(SetDataOptions))) ||
+        TryReplaceBufferSetData(
+            il,
+            expectedTypeName: typeof(VertexBuffer).FullName!,
+            altTypeName: typeof(DynamicVertexBuffer).FullName!,
+            expectedArgCount: 3,
             replacement: PerfPatchManager.Method(
                 typeof(TileDrawBatchPatch),
                 nameof(SetVertexDataDiscard),
@@ -816,10 +881,11 @@ public static class TileDrawBatchPatch
                 typeof(int)));
 
     internal static bool TryApplySortedIndexBufferDiscard(ILContext il) =>
-        TryReplaceBufferSetData3Arg(
+        TryReplaceBufferSetData(
             il,
             expectedTypeName: typeof(IndexBuffer).FullName!,
             altTypeName: typeof(DynamicIndexBuffer).FullName!,
+            expectedArgCount: 3,
             replacement: PerfPatchManager.Method(
                 typeof(TileDrawBatchPatch),
                 nameof(SetIndexDataDiscard),
@@ -828,10 +894,11 @@ public static class TileDrawBatchPatch
                 typeof(int),
                 typeof(int)));
 
-    private static bool TryReplaceBufferSetData3Arg(
+    private static bool TryReplaceBufferSetData(
         ILContext il,
         string expectedTypeName,
         string altTypeName,
+        int expectedArgCount,
         MethodInfo replacement)
     {
         var cursor = new ILCursor(il);
@@ -840,7 +907,7 @@ public static class TileDrawBatchPatch
                 instr => instr.OpCode == CecilOpCodes.Callvirt &&
                     instr.Operand is MethodReference mr &&
                     string.Equals(mr.Name, "SetData", StringComparison.Ordinal) &&
-                    mr.Parameters.Count == 3 &&
+                    mr.Parameters.Count == expectedArgCount &&
                     mr.DeclaringType is not null &&
                     (string.Equals(mr.DeclaringType.FullName, expectedTypeName, StringComparison.Ordinal) ||
                      string.Equals(mr.DeclaringType.FullName, altTypeName, StringComparison.Ordinal))))
@@ -1078,6 +1145,11 @@ public static class TileDrawBatchPatch
         _wallModifyLightMask = Array.Empty<bool>();
         _modMusicBoxMask = Array.Empty<bool>();
         _hasModMusicBoxes = false;
+        _hasGlobalTilePreDraw = false;
+        _hasGlobalTilePostDraw = false;
+        _hasGlobalTileDrawEffects = false;
+        _hasGlobalWallPreDraw = false;
+        _hasGlobalWallPostDraw = false;
     }
 
     private sealed class StateResetDisposable : IDisposable

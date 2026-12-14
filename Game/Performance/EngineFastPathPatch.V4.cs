@@ -205,7 +205,9 @@ internal static partial class EngineFastPathPatch
     private static readonly int[] AdjLastTileY = new int[255];
     private static readonly bool[] AdjLastArtisan = new bool[255];
     private static readonly uint[] AdjLastTick = new uint[255];
+    private static readonly int[] AdjLastEpoch = new int[255];
     private static readonly bool[] AdjValid = new bool[255];
+    private static int _adjTileEpoch;
 
     private static uint _sceneLastTick;
     private static int _sceneLastCoarseX;
@@ -226,6 +228,10 @@ internal static partial class EngineFastPathPatch
     private static Rectangle _lastLiquidDrawArea;
     private static uint _lastLiquidScanTick;
     private static bool _hasLiquidScanCache;
+
+    // Batch 1 (#63): TimeLogger idle syscall gate
+    private static Func<bool>? _getTimeLoggerCurrentlyLogging;
+    private static Func<bool>? _getTimeLoggerStartNext;
 
     private static void InstallV4Wave2FastPaths(List<IDisposable> created, DetourConfig order, out bool mapHeadOk, out bool waterSkipOk)
     {
@@ -258,6 +264,7 @@ internal static partial class EngineFastPathPatch
         ResetAdjTilesState();
         ResetSceneEffectState();
         ResetLiquidDryState();
+        ResetTimeLoggerState();
     }
 
     // ---- Field/accessor IL emitters ----------------------------------------------------------
@@ -392,7 +399,7 @@ internal static partial class EngineFastPathPatch
                 if (target is not null && !target.IsDisposed && !target.IsContentLost)
                 {
                     drawData.Clear();
-                    drawData.Add(new DrawData(target, position, null, Color.White, 0f, target.Size() / 2f, scale, SpriteEffects.None));
+                    drawData.Add(new DrawData(target, position, null, Color.White * alpha, 0f, target.Size() / 2f, scale, SpriteEffects.None));
                     _renderMapHeadDrawData(self, drawPlayer);
                     return;
                 }
@@ -702,6 +709,27 @@ internal static partial class EngineFastPathPatch
 
     private static void InstallPylonRangeFastPath(List<IDisposable> group, DetourConfig order)
     {
+        // Vanilla checks TileID.Sets.CountsAsPylon (an int[] list of tile IDs); only ModPylon tiles
+        // (and vanilla 597) are guaranteed to appear in Main.PylonSystem.Pylons. Fall back to vanilla
+        // if any mod adds a custom non-ModPylon tile ID to CountsAsPylon.
+        int[]? countsAsPylon = Terraria.ID.TileID.Sets.CountsAsPylon;
+        if (countsAsPylon is not null)
+        {
+            for (int i = 0; i < countsAsPylon.Length; i++)
+            {
+                int tileId = countsAsPylon[i];
+                if (tileId == Terraria.ID.TileID.TeleportationPylon)
+                {
+                    continue;
+                }
+
+                if (Terraria.ModLoader.TileLoader.GetTile(tileId) is not Terraria.ModLoader.ModPylon)
+                {
+                    return;
+                }
+            }
+        }
+
         group.Add(new Hook(
             PerfPatchManager.Method(typeof(TeleportPylonsSystem), nameof(TeleportPylonsSystem.IsPlayerNearAPylon), typeof(Player)),
             (IsPlayerNearPylonHook)OnIsPlayerNearAPylon,
@@ -801,12 +829,28 @@ internal static partial class EngineFastPathPatch
 
     // ---- Wave 3.12a: Player.AdjTiles() throttle ---------------------------------------------
 
+    private delegate void AdjSquareTileFrameOrig(int i, int j, bool resetFrame);
+    private delegate void AdjSquareTileFrameHook(AdjSquareTileFrameOrig orig, int i, int j, bool resetFrame);
+
     private static void InstallAdjTilesThrottle(List<IDisposable> group, DetourConfig order)
     {
         group.Add(new Hook(
             PerfPatchManager.Method(typeof(Player), nameof(Player.AdjTiles)),
             (PlayerAdjTilesHook)OnPlayerAdjTiles,
             order));
+        group.Add(new Hook(
+            PerfPatchManager.Method(typeof(WorldGen), nameof(WorldGen.SquareTileFrame), typeof(int), typeof(int), typeof(bool)),
+            (AdjSquareTileFrameHook)OnAdjSquareTileFrame,
+            order));
+    }
+
+    private static void OnAdjSquareTileFrame(AdjSquareTileFrameOrig orig, int i, int j, bool resetFrame)
+    {
+        unchecked
+        {
+            _adjTileEpoch++;
+        }
+        orig(i, j, resetFrame);
     }
 
     private static void OnPlayerAdjTiles(PlayerAdjTilesOrig orig, Player self)
@@ -829,8 +873,10 @@ internal static partial class EngineFastPathPatch
         int ty = (int)((self.position.Y + self.height) / 16f);
         bool bread = self.ateArtisanBread;
         uint tick = Main.GameUpdateCount;
+        int epoch = _adjTileEpoch;
 
         if (AdjValid[id] &&
+            AdjLastEpoch[id] == epoch &&
             AdjLastTileX[id] == tx &&
             AdjLastTileY[id] == ty &&
             AdjLastArtisan[id] == bread &&
@@ -844,6 +890,7 @@ internal static partial class EngineFastPathPatch
         AdjLastTileY[id] = ty;
         AdjLastArtisan[id] = bread;
         AdjLastTick[id] = tick;
+        AdjLastEpoch[id] = epoch;
         AdjValid[id] = true;
     }
 
@@ -851,6 +898,8 @@ internal static partial class EngineFastPathPatch
     {
         Array.Clear(AdjValid, 0, AdjValid.Length);
         Array.Clear(AdjLastTick, 0, AdjLastTick.Length);
+        Array.Clear(AdjLastEpoch, 0, AdjLastEpoch.Length);
+        _adjTileEpoch = 0;
     }
 
     // ---- Wave 3.12b: SceneEffectLoader.UpdateSceneEffect() 4-tick cadence -------------------
@@ -1219,5 +1268,95 @@ internal static partial class EngineFastPathPatch
         _hasLiquidScanCache = false;
         _lastLiquidDrawArea = default;
         _lastLiquidScanTick = 0;
+    }
+
+    // ---- Batch 1 (#63): TimeLogger idle syscall gate ----------------------------------------
+
+    private static Func<bool> EmitStaticBoolGetter(FieldInfo field)
+    {
+        var dm = new DynamicMethod(
+            $"EngineFast_GetStatic_{field.DeclaringType?.Name}_{field.Name}",
+            typeof(bool),
+            Type.EmptyTypes,
+            field.DeclaringType ?? typeof(TimeLogger),
+            skipVisibility: true);
+        ILGenerator il = dm.GetILGenerator();
+        il.Emit(OpCodes.Ldsfld, field);
+        il.Emit(OpCodes.Ret);
+        return (Func<bool>)dm.CreateDelegate(typeof(Func<bool>));
+    }
+
+    private static void InstallTimeLoggerIdleSkip(List<IDisposable> group, DetourConfig order)
+    {
+        FieldInfo? currentlyLogging = typeof(TimeLogger).GetField("currentlyLogging", AnyMember);
+        FieldInfo? startNext = typeof(TimeLogger).GetField("startLoggingNextFrame", AnyMember);
+        if (currentlyLogging is null || !currentlyLogging.IsStatic || currentlyLogging.FieldType != typeof(bool) ||
+            startNext is null || !startNext.IsStatic || startNext.FieldType != typeof(bool))
+        {
+            throw new InvalidOperationException("TimeLogger logging state fields not found");
+        }
+
+        _getTimeLoggerCurrentlyLogging = EmitStaticBoolGetter(currentlyLogging);
+        _getTimeLoggerStartNext = EmitStaticBoolGetter(startNext);
+
+        // Install as EndOfChain ILHooks so every mod On_TimeLogger detour (including no-config
+        // hooks such as NoxusBoss DetailedDrawTime VFX) runs before our idle early-return, while
+        // vanilla TimeLogger's Stopwatch syscalls are still skipped when idle.
+        TryAddTimeLoggerIdleILHook(group, "TimeLogger.NewDrawFrameIdle", PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.NewDrawFrame)), order);
+        TryAddTimeLoggerIdleILHook(group, "TimeLogger.EndDrawFrameIdle", PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.EndDrawFrame)), order);
+        TryAddTimeLoggerIdleILHook(group, "TimeLogger.DetailedDrawResetIdle", PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.DetailedDrawReset)), order);
+        TryAddTimeLoggerIdleILHook(group, "TimeLogger.DetailedDrawTimeIdle", PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.DetailedDrawTime), typeof(int)), order);
+        TryAddTimeLoggerIdleILHook(group, "TimeLogger.DrawTimeIdle", PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.DrawTime), typeof(int), typeof(double)), order);
+        TryAddTimeLoggerIdleILHook(group, "TimeLogger.RenderTimeIdle", PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.RenderTime), typeof(int), typeof(double)), order);
+        TryAddTimeLoggerIdleILHook(group, "TimeLogger.LightingTimeIdle", PerfPatchManager.Method(typeof(TimeLogger), nameof(TimeLogger.LightingTime), typeof(int), typeof(double)), order);
+    }
+
+    private static void TryAddTimeLoggerIdleILHook(
+        List<IDisposable> group,
+        string patchName,
+        MethodInfo target,
+        DetourConfig order)
+    {
+        GuardedHookResult res = IlConflictGuard.TryInstallILHook(
+            patchName,
+            target,
+            TryApplyTimeLoggerIdleSkip,
+            config: order);
+        if (res.Hook is not null)
+        {
+            group.Add(res.Hook);
+        }
+    }
+
+    private static bool TryApplyTimeLoggerIdleSkip(ILContext il)
+    {
+        if (il.Instrs.Count == 0)
+        {
+            return false;
+        }
+
+        MethodInfo? isNeeded = typeof(EngineFastPathPatch).GetMethod(nameof(IsTimeLoggerNeeded), AnyMember);
+        if (isNeeded is null)
+        {
+            return false;
+        }
+
+        Mono.Cecil.Cil.Instruction first = il.Instrs[0];
+        var cursor = new ILCursor(il);
+        cursor.Emit(CecilOpCodes.Call, il.Import(isNeeded));
+        cursor.Emit(CecilOpCodes.Brtrue, first);
+        cursor.Emit(CecilOpCodes.Ret);
+        return true;
+    }
+
+    private static bool IsTimeLoggerNeeded() =>
+        Main.showFrameRate ||
+        (_getTimeLoggerCurrentlyLogging is not null && _getTimeLoggerCurrentlyLogging()) ||
+        (_getTimeLoggerStartNext is not null && _getTimeLoggerStartNext());
+
+    private static void ResetTimeLoggerState()
+    {
+        _getTimeLoggerCurrentlyLogging = null;
+        _getTimeLoggerStartNext = null;
     }
 }

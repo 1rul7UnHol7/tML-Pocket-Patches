@@ -34,9 +34,6 @@ internal static class MinimapExportFastPathPatch
     private const BindingFlags AnyFlags =
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
-    private delegate void ExportToMiniMapOrig(LightingEngine self);
-    private delegate void ExportToMiniMapHook(ExportToMiniMapOrig orig, LightingEngine self);
-
     private sealed class ExportContext
     {
         public Vector3[] Colors = Array.Empty<Vector3>();
@@ -57,6 +54,7 @@ internal static class MinimapExportFastPathPatch
     private static readonly ParallelForAction ExportSliceDelegate = ExportSlice;
 
     private static Func<ushort>? _getSkyPosition;
+    private static bool _allowSkyFastPath;
     private static bool _layoutVerified;
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_activeLightMap")]
@@ -103,11 +101,9 @@ internal static class MinimapExportFastPathPatch
             if (exportMethod is null ||
                 updateLightingMethod is null ||
                 createMapTileMethod is null ||
-                !IsUnhooked(exportMethod) ||
-                !IsUnhooked(updateLightingMethod) ||
-                !IsUnhooked(createMapTileMethod))
+                !IsUnhooked(updateLightingMethod))
             {
-                Console.WriteLine("[MobilePerfMinimap] Skipped (minimap export/update method unavailable or hooked by mod).");
+                Console.WriteLine("[MobilePerfMinimap] Skipped (minimap export/update method unavailable or WorldMap.UpdateLighting hooked).");
                 return created;
             }
 
@@ -117,12 +113,31 @@ internal static class MinimapExportFastPathPatch
                 return created;
             }
 
+            MethodInfo? fastExport = typeof(MinimapExportFastPathPatch).GetMethod(
+                nameof(TryFastExportToMiniMap), AnyFlags, null, new[] { typeof(LightingEngine) }, null);
+            if (fastExport is null)
+            {
+                return created;
+            }
+
+            // If a mod hooked MapHelper.CreateMapTile, disable only the sky fast-path so the mod's
+            // CreateMapTile hook still runs on every tile while keeping zero-alloc parallel export + zeroChangeSkip.
+            _allowSkyFastPath = _getSkyPosition is not null && IsUnhooked(createMapTileMethod);
+
             var hookOrder = new DetourConfig("app.com.tmlpocket.perf.minimap", priority: 900);
+            GuardedHookResult res = IlConflictGuard.TryInstallFastPathILHook(
+                "Minimap.ExportFast", exportMethod, fastExport, config: hookOrder);
+            if (res.Hook is null)
+            {
+                ResetState();
+                return created;
+            }
+
             created.Add(new StateResetDisposable());
-            created.Add(new Hook(exportMethod, (ExportToMiniMapHook)OnExportToMiniMap, hookOrder));
+            created.Add(res.Hook);
 
             Console.WriteLine(
-                $"[MobilePerfMinimap] Active: zeroChangeSkip=on, skyFastPath={(_getSkyPosition is not null ? "on" : "off")}.");
+                $"[MobilePerfMinimap] Active: zeroChangeSkip=on, skyFastPath={(_allowSkyFastPath ? "on" : "off")}.");
             return created;
         }
         catch (Exception ex)
@@ -190,26 +205,24 @@ internal static class MinimapExportFastPathPatch
         }
     }
 
-    private static void OnExportToMiniMap(ExportToMiniMapOrig orig, LightingEngine self)
+    private static bool TryFastExportToMiniMap(LightingEngine self)
     {
         if (!_layoutVerified)
         {
-            orig(self);
-            return;
+            return false;
         }
 
         ref Rectangle activeArea = ref ActiveProcessedAreaRef(self);
         if (!Main.mapEnabled || activeArea.Width <= 0 || activeArea.Height <= 0)
         {
-            return;
+            return true;
         }
 
         LightMap? lightMap = ActiveLightMapRef(self);
         WorldMap? worldMap = Main.Map;
         if (lightMap is null || worldMap is null)
         {
-            orig(self);
-            return;
+            return false;
         }
 
         Vector3[]? colors = LightMapColorsRef(lightMap);
@@ -217,8 +230,7 @@ internal static class MinimapExportFastPathPatch
         int mapHeight = lightMap.Height;
         if (colors is null || mapTiles is null || mapHeight <= 0)
         {
-            orig(self);
-            return;
+            return false;
         }
 
         Rectangle area = new Rectangle(
@@ -242,7 +254,7 @@ internal static class MinimapExportFastPathPatch
                 Main.updateMap = true;
             }
 
-            return;
+            return true;
         }
 
         Tilemap worldTiles = Main.tile;
@@ -259,11 +271,10 @@ internal static class MinimapExportFastPathPatch
             area.Right > worldTiles.Width ||
             area.Bottom > worldTiles.Height)
         {
-            orig(self);
-            return;
+            return false;
         }
 
-        ushort skyPos = _getSkyPosition is not null ? _getSkyPosition() : (ushort)0;
+        ushort skyPos = _allowSkyFastPath && _getSkyPosition is not null ? _getSkyPosition() : (ushort)0;
         double worldSurface = Main.worldSurface;
 
         ExportContext ctx = SharedContext;
@@ -277,7 +288,7 @@ internal static class MinimapExportFastPathPatch
         ctx.AreaBottom = area.Bottom;
         ctx.WorldSurface = worldSurface;
         ctx.SkyPosition = skyPos;
-        ctx.CanSkyFastPath = !Main.remixWorld && worldSurface > 0.0 && skyPos > 0;
+        ctx.CanSkyFastPath = _allowSkyFastPath && !Main.remixWorld && worldSurface > 0.0 && skyPos > 0;
         ctx.AnyChanged = 0;
 
         FastParallel.For(area.Left, area.Right, ExportSliceDelegate, ctx);
@@ -291,6 +302,8 @@ internal static class MinimapExportFastPathPatch
         {
             Main.updateMap = true;
         }
+
+        return true;
     }
 
     private static void ExportSlice(int start, int end, object? context)
@@ -370,6 +383,7 @@ internal static class MinimapExportFastPathPatch
     private static void ResetState()
     {
         _getSkyPosition = null;
+        _allowSkyFastPath = false;
         _layoutVerified = false;
         SharedContext.Colors = Array.Empty<Vector3>();
         SharedContext.MapTiles = null!;

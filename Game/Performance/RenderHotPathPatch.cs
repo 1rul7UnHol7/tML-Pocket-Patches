@@ -159,9 +159,27 @@ internal static class RenderHotPathPatch
     private static bool _parseMessageExternallyHooked;
     private static Dictionary<int, int>? _plantStyleLimits;
 
-    // TileBatch compiled fast accessors (for private nested BatchDrawGroup)
-    private static Func<TileBatch, Texture2D, VertexPositionColorTexture[]?>? _tileBatchPrepareAndGetVertices;
-    private static Func<TileBatch, int>? _tileBatchReserveSpriteVertexOffset;
+    // TileBatch compiled fast accessor (merged single DynamicMethod for private nested BatchDrawGroup)
+    private delegate VertexPositionColorTexture[]? TileBatchPrepareAndReserveDelegate(
+        TileBatch self, Texture2D texture, out int vertexOffset);
+    private static TileBatchPrepareAndReserveDelegate? _tileBatchPrepareAndReserve;
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    internal struct FastSpriteQuad
+    {
+        public Vector3 Position0;
+        public Color Color0;
+        public Vector2 TextureCoordinate0;
+        public Vector3 Position1;
+        public Color Color1;
+        public Vector2 TextureCoordinate1;
+        public Vector3 Position2;
+        public Color Color2;
+        public Vector2 TextureCoordinate2;
+        public Vector3 Position3;
+        public Color Color3;
+        public Vector2 TextureCoordinate3;
+    }
 
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "GetCharacterData")]
     private static extern DynamicSpriteFont.SpriteCharacterData CallGetCharacterData(DynamicSpriteFont font, char character);
@@ -588,8 +606,27 @@ internal static class RenderHotPathPatch
         return count;
     }
 
-    private static void OnFontDetourChanged(DetourInfo _) => RecheckFontHooks();
-    private static void OnFontIlHookChanged(ILHookInfo _) => RecheckFontHooks();
+    private static bool IsWatchedFontMethod(MethodBase? method) =>
+        method is not null &&
+        (ReferenceEquals(method, _fontGetCharDataMethod) ||
+         ReferenceEquals(method, _spriteBatchDrawMethod) ||
+         ReferenceEquals(method, _spriteBatchPushMethod));
+
+    private static void OnFontDetourChanged(DetourInfo info)
+    {
+        if (IsWatchedFontMethod(info?.Method?.Method))
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(static _ => RecheckFontHooks(), null);
+        }
+    }
+
+    private static void OnFontIlHookChanged(ILHookInfo info)
+    {
+        if (IsWatchedFontMethod(info?.Method?.Method))
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(static _ => RecheckFontHooks(), null);
+        }
+    }
 
     private static void RecheckFontHooks()
     {
@@ -1102,6 +1139,43 @@ internal static class RenderHotPathPatch
 
         try
         {
+            MethodInfo? pushSprite = typeof(SpriteBatch).GetMethod("PushSprite", AnyFlags);
+            if (pushSprite is not null)
+            {
+                GuardedHookResult res = IlConflictGuard.TryInstallILHook(
+                    "SpriteBatch.PushSpriteFastQuad",
+                    pushSprite,
+                    TryPatchGenerateVertexInfoCalls,
+                    config: order);
+                if (res.Hook is not null)
+                {
+                    created.Add(res.Hook);
+                    count++;
+                }
+            }
+
+            MethodInfo? flushBatch = typeof(SpriteBatch).GetMethod("FlushBatch", AnyFlags);
+            if (flushBatch is not null)
+            {
+                GuardedHookResult res = IlConflictGuard.TryInstallILHook(
+                    "SpriteBatch.FlushBatchFastQuad",
+                    flushBatch,
+                    TryPatchGenerateVertexInfoCalls,
+                    config: order);
+                if (res.Hook is not null)
+                {
+                    created.Add(res.Hook);
+                    count++;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfRenderHotPath] SpriteBatch GenerateVertexInfo fast path skipped: {ex.Message}");
+        }
+
+        try
+        {
             MethodInfo? tbInternalDraw = typeof(TileBatch).GetMethod(
                 "InternalDraw", AnyFlags, null,
                 new[]
@@ -1153,9 +1227,113 @@ internal static class RenderHotPathPatch
         return replaced >= 2;
     }
 
+    private static bool TryPatchGenerateVertexInfoCalls(ILContext il)
+    {
+        MethodInfo? fastGen = typeof(RenderHotPathPatch).GetMethod(nameof(FastGenerateVertexInfo), AnyFlags);
+        if (fastGen is null) return false;
+
+        int replaced = 0;
+        var cursor = new ILCursor(il);
+        while (cursor.TryGotoNext(MoveType.Before, i =>
+            i.OpCode == CecilOpCodes.Call &&
+            i.Operand is MethodReference mr &&
+            mr.Name == "GenerateVertexInfo" &&
+            mr.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.SpriteBatch"))
+        {
+            cursor.Next.Operand = il.Import(fastGen);
+            cursor.Index++;
+            replaced++;
+        }
+
+        return replaced > 0;
+    }
+
+    internal static unsafe void FastGenerateVertexInfo(
+        void* spritePtr,
+        float sourceX, float sourceY, float sourceW, float sourceH,
+        float destinationX, float destinationY, float destinationW, float destinationH,
+        Color color,
+        float originX, float originY,
+        float rotationSin, float rotationCos,
+        float depth,
+        byte effects)
+    {
+        FastSpriteQuad* sprite = (FastSpriteQuad*)spritePtr;
+        if (rotationSin == 0f && rotationCos == 1f)
+        {
+            float x0 = destinationX - originX * destinationW;
+            float y0 = destinationY - originY * destinationH;
+            float x1 = x0 + destinationW;
+            float y1 = y0 + destinationH;
+            sprite->Position0.X = x0;
+            sprite->Position0.Y = y0;
+            sprite->Position1.X = x1;
+            sprite->Position1.Y = y0;
+            sprite->Position2.X = x0;
+            sprite->Position2.Y = y1;
+            sprite->Position3.X = x1;
+            sprite->Position3.Y = y1;
+        }
+        else
+        {
+            float dx0 = -originX * destinationW;
+            float dy0 = -originY * destinationH;
+            float dx1 = (1f - originX) * destinationW;
+            float dy1 = (1f - originY) * destinationH;
+            float cosDx0 = rotationCos * dx0 + destinationX;
+            float sinDx0 = rotationSin * dx0 + destinationY;
+            float cosDx1 = rotationCos * dx1 + destinationX;
+            float sinDx1 = rotationSin * dx1 + destinationY;
+            float negSinDy0 = -rotationSin * dy0;
+            float cosDy0 = rotationCos * dy0;
+            float negSinDy1 = -rotationSin * dy1;
+            float cosDy1 = rotationCos * dy1;
+
+            sprite->Position0.X = negSinDy0 + cosDx0;
+            sprite->Position0.Y = cosDy0 + sinDx0;
+            sprite->Position1.X = negSinDy0 + cosDx1;
+            sprite->Position1.Y = cosDy0 + sinDx1;
+            sprite->Position2.X = negSinDy1 + cosDx0;
+            sprite->Position2.Y = cosDy1 + sinDx0;
+            sprite->Position3.X = negSinDy1 + cosDx1;
+            sprite->Position3.Y = cosDy1 + sinDx1;
+        }
+
+        float u0 = sourceX;
+        float u1 = sourceX + sourceW;
+        float v0 = sourceY;
+        float v1 = sourceY + sourceH;
+        if ((effects & 1) != 0)
+        {
+            (u0, u1) = (u1, u0);
+        }
+        if ((effects & 2) != 0)
+        {
+            (v0, v1) = (v1, v0);
+        }
+
+        sprite->TextureCoordinate0.X = u0;
+        sprite->TextureCoordinate0.Y = v0;
+        sprite->TextureCoordinate1.X = u1;
+        sprite->TextureCoordinate1.Y = v0;
+        sprite->TextureCoordinate2.X = u0;
+        sprite->TextureCoordinate2.Y = v1;
+        sprite->TextureCoordinate3.X = u1;
+        sprite->TextureCoordinate3.Y = v1;
+
+        sprite->Position0.Z = depth;
+        sprite->Position1.Z = depth;
+        sprite->Position2.Z = depth;
+        sprite->Position3.Z = depth;
+        sprite->Color0 = color;
+        sprite->Color1 = color;
+        sprite->Color2 = color;
+        sprite->Color3 = color;
+    }
+
     private static bool TryEnsureTileBatchWriters()
     {
-        if (_tileBatchPrepareAndGetVertices is not null && _tileBatchReserveSpriteVertexOffset is not null)
+        if (_tileBatchPrepareAndReserve is not null)
         {
             return true;
         }
@@ -1178,57 +1356,44 @@ internal static class RenderHotPathPatch
             return false;
         }
 
-        // Helper 1: batch.UpdateCurrentBatchDraw(tex); return batch._batchDrawGroups[batch._lastBatchDrawGroupIndex].VertexArray;
-        var m1 = new DynamicMethod(
-            "TileBatch_PrepareAndGetVertices",
+        // Single merged DynamicMethod: UpdateCurrentBatchDraw(tex), fetch group once, reserve SpriteCount, return VertexArray.
+        var dm = new DynamicMethod(
+            "TileBatch_PrepareAndReserve",
             typeof(VertexPositionColorTexture[]),
-            new[] { typeof(TileBatch), typeof(Texture2D) },
+            new[] { typeof(TileBatch), typeof(Texture2D), typeof(int).MakeByRefType() },
             tbType,
             skipVisibility: true);
-        ILGenerator il1 = m1.GetILGenerator();
-        il1.Emit(EmitOpCodes.Ldarg_0);
-        il1.Emit(EmitOpCodes.Ldarg_1);
-        il1.Emit(EmitOpCodes.Call, updateBatch);
-        il1.Emit(EmitOpCodes.Ldarg_0);
-        il1.Emit(EmitOpCodes.Ldfld, groupsField);
-        il1.Emit(EmitOpCodes.Ldarg_0);
-        il1.Emit(EmitOpCodes.Ldfld, lastIdxField);
-        il1.Emit(EmitOpCodes.Callvirt, listGetItem);
-        il1.Emit(EmitOpCodes.Ldfld, vertexArrayField);
-        il1.Emit(EmitOpCodes.Ret);
+        ILGenerator il = dm.GetILGenerator();
+        LocalBuilder gLocal = il.DeclareLocal(groupType);
+        LocalBuilder scLocal = il.DeclareLocal(typeof(int));
+        il.Emit(EmitOpCodes.Ldarg_0);
+        il.Emit(EmitOpCodes.Ldarg_1);
+        il.Emit(EmitOpCodes.Call, updateBatch);
+        il.Emit(EmitOpCodes.Ldarg_0);
+        il.Emit(EmitOpCodes.Ldfld, groupsField);
+        il.Emit(EmitOpCodes.Ldarg_0);
+        il.Emit(EmitOpCodes.Ldfld, lastIdxField);
+        il.Emit(EmitOpCodes.Callvirt, listGetItem);
+        il.Emit(EmitOpCodes.Stloc, gLocal);
+        il.Emit(EmitOpCodes.Ldloc, gLocal);
+        il.Emit(EmitOpCodes.Ldfld, spriteCountField);
+        il.Emit(EmitOpCodes.Stloc, scLocal);
+        il.Emit(EmitOpCodes.Ldloc, gLocal);
+        il.Emit(EmitOpCodes.Ldloc, scLocal);
+        il.Emit(EmitOpCodes.Ldc_I4_1);
+        il.Emit(EmitOpCodes.Add);
+        il.Emit(EmitOpCodes.Stfld, spriteCountField);
+        il.Emit(EmitOpCodes.Ldarg_2);
+        il.Emit(EmitOpCodes.Ldloc, scLocal);
+        il.Emit(EmitOpCodes.Ldc_I4_2);
+        il.Emit(EmitOpCodes.Shl);
+        il.Emit(EmitOpCodes.Stind_I4);
+        il.Emit(EmitOpCodes.Ldloc, gLocal);
+        il.Emit(EmitOpCodes.Ldfld, vertexArrayField);
+        il.Emit(EmitOpCodes.Ret);
 
-        // Helper 2: var g = batch._batchDrawGroups[batch._lastBatchDrawGroupIndex]; int sc = g.SpriteCount; g.SpriteCount = sc + 1; return sc * 4;
-        var m2 = new DynamicMethod(
-            "TileBatch_ReserveSpriteVertexOffset",
-            typeof(int),
-            new[] { typeof(TileBatch) },
-            tbType,
-            skipVisibility: true);
-        ILGenerator il2 = m2.GetILGenerator();
-        LocalBuilder gLocal = il2.DeclareLocal(groupType);
-        LocalBuilder scLocal = il2.DeclareLocal(typeof(int));
-        il2.Emit(EmitOpCodes.Ldarg_0);
-        il2.Emit(EmitOpCodes.Ldfld, groupsField);
-        il2.Emit(EmitOpCodes.Ldarg_0);
-        il2.Emit(EmitOpCodes.Ldfld, lastIdxField);
-        il2.Emit(EmitOpCodes.Callvirt, listGetItem);
-        il2.Emit(EmitOpCodes.Stloc, gLocal);
-        il2.Emit(EmitOpCodes.Ldloc, gLocal);
-        il2.Emit(EmitOpCodes.Ldfld, spriteCountField);
-        il2.Emit(EmitOpCodes.Stloc, scLocal);
-        il2.Emit(EmitOpCodes.Ldloc, gLocal);
-        il2.Emit(EmitOpCodes.Ldloc, scLocal);
-        il2.Emit(EmitOpCodes.Ldc_I4_1);
-        il2.Emit(EmitOpCodes.Add);
-        il2.Emit(EmitOpCodes.Stfld, spriteCountField);
-        il2.Emit(EmitOpCodes.Ldloc, scLocal);
-        il2.Emit(EmitOpCodes.Ldc_I4_2);
-        il2.Emit(EmitOpCodes.Shl);
-        il2.Emit(EmitOpCodes.Ret);
-
-        _tileBatchPrepareAndGetVertices = (Func<TileBatch, Texture2D, VertexPositionColorTexture[]?>)m1.CreateDelegate(
-            typeof(Func<TileBatch, Texture2D, VertexPositionColorTexture[]?>));
-        _tileBatchReserveSpriteVertexOffset = (Func<TileBatch, int>)m2.CreateDelegate(typeof(Func<TileBatch, int>));
+        _tileBatchPrepareAndReserve = (TileBatchPrepareAndReserveDelegate)dm.CreateDelegate(
+            typeof(TileBatchPrepareAndReserveDelegate));
         return true;
     }
 
@@ -1242,14 +1407,12 @@ internal static class RenderHotPathPatch
             return;
         }
 
-        VertexPositionColorTexture[]? vertices = _tileBatchPrepareAndGetVertices!(self, texture);
+        VertexPositionColorTexture[]? vertices = _tileBatchPrepareAndReserve!(self, texture, out int vIdx);
         if (vertices is null)
         {
             orig(self, texture, destinationRectangle, sourceRectangle, colors, rotation, origin, effect, depth);
             return;
         }
-
-        int vIdx = _tileBatchReserveSpriteVertexOffset!(self);
         float u0, v0, u1, v1;
         if (sourceRectangle.HasValue)
         {
@@ -1430,18 +1593,59 @@ internal static class RenderHotPathPatch
             _plantStyleLimits = typeof(PlantLoader).GetField("plantIdToStyleLimit", AnyFlags)?.GetValue(null) as Dictionary<int, int>;
             MethodInfo? wallGetTex = typeof(WallDrawing).GetMethod(
                 "GetTileDrawTexture", AnyFlags, null, new[] { typeof(Tile), typeof(int), typeof(int) }, null);
-            if (wallGetTex is not null && !HasExternalHooks(wallGetTex))
+            if (wallGetTex is not null)
             {
-                created.Add(new Hook(wallGetTex, (WallGetTexHook)OnWallGetTileDrawTexture, order));
-                count++;
+                MethodInfo fastWall = typeof(RenderHotPathPatch).GetMethod(
+                    nameof(TryFastWallDrawTexture), BindingFlags.Static | BindingFlags.NonPublic)!;
+                GuardedHookResult wallRes = TryInstallTextureFastPathILHook(
+                    "WallDrawing.GetTileDrawTextureFast", wallGetTex, fastWall, order);
+                if (wallRes.Hook is not null)
+                {
+                    created.Add(wallRes.Hook);
+                    count++;
+                }
             }
 
             MethodInfo? tileGetTex = typeof(TileDrawing).GetMethod(
                 nameof(TileDrawing.GetTileDrawTexture), AnyFlags, null, new[] { typeof(Tile), typeof(int), typeof(int) }, null);
-            if (tileGetTex is not null && !HasExternalHooks(tileGetTex))
+            if (tileGetTex is not null)
             {
-                created.Add(new Hook(tileGetTex, (TileGetTexHook)OnTileGetTileDrawTexture, order));
-                count++;
+                MethodInfo fastTile = typeof(RenderHotPathPatch).GetMethod(
+                    nameof(TryFastTileDrawTexture), BindingFlags.Static | BindingFlags.NonPublic)!;
+                GuardedHookResult tileRes = TryInstallTextureFastPathILHook(
+                    "TileDrawing.GetTileDrawTextureFast", tileGetTex, fastTile, order);
+                if (tileRes.Hook is not null)
+                {
+                    created.Add(tileRes.Hook);
+                    count++;
+                }
+                else
+                {
+                    // Fallback when a mod (e.g. NoxusBoss RiftEclipseSnow) IL-hooks TileDrawing.GetTileDrawTexture:
+                    // short-circuit unpainted/default-style lookups inside TilePaintSystemV2 so the mod's
+                    // GetTileDrawTexture ILHook stays 100% intact while skipping paint dictionary hashing.
+                    MethodInfo? paintLookup = typeof(TilePaintSystemV2).GetMethod(
+                        nameof(TilePaintSystemV2.TryGetTileAndRequestIfNotReady),
+                        AnyFlags,
+                        null,
+                        new[] { typeof(int), typeof(int), typeof(int) },
+                        null);
+                    MethodInfo shouldSkipPaint = typeof(RenderHotPathPatch).GetMethod(
+                        nameof(ShouldSkipUnpaintedTileLookup), BindingFlags.Static | BindingFlags.NonPublic)!;
+                    if (paintLookup is not null)
+                    {
+                        GuardedHookResult paintRes = IlConflictGuard.TryInstallILHook(
+                            "TilePaintSystemV2.UnpaintedTileSkip",
+                            paintLookup,
+                            il => TryPatchUnpaintedTileSkip(il, shouldSkipPaint),
+                            config: order);
+                        if (paintRes.Hook is not null)
+                        {
+                            created.Add(paintRes.Hook);
+                            count++;
+                        }
+                    }
+                }
             }
         }
         catch (Exception ex)
@@ -1452,7 +1656,34 @@ internal static class RenderHotPathPatch
         return count;
     }
 
-    private static Texture2D OnWallGetTileDrawTexture(WallGetTexOrig orig, WallDrawing self, Tile tile, int tileX, int tileY)
+    private static GuardedHookResult TryInstallTextureFastPathILHook(
+        string patchName, MethodInfo target, MethodInfo fastHelper, DetourConfig order)
+    {
+        return IlConflictGuard.TryInstallILHook(
+            patchName,
+            target,
+            il =>
+            {
+                if (il.Instrs.Count == 0)
+                {
+                    return false;
+                }
+
+                Mono.Cecil.Cil.Instruction originalFirst = il.Instrs[0];
+                var c = new ILCursor(il);
+                c.Emit(CecilOpCodes.Ldarg_1);
+                c.Emit(CecilOpCodes.Call, il.Import(fastHelper));
+                c.Emit(CecilOpCodes.Dup);
+                Mono.Cecil.Cil.Instruction popFallback = c.Emit(CecilOpCodes.Brfalse_S, originalFirst).Prev!;
+                c.Emit(CecilOpCodes.Ret);
+                Mono.Cecil.Cil.Instruction popInstr = c.Emit(CecilOpCodes.Pop).Prev!;
+                popFallback.Operand = popInstr;
+                return true;
+            },
+            config: order);
+    }
+
+    private static Texture2D? TryFastWallDrawTexture(Tile tile)
     {
         if (tile.WallColor == 0)
         {
@@ -1467,10 +1698,10 @@ internal static class RenderHotPathPatch
             }
         }
 
-        return orig(self, tile, tileX, tileY);
+        return null;
     }
 
-    private static Texture2D OnTileGetTileDrawTexture(TileGetTexOrig orig, TileDrawing self, Tile tile, int tileX, int tileY)
+    private static Texture2D? TryFastTileDrawTexture(Tile tile)
     {
         if (tile.TileColor == 0)
         {
@@ -1487,7 +1718,41 @@ internal static class RenderHotPathPatch
             }
         }
 
-        return orig(self, tile, tileX, tileY);
+        return null;
+    }
+
+    private static bool TryPatchUnpaintedTileSkip(ILContext il, MethodInfo shouldSkipPaint)
+    {
+        if (il.Instrs.Count == 0)
+        {
+            return false;
+        }
+
+        Mono.Cecil.Cil.Instruction originalFirst = il.Instrs[0];
+        var c = new ILCursor(il);
+        c.Emit(CecilOpCodes.Ldarg_1); // tileType
+        c.Emit(CecilOpCodes.Ldarg_2); // tileStyle
+        c.Emit(CecilOpCodes.Ldarg_3); // paintColor
+        c.Emit(CecilOpCodes.Call, il.Import(shouldSkipPaint));
+        c.Emit(CecilOpCodes.Brfalse_S, originalFirst);
+        c.Emit(CecilOpCodes.Ldnull);
+        c.Emit(CecilOpCodes.Ret);
+        return true;
+    }
+
+    private static bool ShouldSkipUnpaintedTileLookup(int tileType, int tileStyle, int paintColor)
+    {
+        if (paintColor != 0 || tileStyle != 0)
+        {
+            return false;
+        }
+
+        if (tileType == 5 || tileType == 323 || tileType == 80 || tileType == 227 || tileType == 83)
+        {
+            return false;
+        }
+
+        return _plantStyleLimits is null || !_plantStyleLimits.ContainsKey(tileType);
     }
 
     private static bool HasExternalHooks(MethodBase method)
