@@ -319,13 +319,19 @@ internal static class LuminancePerfPatch
     private static Func<ICollection?>? _getScreenModifiersList;
     private static Func<bool>? _getCutsceneAnyActive;
     private static bool _screenModifierInspectorReady;
+    private static string _screenModifierNames = string.Empty;
+    private static string _lastScreenModifierDetail = "unknown";
 
     internal static bool CanInspectScreenModifiers => _screenModifierInspectorReady;
+
+    /// <summary>Which condition made <see cref="HasActiveScreenModifiers"/> return true last time.</summary>
+    internal static string LastScreenModifierDetail => _lastScreenModifierDetail;
 
     internal static bool HasActiveScreenModifiers()
     {
         if (!_screenModifierInspectorReady)
         {
+            _lastScreenModifierDetail = "inspector-not-ready";
             return true;
         }
 
@@ -334,11 +340,15 @@ internal static class LuminancePerfPatch
         // If any other mod registers a custom ScreenModifier, never bypass FilterManager.
         if (mods is null || mods.Count != 2)
         {
+            _lastScreenModifierDetail = mods is null
+                ? "mods-null"
+                : $"mods={mods.Count}:[{DescribeScreenModifiers(mods)}]";
             return true;
         }
 
         if (_getCutsceneAnyActive?.Invoke() == true)
         {
+            _lastScreenModifierDetail = "cutscene";
             return true;
         }
 
@@ -346,23 +356,74 @@ internal static class LuminancePerfPatch
         Func<object, float>? getOpacity = _getScreenFilterOpacity;
         if (filters is null || getOpacity is null)
         {
+            _lastScreenModifierDetail = filters is null ? "filters-null" : "opacity-null";
             return true;
         }
 
         if (filters.Count > 0)
         {
+            List<string>? active = null;
             IDictionaryEnumerator e = filters.GetEnumerator();
             while (e.MoveNext())
             {
                 object? f = e.Value;
                 if (f is not null && getOpacity(f) > 0f)
                 {
-                    return true;
+                    active ??= new List<string>(4);
+                    if (active.Count < 4)
+                    {
+                        active.Add(e.Key?.ToString() ?? "?");
+                    }
                 }
+            }
+
+            if (active is not null)
+            {
+                _lastScreenModifierDetail = $"filters=[{string.Join(",", active)}]";
+                return true;
             }
         }
 
+        _lastScreenModifierDetail = "clean";
         return false;
+    }
+
+    private static string DescribeScreenModifiers(ICollection mods)
+    {
+        if (_screenModifierNames.Length > 0)
+        {
+            return _screenModifierNames;
+        }
+
+        try
+        {
+            var names = new List<string>(mods.Count);
+            foreach (object? item in mods)
+            {
+                if (item is null)
+                {
+                    continue;
+                }
+
+                PropertyInfo? infoProperty = item.GetType().GetProperty("Info", AnyFlags);
+                if (infoProperty?.GetValue(item) is Delegate modifier && modifier.Method.DeclaringType is { } owner)
+                {
+                    names.Add($"{owner.Name}.{modifier.Method.Name}");
+                }
+                else
+                {
+                    names.Add("?");
+                }
+            }
+
+            _screenModifierNames = string.Join(",", names);
+        }
+        catch
+        {
+            _screenModifierNames = "?";
+        }
+
+        return _screenModifierNames;
     }
 
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
@@ -478,10 +539,10 @@ internal static class LuminancePerfPatch
                 return;
             }
 
-            FieldInfo? modsField = smType.GetField("screenModifiers", AnyFlags);
-            MethodInfo? anyActiveGet = csType.GetProperty("AnyActive", AnyFlags)?.GetGetMethod(true);
-            FieldInfo? filtersField = shaderMgrType.GetField("filters", AnyFlags);
-            MethodInfo? opacityGet = filterType.GetProperty("Opacity", AnyFlags)?.GetGetMethod(true);
+            FieldInfo? modsField = smType.GetField("screenModifiers", AnyFlags) ?? smType.GetField("ScreenModifiers", AnyFlags);
+            MethodInfo? anyActiveGet = (csType.GetProperty("AnyActive", AnyFlags) ?? csType.GetProperty("anyActive", AnyFlags))?.GetGetMethod(true);
+            FieldInfo? filtersField = shaderMgrType.GetField("filters", AnyFlags) ?? shaderMgrType.GetField("Filters", AnyFlags);
+            MethodInfo? opacityGet = (filterType.GetProperty("Opacity", AnyFlags) ?? filterType.GetProperty("opacity", AnyFlags))?.GetGetMethod(true);
             if (modsField is null || anyActiveGet is null || filtersField is null || opacityGet is null)
             {
                 return;
@@ -3316,6 +3377,8 @@ internal static class LuminancePerfPatch
         _getScreenModifiersList = null;
         _getCutsceneAnyActive = null;
         _screenModifierInspectorReady = false;
+        _screenModifierNames = string.Empty;
+        _lastScreenModifierDetail = "unknown";
     }
 
     private sealed class StateResetDisposable : IDisposable

@@ -610,7 +610,7 @@ internal static class DecoupledWorldScalePatch
 
         if (_checkLuminanceModifiers && LuminancePerfPatch.HasActiveScreenModifiers())
         {
-            _lastNativeReason = "luminance-modifiers";
+            _lastNativeReason = $"luminance:{LuminancePerfPatch.LastScreenModifierDetail}";
             return true;
         }
 
