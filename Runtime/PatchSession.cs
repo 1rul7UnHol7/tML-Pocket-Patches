@@ -38,6 +38,7 @@ public sealed class PatchSession : IDisposable
             FrameStatistics.Publish();
             FrameStatistics.InstallPhaseHooks(session.hooks);
             session.InstallRendering(bridge);
+            Ui.ModLoadUiSyncPatch.Install(session.hooks, bridge);
             if (Performance.ModLoadFastPathPatch.Initialize() != 0)
                 Console.WriteLine("[MobilePatches] Mod load fast-path initialization failed; continuing with default mod loading.");
             var enabled = (Environment.GetEnvironmentVariable("TML_MOBILE_PATCHES") ?? "")
@@ -159,6 +160,7 @@ public sealed class PatchSession : IDisposable
         Performance.PerfPatchManager.Shutdown();
         Performance.GcTuningPatch.Shutdown();
         Performance.ModLoadFastPathPatch.Shutdown();
+        Ui.ModLoadUiSyncPatch.Reset();
         FrameRate.Patcher.Shutdown();
         Hosting.Patcher.Shutdown();
         for (int index = hooks.Count - 1; index >= 0; index--) hooks[index].Dispose();
