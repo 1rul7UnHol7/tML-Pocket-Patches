@@ -164,6 +164,7 @@ public static class PerfPatchManager
         OnGameThread(() =>
         {
             PerfFixes.AssetMemoryPatch.BeforeModUnload();
+            SetupContentFastPathPatch.ClearGlobalCaches();
             ClearModHooks();
             ClearPreLoadHooks();
         });
@@ -258,6 +259,7 @@ public static class PerfPatchManager
         OnGameThread(() =>
         {
             PerfFixes.AssetMemoryPatch.BeforeModUnload();
+            SetupContentFastPathPatch.ClearGlobalCaches();
             ClearModHooks();
             ClearPreLoadHooks();
         });

@@ -41,6 +41,7 @@ internal static class ShaderWarmupPatch
     private const int OrbitFrameBudgetMs = 45;
     private const int BackgroundFrameBudgetMs = 12;
     private const long OrbitEmitIntervalMs = 80;
+    private const long DeviceUnavailableTimeoutMs = 5000;
     private const int ShaderStageIndex = 5;
     private const int ShaderStageCount = 6;
     private const int MaxTotalElapsedMs = 20000;
@@ -79,6 +80,7 @@ internal static class ShaderWarmupPatch
     private static readonly Queue<WarmupItem> PendingEffects = new();
     private static readonly Queue<LazyShaderRequest> PendingLazyLoads = new();
     private static readonly HashSet<Effect> SeenEffects = new(ReferenceEqualityComparer.Instance);
+    private static readonly SamplerState?[] SavedSamplers = new SamplerState?[4];
     private static volatile bool _done = true;
     private static bool _collected;
     private static string? _pendingStampPath;
@@ -100,6 +102,8 @@ internal static class ShaderWarmupPatch
     private static bool _orbitIsReload;
     private static int _orbitHighestPercent;
     private static long _lastOrbitEmitTicks;
+    private static long _deviceUnavailableSinceTicks;
+    private static int _orbitSkipHandled;
     private static string _activeModId = string.Empty;
     private static string _activeModName = "Terraria";
     private static string _activeShaderName = string.Empty;
@@ -188,6 +192,8 @@ internal static class ShaderWarmupPatch
         _orbitStageActive = true;
         _skipRequested = false;
         _lastOrbitEmitTicks = 0;
+        _deviceUnavailableSinceTicks = 0;
+        Interlocked.Exchange(ref _orbitSkipHandled, 0);
         _orbitHighestPercent = ModLoadUiSyncPatch.ComputeWeightedPercent(ShaderStageIndex, 0f, isReload);
         _activeModId = string.Empty;
         _activeModName = "Terraria";
@@ -211,6 +217,11 @@ internal static class ShaderWarmupPatch
 
     private static void SkipOrbitStage()
     {
+        if (Interlocked.Exchange(ref _orbitSkipHandled, 1) != 0)
+        {
+            return;
+        }
+
         bool wasReload = _orbitIsReload;
         IAndroidBridge? bridge = _bridge;
         CancelOrbitStage();
@@ -256,40 +267,59 @@ internal static class ShaderWarmupPatch
         GraphicsDevice? device = Main.graphics?.GraphicsDevice;
         if (device == null || device.IsDisposed || device.GraphicsDeviceStatus != GraphicsDeviceStatus.Normal)
         {
+            long now = Stopwatch.GetTimestamp();
+            if (_deviceUnavailableSinceTicks == 0)
+            {
+                _deviceUnavailableSinceTicks = now;
+            }
+            else if ((now - _deviceUnavailableSinceTicks) * 1000L / Stopwatch.Frequency >= DeviceUnavailableTimeoutMs)
+            {
+                FinishWarmup(writeStamp: false, reason: "device-unavailable");
+            }
             return;
         }
+        _deviceUnavailableSinceTicks = 0;
 
         if (!_collected)
         {
-            CollectEffects();
-            _collected = true;
-            _totalQueued = PendingEffects.Count + PendingLazyLoads.Count;
-            _completedQueued = 0;
-            if (_totalQueued == 0)
+            try
             {
-                FinishWarmup(writeStamp: true, reason: "no-effects");
-                return;
-            }
+                CollectEffects();
+                _collected = true;
+                _totalQueued = PendingEffects.Count + PendingLazyLoads.Count;
+                _completedQueued = 0;
+                if (_totalQueued == 0)
+                {
+                    FinishWarmup(writeStamp: true, reason: "no-effects");
+                    return;
+                }
 
-            if (_orbitStageActive)
+                if (_orbitStageActive)
+                {
+                    if (PendingLazyLoads.Count > 0)
+                    {
+                        LazyShaderRequest first = PendingLazyLoads.Peek();
+                        _activeModId = first.ModId;
+                        _activeModName = first.ModName;
+                        _activeShaderName = first.ShaderName;
+                        _activePhaseLabel = "Loading Shaders";
+                    }
+                    else if (PendingEffects.Count > 0)
+                    {
+                        WarmupItem first = PendingEffects.Peek();
+                        _activeModId = first.ModId;
+                        _activeModName = first.ModName;
+                        _activeShaderName = first.ShaderName;
+                        _activePhaseLabel = "Compiling Shaders";
+                    }
+                    EmitOrbitProgress(force: true);
+                }
+            }
+            catch (Exception ex)
             {
-                if (PendingLazyLoads.Count > 0)
-                {
-                    LazyShaderRequest first = PendingLazyLoads.Peek();
-                    _activeModId = first.ModId;
-                    _activeModName = first.ModName;
-                    _activeShaderName = first.ShaderName;
-                    _activePhaseLabel = "Loading Shaders";
-                }
-                else if (PendingEffects.Count > 0)
-                {
-                    WarmupItem first = PendingEffects.Peek();
-                    _activeModId = first.ModId;
-                    _activeModName = first.ModName;
-                    _activeShaderName = first.ShaderName;
-                    _activePhaseLabel = "Compiling Shaders";
-                }
-                EmitOrbitProgress(force: true);
+                Console.WriteLine($"[MobilePerfShaderWarmup] Effect collection aborted cleanly: {ex.Message}");
+                FinishWarmup(writeStamp: false, reason: "collect-error");
+                return;
             }
         }
 
@@ -354,6 +384,7 @@ internal static class ShaderWarmupPatch
             device.RasterizerState = RasterizerState.CullNone;
             for (int s = 0; s < 4; s++)
             {
+                SavedSamplers[s] = device.SamplerStates[s];
                 device.Textures[s] = _pixel;
                 device.SamplerStates[s] = SamplerState.PointClamp;
             }
@@ -415,6 +446,11 @@ internal static class ShaderWarmupPatch
                 for (int s = 0; s < 4; s++)
                 {
                     device.Textures[s] = null;
+                    if (SavedSamplers[s] is SamplerState prevSampler)
+                    {
+                        device.SamplerStates[s] = prevSampler;
+                        SavedSamplers[s] = null;
+                    }
                 }
 
                 if (prevTargets != null && prevTargets.Length > 0)
@@ -430,6 +466,7 @@ internal static class ShaderWarmupPatch
                 device.BlendState = prevBlend;
                 device.DepthStencilState = prevDepth;
                 device.RasterizerState = prevRaster;
+                Main.pixelShader?.CurrentTechnique?.Passes[0]?.Apply();
             }
             catch
             {
@@ -546,6 +583,12 @@ internal static class ShaderWarmupPatch
                     {
                         bridge.DrainLauncherActions();
                         _skipRequested = true;
+                        // Fallback if Main.DoDraw is paused/stalled so Skip never hangs the overlay.
+                        await Task.Delay(500, CancellationToken.None).ConfigureAwait(false);
+                        if (_orbitStageActive)
+                        {
+                            SkipOrbitStage();
+                        }
                         break;
                     }
                 }
@@ -816,10 +859,17 @@ internal static class ShaderWarmupPatch
         CollectShaderSet(GameShaders.Hair, e => TryAdd(e, WarmupFlags.Standard, "", "Terraria", e?.Name ?? "HairShader"));
         if (GameShaders.Misc != null)
         {
-            foreach (KeyValuePair<string, MiscShaderData> kv in GameShaders.Misc)
+            try
             {
-                var (modId, modName) = ResolveModMetadata(kv.Key, "", "Terraria");
-                TryAdd(SafeGetShader(kv.Value), ClassifyShaderName(kv.Key, WarmupFlags.PrimitiveTrail), modId, modName, kv.Key);
+                foreach (KeyValuePair<string, MiscShaderData> kv in GameShaders.Misc)
+                {
+                    var (modId, modName) = ResolveModMetadata(kv.Key, "", "Terraria");
+                    TryAdd(SafeGetShader(kv.Value), ClassifyShaderName(kv.Key, WarmupFlags.PrimitiveTrail), modId, modName, kv.Key);
+                }
+            }
+            catch
+            {
+                // Ignore concurrent dictionary mutation or mod shader getter errors.
             }
         }
 
@@ -1287,6 +1337,9 @@ internal static class ShaderWarmupPatch
         _orbitIsReload = false;
         _orbitHighestPercent = 0;
         _lastOrbitEmitTicks = 0;
+        _deviceUnavailableSinceTicks = 0;
+        Interlocked.Exchange(ref _orbitSkipHandled, 0);
+        Array.Clear(SavedSamplers, 0, SavedSamplers.Length);
         _activeModId = string.Empty;
         _activeModName = "Terraria";
         _activeShaderName = string.Empty;

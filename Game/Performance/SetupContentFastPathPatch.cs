@@ -156,6 +156,14 @@ internal static class SetupContentFastPathPatch
             TotalCount = globals.Length;
             _sourceArray = globals;
         }
+
+        public void Clear()
+        {
+            _sourceArray = null;
+            Relevant = Array.Empty<FilteredGlobal<TGlobal>>();
+            WithSetDefaults = Array.Empty<FilteredGlobal<TGlobal>>();
+            TotalCount = 0;
+        }
     }
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_globals")]
@@ -277,8 +285,16 @@ internal static class SetupContentFastPathPatch
         return created;
     }
 
+    internal static void ClearGlobalCaches()
+    {
+        ItemCache.Clear();
+        NpcCache.Clear();
+        ProjCache.Clear();
+    }
+
     internal static void ResetSessionMetrics()
     {
+        ClearGlobalCaches();
         lock (TimingLock)
         {
             SetupContentModTimings.Clear();

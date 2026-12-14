@@ -812,6 +812,7 @@ internal static class SimulationAndWorldFastPathPatch
         Array.Clear(IsChestTracked, 0, IsChestTracked.Length);
         Array.Clear(IsChestInUse, 0, IsChestInUse.Length);
         _lastChestArrayRef = null;
+        _platePlayerLastPos = null;
     }
 
     private sealed class StateResetDisposable : IDisposable
