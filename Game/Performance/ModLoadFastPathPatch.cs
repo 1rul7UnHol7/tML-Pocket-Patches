@@ -8,6 +8,7 @@ using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -241,6 +242,41 @@ internal static class ModLoadFastPathPatch
         }
     }
 
+    [DllImport("main", EntryPoint = "tml_cpu_pin_loader_thread")]
+    private static extern int NativePinLoaderThread(out ulong savedMask);
+
+    [DllImport("main", EntryPoint = "tml_cpu_restore_thread_affinity")]
+    private static extern void NativeRestoreThreadAffinity(ulong savedMask);
+
+    private static bool TryPinLoaderThread(out ulong savedMask)
+    {
+        savedMask = 0;
+        try
+        {
+            return NativePinLoaderThread(out savedMask) != 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void TryRestoreLoaderThread(ulong savedMask)
+    {
+        if (savedMask == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            NativeRestoreThreadAffinity(savedMask);
+        }
+        catch
+        {
+        }
+    }
+
     private static void OnModLoaderLoad(ModLoaderLoadOrig orig, CancellationToken token)
     {
         int seq = Interlocked.Increment(ref _modLoadSequence);
@@ -253,6 +289,7 @@ internal static class ModLoadFastPathPatch
         ThreadPool.GetMinThreads(out int prevMinWorker, out int prevMinIo);
         int targetMinWorker = Math.Max(prevMinWorker, Math.Clamp(Environment.ProcessorCount * 2, 8, 24));
         bool raisedPool = targetMinWorker > prevMinWorker && ThreadPool.SetMinThreads(targetMinWorker, prevMinIo);
+        bool pinnedLoader = TryPinLoaderThread(out ulong savedAffinityMask);
 
         try
         {
@@ -260,6 +297,11 @@ internal static class ModLoadFastPathPatch
         }
         finally
         {
+            if (pinnedLoader)
+            {
+                TryRestoreLoaderThread(savedAffinityMask);
+            }
+
             _activeModLoading = false;
             if (raisedPool)
             {
