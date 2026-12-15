@@ -19,6 +19,8 @@ public static class LightingBudgetPatch
 {
     private delegate void DoUpdateInWorldOrig(Main main, Stopwatch sw);
     private delegate void DoUpdateInWorldHook(DoUpdateInWorldOrig orig, Main main, Stopwatch sw);
+    private delegate void DoDrawOrig(Main main, GameTime gameTime);
+    private delegate void DoDrawHook(DoDrawOrig orig, Main main, GameTime gameTime);
     private delegate void DoLightTilesOrig(Main main);
     private delegate void DoLightTilesHook(DoLightTilesOrig orig, Main main);
 
@@ -74,10 +76,15 @@ public static class LightingBudgetPatch
         try
         {
             var hookOrder = new DetourConfig("app.com.tmlpocket.perf.lighting", priority: 900);
+            var drawOrder = new DetourConfig("app.com.tmlpocket.perf.lighting.draw", priority: 840);
             created.Add(new Hook(
                 PerfPatchManager.Method(typeof(Main), "DoUpdateInWorld", typeof(Stopwatch)),
                 (DoUpdateInWorldHook)OnDoUpdateInWorld,
                 hookOrder));
+            created.Add(new Hook(
+                PerfPatchManager.Method(typeof(Main), "DoDraw", typeof(GameTime)),
+                (DoDrawHook)OnDoDraw,
+                drawOrder));
             created.Add(new Hook(
                 PerfPatchManager.Method(typeof(Main), "DoLightTiles"),
                 (DoLightTilesHook)OnDoLightTiles,
@@ -209,9 +216,11 @@ public static class LightingBudgetPatch
             return;
         }
 
-        // Park renderCount at -1 while throttled so Main.DoDraw skips redundant offscreen RT re-renders
-        // until the next lighting pass restores the cycle phase.
-        if (Main.renderCount is >= 0 and <= 3)
+        // Park renderCount at -1 while throttled only when RenderTargetCachePatch isn't already pacing
+        // the round-robin (avoids cadence/lighting phase-lock freezing offscreen RT refreshes).
+        if (!RenderTargetCachePatch.IsRoundRobinManaged &&
+            !RenderTargetCachePatch.RebuildRequiredThisFrame &&
+            Main.renderCount is >= 0 and <= 3)
         {
             _savedRenderCount = Main.renderCount;
             Main.renderCount = -1;
@@ -220,13 +229,25 @@ public static class LightingBudgetPatch
         _skippedCalls++;
     }
 
+    private static void OnDoDraw(DoDrawOrig orig, Main main, GameTime gameTime)
+    {
+        try
+        {
+            orig(main, gameTime);
+        }
+        finally
+        {
+            RestoreSavedRenderCount();
+        }
+    }
+
+    internal static int ComputeRestoredRenderCount(int currentRenderCount, int savedRenderCount) =>
+        currentRenderCount <= 0 && savedRenderCount >= 0 ? savedRenderCount : currentRenderCount;
+
     private static void RestoreSavedRenderCount()
     {
-        if (Main.renderCount == -1 && _savedRenderCount >= 0)
-        {
-            Main.renderCount = _savedRenderCount;
-        }
-
+        // Main.DoDraw increments renderCount from -1 to 0 at end-of-frame; restore in either <= 0 state.
+        Main.renderCount = ComputeRestoredRenderCount(Main.renderCount, _savedRenderCount);
         _savedRenderCount = -1;
     }
 
@@ -241,9 +262,13 @@ public static class LightingBudgetPatch
 
     private static void ResetState()
     {
-        if (Main.renderCount == -1)
+        if (_savedRenderCount >= 0 && Main.renderCount <= 0)
         {
-            Main.renderCount = _savedRenderCount >= 0 ? _savedRenderCount : 0;
+            Main.renderCount = _savedRenderCount;
+        }
+        else if (Main.renderCount == -1)
+        {
+            Main.renderCount = 0;
         }
 
         _configuredLightingBudget = 0;

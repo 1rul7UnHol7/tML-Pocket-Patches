@@ -262,7 +262,8 @@ internal static partial class EngineFastPathPatch
     private static bool UseNpcCache(out NPC[] npcs)
     {
         npcs = Main.npc;
-        return npcs is not null && Environment.CurrentManagedThreadId == _updateThreadId;
+        // On multiplayer clients, SyncNPC or mod packets populate Main.npc[] directly without NewNPC/SetDefaults.
+        return Main.netMode != 1 && npcs is not null && Environment.CurrentManagedThreadId == _updateThreadId;
     }
 
     private static int OnFindFirstNpc(FindFirstNpcOrig orig, int type)
@@ -272,9 +273,7 @@ internal static partial class EngineFastPathPatch
             return orig(type);
         }
 
-        int index = FindFirstNpcCore(npcs, type);
-        // On multiplayer clients, SyncNPC or mod packets can populate Main.npc[] directly without NewNPC/SetDefaults.
-        return index < 0 && Main.netMode == 1 ? orig(type) : index;
+        return FindFirstNpcCore(npcs, type);
     }
 
     private static bool OnAnyNpcs(AnyNpcsOrig orig, int type)
@@ -284,8 +283,7 @@ internal static partial class EngineFastPathPatch
             return orig(type);
         }
 
-        int index = FindFirstNpcCore(npcs, type);
-        return index >= 0 || (Main.netMode == 1 && orig(type));
+        return FindFirstNpcCore(npcs, type) >= 0;
     }
 
     private static void OnMainDoUpdate(DoUpdateOrig orig, Main main, ref GameTime gameTime)
@@ -297,6 +295,12 @@ internal static partial class EngineFastPathPatch
 
     private static void OnUpdateNpc(UpdateNpcOrig orig, NPC npc, int i)
     {
+        if (Main.netMode == 1)
+        {
+            orig(npc, i);
+            return;
+        }
+
         bool wasActive = npc.active;
         int wasType = npc.type;
         orig(npc, i);
@@ -308,6 +312,11 @@ internal static partial class EngineFastPathPatch
 
     private static int OnNewNpc(NewNpcOrig orig, IEntitySource source, int x, int y, int type, int start, float ai0, float ai1, float ai2, float ai3, int target)
     {
+        if (Main.netMode == 1)
+        {
+            return orig(source, x, y, type, start, ai0, ai1, ai2, ai3, target);
+        }
+
         _cacheValid = false;
         int result = orig(source, x, y, type, start, ai0, ai1, ai2, ai3, target);
         _cacheValid = false;
@@ -324,7 +333,7 @@ internal static partial class EngineFastPathPatch
 
     private static void OnSetDefaults(SetDefaultsOrig orig, NPC npc, int type, NPCSpawnParams spawnParams)
     {
-        if (!IsWorldNpc(npc))
+        if (Main.netMode == 1 || !IsWorldNpc(npc))
         {
             orig(npc, type, spawnParams);
             return;
@@ -337,6 +346,12 @@ internal static partial class EngineFastPathPatch
 
     private static void OnTransform(TransformOrig orig, NPC npc, int newType)
     {
+        if (Main.netMode == 1)
+        {
+            orig(npc, newType);
+            return;
+        }
+
         _cacheValid = false;
         orig(npc, newType);
         _cacheValid = false;

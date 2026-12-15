@@ -76,6 +76,8 @@ public static class RenderTargetCachePatch
     internal static bool IsBackgroundCleanEmpty => _bgCleanEmpty;
     internal static bool IsWallCleanEmpty => _wallCleanEmpty;
     internal static bool IsBlackCleanEmpty => _blackCleanEmpty;
+    internal static bool IsRoundRobinManaged => _cadence > 0;
+    internal static bool RebuildRequiredThisFrame { get; private set; }
 
     /// <summary>
     /// Set by <c>SectionsAheadPatch</c> while pre-framing offscreen sections so offscreen
@@ -397,6 +399,7 @@ public static class RenderTargetCachePatch
 
         int savedRenderCount = -1;
         bool parked = false;
+        RebuildRequiredThisFrame = false;
         if (Main.renderCount is >= 0 and <= 3)
         {
             bool approachingEdge = _hasBuiltWorldTargets && !Main.gamePaused &&
@@ -417,6 +420,7 @@ public static class RenderTargetCachePatch
             }
             else
             {
+                RebuildRequiredThisFrame = !_hasBuiltWorldTargets || _worldDirty || cameraJumped || modeChanged || approachingEdge;
                 _worldDirty = false;
             }
         }
@@ -431,6 +435,7 @@ public static class RenderTargetCachePatch
         }
         finally
         {
+            RebuildRequiredThisFrame = false;
             if (parked && savedRenderCount >= 0 && Main.renderCount <= 0)
             {
                 Main.renderCount = savedRenderCount;

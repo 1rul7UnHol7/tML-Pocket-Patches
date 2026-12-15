@@ -2047,6 +2047,7 @@ internal static class LuminancePerfPatch
             if (sizeParam is not null)
             {
                 sizeParam.SetValue(new Vector2(texture.Width, texture.Height));
+                _getManagedShaderParamCache!(self)?.Remove(TextureSizeParamNames[textureIndex]);
             }
         }
         else if (effect is not null && texture is not null)
@@ -2086,6 +2087,7 @@ internal static class LuminancePerfPatch
                 state.LastEffect = effect;
                 state.LastGlobalTime = now;
                 slots.GlobalTime.SetValue(now);
+                _getManagedShaderParamCache!(self)?.Remove("globalTime");
             }
         }
 
@@ -2149,6 +2151,15 @@ internal static class LuminancePerfPatch
         slots.FocusPosition?.SetValue(_getScreenFilterFocusPos!(self));
         slots.ScreenPosition?.SetValue(Main.screenPosition);
         slots.ScreenSize?.SetValue(new Vector2(Main.screenWidth, Main.screenHeight));
+        Dictionary<string, object>? cache = _getScreenFilterParamCache?.Invoke(self);
+        if (cache is not null && cache.Count > 0)
+        {
+            cache.Remove("globalTime");
+            cache.Remove("opacity");
+            cache.Remove("focusPosition");
+            cache.Remove("screenPosition");
+            cache.Remove("screenSize");
+        }
     }
 
     private static void OnScreenFilterSupplyDeferredTextures(Action<object> orig, object self)
@@ -2161,6 +2172,7 @@ internal static class LuminancePerfPatch
         }
 
         EffectParamSlotCache slots = GetSlotCache(effect);
+        Dictionary<string, object>? cache = _getScreenFilterParamCache?.Invoke(self);
         GraphicsDevice gd = Main.instance.GraphicsDevice;
         foreach (DictionaryEntry entry in deferred)
         {
@@ -2174,10 +2186,13 @@ internal static class LuminancePerfPatch
                 if ((uint)idx < 16u)
                 {
                     slots.TextureSize[idx]?.SetValue(new Vector2(tex.Width, tex.Height));
+                    cache?.Remove(TextureSizeParamNames[idx]);
                 }
                 else
                 {
-                    slots.GetParam($"textureSize{idx}")?.SetValue(tex.Size());
+                    string sizeName = $"textureSize{idx}";
+                    slots.GetParam(sizeName)?.SetValue(tex.Size());
+                    cache?.Remove(sizeName);
                 }
             }
 
