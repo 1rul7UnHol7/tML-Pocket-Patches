@@ -83,7 +83,6 @@ internal static class LazyTexturesPatch
     private static readonly FieldInfo? FormatField = typeof(Texture).GetField("<Format>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? LevelsField = typeof(Texture).GetField("<LevelCount>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? DeviceField = typeof(GraphicsResource).GetField("graphicsDevice", BindingFlags.Instance | BindingFlags.NonPublic);
-    private static readonly FieldInfo? DisposedField = typeof(GraphicsResource).GetField("<IsDisposed>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly MethodInfo? TextureDisposeMethod = typeof(Texture).GetMethod("Dispose", BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(bool) }, null);
     private static readonly bool HasModifiedSamplersField =
         typeof(GraphicsDevice).GetField("modifiedSamplers", BindingFlags.Instance | BindingFlags.NonPublic)?.FieldType == typeof(bool[]);
@@ -1062,10 +1061,16 @@ internal static class LazyTexturesPatch
         ModCodeScanner.Clear();
     }
 
+    internal static (List<int> PixelMethodTokens, List<int> RequestMethodTokens) ScanAssemblyBytesForTest(byte[] image)
+    {
+        ModCodeScanner.ScannedCode scanned = ModCodeScanner.ReadForTest(image);
+        return (scanned.PixelMethodTokens, scanned.RequestMethodTokens);
+    }
+
     /// <summary>Lightweight PE/IL metadata scanner for mod assemblies (token pre-filter + zero-copy BlobReader).</summary>
     private static class ModCodeScanner
     {
-        private sealed class ScannedCode
+        internal sealed class ScannedCode
         {
             public readonly List<int> PixelMethodTokens = new();
             public readonly List<int> RequestMethodTokens = new();
@@ -1206,6 +1211,8 @@ internal static class LazyTexturesPatch
                 return code;
             }
         }
+
+        public static ScannedCode ReadForTest(byte[] image) => Read(image);
 
         private static ScannedCode Read(byte[] image)
         {

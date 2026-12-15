@@ -76,6 +76,7 @@ public static class RenderTargetCachePatch
     internal static bool IsBackgroundCleanEmpty => _bgCleanEmpty;
     internal static bool IsWallCleanEmpty => _wallCleanEmpty;
     internal static bool IsBlackCleanEmpty => _blackCleanEmpty;
+    internal static bool IsRoundRobinManaged => _cadence > 0;
     internal static bool RebuildRequiredThisFrame { get; private set; }
 
     /// <summary>

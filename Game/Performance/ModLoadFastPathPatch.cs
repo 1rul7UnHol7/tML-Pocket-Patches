@@ -661,7 +661,22 @@ internal static class ModLoadFastPathPatch
                             return;
                         }
 
-                        Thread.Sleep(400);
+                        try
+                        {
+                            if (ct.WaitHandle.WaitOne(400))
+                            {
+                                return;
+                            }
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            return;
+                        }
+                    }
+
+                    if (ct.IsCancellationRequested)
+                    {
+                        return;
                     }
 
                     try
@@ -684,6 +699,8 @@ internal static class ModLoadFastPathPatch
             }
             finally
             {
+                // Drop MethodBase[] references immediately so unloading mod AssemblyLoadContexts can be collected.
+                methods = Array.Empty<MethodBase>();
                 try { current.Priority = prev; } catch { }
             }
         }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
@@ -695,11 +712,15 @@ internal static class ModLoadFastPathPatch
         CancellationTokenSource? cts = Interlocked.Exchange(ref _deferredJitCts, null);
         Task? task = Interlocked.Exchange(ref _deferredJitTask, null);
         try { cts?.Cancel(); } catch { }
+        bool drained = true;
         if (task != null)
         {
-            try { task.Wait(1500); } catch { }
+            try { drained = task.Wait(5000); } catch { }
         }
-        try { cts?.Dispose(); } catch { }
+        if (drained)
+        {
+            try { cts?.Dispose(); } catch { }
+        }
     }
 
     private static async Task JitAssembliesWorkStealingAsync(
@@ -719,7 +740,7 @@ internal static class ModLoadFastPathPatch
         await ExecuteWorkStealingJitAsync(methodArray, workers, lowerPriority: false, token).ConfigureAwait(false);
     }
 
-    private enum JitTier : byte
+    internal enum JitTier : byte
     {
         UpfrontHot = 0,
         DeferredCombat = 1,
@@ -827,7 +848,7 @@ internal static class ModLoadFastPathPatch
         }
     }
 
-    private static JitTier ClassifyJitTier(Type type)
+    internal static JitTier ClassifyJitTier(Type type)
     {
         // Pass 1: classify by concrete tML/Terraria base type across the enclosing chain.
         // Core always-running systems/globals/renderers pre-JIT upfront during Phase Load;

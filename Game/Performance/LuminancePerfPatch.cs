@@ -2087,6 +2087,7 @@ internal static class LuminancePerfPatch
                 state.LastEffect = effect;
                 state.LastGlobalTime = now;
                 slots.GlobalTime.SetValue(now);
+                _getManagedShaderParamCache!(self)?.Remove("globalTime");
             }
         }
 

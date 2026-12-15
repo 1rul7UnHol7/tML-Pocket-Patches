@@ -216,9 +216,11 @@ public static class LightingBudgetPatch
             return;
         }
 
-        // Park renderCount at -1 while throttled so Main.DoDraw skips redundant offscreen RT re-renders
-        // until OnDoDraw's finally block restores the cycle phase (skipping if RenderTargetCachePatch needs a rebuild).
-        if (!RenderTargetCachePatch.RebuildRequiredThisFrame && Main.renderCount is >= 0 and <= 3)
+        // Park renderCount at -1 while throttled only when RenderTargetCachePatch isn't already pacing
+        // the round-robin (avoids cadence/lighting phase-lock freezing offscreen RT refreshes).
+        if (!RenderTargetCachePatch.IsRoundRobinManaged &&
+            !RenderTargetCachePatch.RebuildRequiredThisFrame &&
+            Main.renderCount is >= 0 and <= 3)
         {
             _savedRenderCount = Main.renderCount;
             Main.renderCount = -1;
@@ -239,14 +241,13 @@ public static class LightingBudgetPatch
         }
     }
 
+    internal static int ComputeRestoredRenderCount(int currentRenderCount, int savedRenderCount) =>
+        currentRenderCount <= 0 && savedRenderCount >= 0 ? savedRenderCount : currentRenderCount;
+
     private static void RestoreSavedRenderCount()
     {
         // Main.DoDraw increments renderCount from -1 to 0 at end-of-frame; restore in either <= 0 state.
-        if (Main.renderCount <= 0 && _savedRenderCount >= 0)
-        {
-            Main.renderCount = _savedRenderCount;
-        }
-
+        Main.renderCount = ComputeRestoredRenderCount(Main.renderCount, _savedRenderCount);
         _savedRenderCount = -1;
     }
 
