@@ -523,12 +523,13 @@ internal static class ModLoadFastPathPatch
 
         int workers = ComputeJitWorkerCount(1024, overlapped: true);
         var hotBags = new List<MethodBase>[modWork.Count];
+        var combatBags = new List<MethodBase>[modWork.Count];
         var coldBags = new List<MethodBase>[modWork.Count];
         if (modWork.Count == 1 || workers <= 1)
         {
             for (int i = 0; i < modWork.Count; i++)
             {
-                (hotBags[i], coldBags[i]) = CollectSplitMethodsForAssemblies(modWork[i].Assemblies, modWork[i].Filter, token);
+                (hotBags[i], combatBags[i], coldBags[i]) = CollectSplitMethodsForAssemblies(modWork[i].Assemblies, modWork[i].Filter, token);
             }
         }
         else
@@ -539,13 +540,14 @@ internal static class ModLoadFastPathPatch
                 CancellationToken = token,
             }, idx =>
             {
-                (hotBags[idx], coldBags[idx]) = CollectSplitMethodsForAssemblies(modWork[idx].Assemblies, modWork[idx].Filter, token);
+                (hotBags[idx], combatBags[idx], coldBags[idx]) = CollectSplitMethodsForAssemblies(modWork[idx].Assemblies, modWork[idx].Filter, token);
             });
         }
 
         MethodBase[] hotMethods = FlattenBags(hotBags);
-        MethodBase[] coldMethods = FlattenBags(coldBags);
-        _pendingDeferredMethods = coldMethods.Length > 0 ? coldMethods : null;
+        // Order menu-idle trickle with ModNPC/ModProjectile first so combat types warm before cold items/tiles/UI.
+        MethodBase[] deferredMethods = FlattenBagsPair(combatBags, coldBags, out int combatCount, out int coldCount);
+        _pendingDeferredMethods = deferredMethods.Length > 0 ? deferredMethods : null;
 
         long discoverMs = ElapsedMs(totalStart);
         int actualWorkers = ComputeJitWorkerCount(hotMethods.Length, overlapped: true);
@@ -558,7 +560,50 @@ internal static class ModLoadFastPathPatch
         LogTmlInfo($"JITModsAsync completed in {totalMs}ms");
         RecordPerfLine(
             $"[MobilePerfLoad] JITModsAsync: {hotMethods.Length} hot methods across {modWork.Count} mods in {totalMs} ms " +
-            $"(deferred={coldMethods.Length}, discover={discoverMs} ms, jit={totalMs - discoverMs} ms, workers={actualWorkers}, t={ElapsedMs(_sessionStartTimestamp)} ms).");
+            $"(deferredCombat={combatCount}, deferredCold={coldCount}, discover={discoverMs} ms, jit={totalMs - discoverMs} ms, workers={actualWorkers}, t={ElapsedMs(_sessionStartTimestamp)} ms).");
+    }
+
+    private static MethodBase[] FlattenBagsPair(
+        List<MethodBase>[] first,
+        List<MethodBase>[] second,
+        out int firstCount,
+        out int secondCount)
+    {
+        firstCount = 0;
+        for (int i = 0; i < first.Length; i++)
+        {
+            firstCount += first[i].Count;
+        }
+
+        secondCount = 0;
+        for (int i = 0; i < second.Length; i++)
+        {
+            secondCount += second[i].Count;
+        }
+
+        int totalCount = firstCount + secondCount;
+        if (totalCount == 0)
+        {
+            return Array.Empty<MethodBase>();
+        }
+
+        MethodBase[] all = new MethodBase[totalCount];
+        int offset = 0;
+        for (int i = 0; i < first.Length; i++)
+        {
+            List<MethodBase> bag = first[i];
+            bag.CopyTo(all, offset);
+            offset += bag.Count;
+        }
+
+        for (int i = 0; i < second.Length; i++)
+        {
+            List<MethodBase> bag = second[i];
+            bag.CopyTo(all, offset);
+            offset += bag.Count;
+        }
+
+        return all;
     }
 
     private static MethodBase[] FlattenBags(List<MethodBase>[] bags)
@@ -674,12 +719,20 @@ internal static class ModLoadFastPathPatch
         await ExecuteWorkStealingJitAsync(methodArray, workers, lowerPriority: false, token).ConfigureAwait(false);
     }
 
-    private static (List<MethodBase> Hot, List<MethodBase> Cold) CollectSplitMethodsForAssemblies(
+    private enum JitTier : byte
+    {
+        UpfrontHot = 0,
+        DeferredCombat = 1,
+        DeferredCold = 2,
+    }
+
+    private static (List<MethodBase> Hot, List<MethodBase> Combat, List<MethodBase> Cold) CollectSplitMethodsForAssemblies(
         Assembly[] assemblies,
         PreJITFilter filter,
         CancellationToken token)
     {
         var hot = new List<MethodBase>(128);
+        var combat = new List<MethodBase>(128);
         var cold = new List<MethodBase>(256);
         for (int a = 0; a < assemblies.Length; a++)
         {
@@ -693,12 +746,17 @@ internal static class ModLoadFastPathPatch
                     continue;
                 }
 
-                List<MethodBase> target = IsHotGameplayType(type) ? hot : cold;
+                List<MethodBase> target = ClassifyJitTier(type) switch
+                {
+                    JitTier.UpfrontHot => hot,
+                    JitTier.DeferredCombat => combat,
+                    _ => cold,
+                };
                 AddTypeMethods(type, filter, target);
             }
         }
 
-        return (hot, cold);
+        return (hot, combat, cold);
     }
 
     private static List<MethodBase> CollectMethodsForAssemblies(
@@ -769,17 +827,15 @@ internal static class ModLoadFastPathPatch
         }
     }
 
-    private static bool IsHotGameplayType(Type type)
+    private static JitTier ClassifyJitTier(Type type)
     {
-        // Pass 1: classify by concrete tML/Terraria base type across the enclosing chain so
-        // nested closures inherit their owner's hot/cold status without false keyword matches
-        // on ModItem/ModTile/ModWall/ModConfig/UIElement types (and nested projectiles inside
-        // a ModItem still match hot first).
+        // Pass 1: classify by concrete tML/Terraria base type across the enclosing chain.
+        // Core always-running systems/globals/renderers pre-JIT upfront during Phase Load;
+        // ModNPC/ModProjectile (thousands of entity classes) go first in the menu-idle trickle
+        // so upfront JIT finishes before SetupContent starts; items/tiles/walls/UI/configs go last.
         for (Type? cur = type; cur != null; cur = cur.DeclaringType)
         {
-            if (typeof(ModNPC).IsAssignableFrom(cur) ||
-                typeof(ModProjectile).IsAssignableFrom(cur) ||
-                typeof(ModPlayer).IsAssignableFrom(cur) ||
+            if (typeof(ModPlayer).IsAssignableFrom(cur) ||
                 typeof(ModSystem).IsAssignableFrom(cur) ||
                 typeof(ModDust).IsAssignableFrom(cur) ||
                 typeof(ModGore).IsAssignableFrom(cur) ||
@@ -797,7 +853,13 @@ internal static class ModLoadFastPathPatch
                 typeof(GlobalBuff).IsAssignableFrom(cur) ||
                 typeof(GlobalBossBar).IsAssignableFrom(cur))
             {
-                return true;
+                return JitTier.UpfrontHot;
+            }
+
+            if (typeof(ModNPC).IsAssignableFrom(cur) ||
+                typeof(ModProjectile).IsAssignableFrom(cur))
+            {
+                return JitTier.DeferredCombat;
             }
 
             if (typeof(ModItem).IsAssignableFrom(cur) ||
@@ -806,7 +868,7 @@ internal static class ModLoadFastPathPatch
                 typeof(Terraria.ModLoader.Config.ModConfig).IsAssignableFrom(cur) ||
                 typeof(Terraria.UI.UIElement).IsAssignableFrom(cur))
             {
-                return false;
+                return JitTier.DeferredCold;
             }
         }
 
@@ -817,7 +879,7 @@ internal static class ModLoadFastPathPatch
             string name = cur.Name;
             if (!string.IsNullOrEmpty(name) && ContainsHotKeyword(name))
             {
-                return true;
+                return JitTier.UpfrontHot;
             }
 
             string? ns = cur.Namespace;
@@ -826,12 +888,12 @@ internal static class ModLoadFastPathPatch
                 int dot = ns.IndexOf('.');
                 if (dot >= 0 && dot + 1 < ns.Length && ContainsHotKeyword(ns.AsSpan(dot + 1)))
                 {
-                    return true;
+                    return JitTier.UpfrontHot;
                 }
             }
         }
 
-        return false;
+        return JitTier.DeferredCold;
     }
 
     private static bool ContainsHotKeyword(ReadOnlySpan<char> text) =>

@@ -199,6 +199,7 @@ internal static class SetupContentFastPathPatch
     private static long _transferAllAssetsTotalMs;
     private static long _setDefaultsFastCalls;
     private static long _autoStaticFastCalls;
+    private static long _autoStaticDeferredTextures;
 
     private static Func<AssetRepository, ConcurrentQueue<Action>?>? _getAssetQueue;
     private static Func<AssetRepository, object?>? _getAssetLock;
@@ -303,6 +304,7 @@ internal static class SetupContentFastPathPatch
         Interlocked.Exchange(ref _transferAllAssetsTotalMs, 0);
         Interlocked.Exchange(ref _setDefaultsFastCalls, 0);
         Interlocked.Exchange(ref _autoStaticFastCalls, 0);
+        Interlocked.Exchange(ref _autoStaticDeferredTextures, 0);
     }
 
     internal static void EmitSetupContentBreakdown()
@@ -333,7 +335,7 @@ internal static class SetupContentFastPathPatch
             $"(items:{ItemCache.Relevant.Length}/{ItemCache.TotalCount} rel, {ItemCache.WithSetDefaults.Length} sd; " +
             $"projs:{ProjCache.Relevant.Length}/{ProjCache.TotalCount} rel, {ProjCache.WithSetDefaults.Length} sd; " +
             $"npcs:{NpcCache.Relevant.Length}/{NpcCache.TotalCount} rel, {NpcCache.WithSetDefaults.Length} sd), " +
-            $"fastAutoStatic={Interlocked.Read(ref _autoStaticFastCalls)}.");
+            $"fastAutoStatic={Interlocked.Read(ref _autoStaticFastCalls)} (lazyTex={Interlocked.Read(ref _autoStaticDeferredTextures)}).");
     }
 
     internal static void EmitTransferAllAssetsSummary()
@@ -652,13 +654,12 @@ internal static class SetupContentFastPathPatch
         string texture = self.Texture;
         if (TryGetOwnedModSubPath(self.Mod, texture, out string subPath))
         {
-            AssetRepository assets = self.Mod.Assets;
-            TextureAssets.Item[self.Item.type] = assets.Request<Texture2D>(subPath, AssetRequestMode.AsyncLoad);
+            TextureAssets.Item[self.Item.type] = RequestTextureForAutoStatic(self.Mod, subPath);
 
             string flameSubPath = subPath + "_Flame";
             if (self.Mod.RootContentSource.HasAsset(flameSubPath))
             {
-                TextureAssets.ItemFlame[self.Item.type] = assets.Request<Texture2D>(flameSubPath, AssetRequestMode.AsyncLoad);
+                TextureAssets.ItemFlame[self.Item.type] = RequestTextureForAutoStatic(self.Mod, flameSubPath);
             }
 
             self.Item.ResearchUnlockCount = 1;
@@ -681,7 +682,7 @@ internal static class SetupContentFastPathPatch
         if (TryGetOwnedModSubPath(self.Mod, texture, out string subPath))
         {
             int type = self.Projectile.type;
-            TextureAssets.Projectile[type] = self.Mod.Assets.Request<Texture2D>(subPath, AssetRequestMode.AsyncLoad);
+            TextureAssets.Projectile[type] = RequestTextureForAutoStatic(self.Mod, subPath);
             Main.projFrames[type] = 1;
             if (self.Projectile.hostile)
             {
@@ -712,7 +713,7 @@ internal static class SetupContentFastPathPatch
         if (TryGetOwnedModSubPath(self.Mod, texture, out string subPath))
         {
             int type = self.NPC.type;
-            TextureAssets.Npc[type] = self.Mod.Assets.Request<Texture2D>(subPath, AssetRequestMode.AsyncLoad);
+            TextureAssets.Npc[type] = RequestTextureForAutoStatic(self.Mod, subPath);
             if (self.Banner != 0 && self.BannerItem != 0)
             {
                 if (_npcBannerToItem is null || _npcItemToBanner is null)
@@ -743,6 +744,17 @@ internal static class SetupContentFastPathPatch
         }
 
         orig(self);
+    }
+
+    private static Asset<Texture2D> RequestTextureForAutoStatic(Mod mod, string subPath)
+    {
+        Asset<Texture2D> asset = PerfFixes.LazyTexturesPatch.RequestDeferredOrAsync(mod, subPath, out bool deferred);
+        if (deferred)
+        {
+            Interlocked.Increment(ref _autoStaticDeferredTextures);
+        }
+
+        return asset;
     }
 
     private static bool TryGetOwnedModSubPath(Mod? mod, string? fullTexturePath, out string subPath)
