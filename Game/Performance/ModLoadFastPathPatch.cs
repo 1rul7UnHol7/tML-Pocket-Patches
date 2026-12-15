@@ -46,8 +46,8 @@ internal static class ModLoadFastPathPatch
         BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
     private const int JitChunkSize = 16;
-    private const int MaxOverlappedJitWorkers = 5;
-    private const long LoadingTransferBudgetMs = 45;
+    private const int MaxOverlappedJitWorkers = 4;
+    private const long LoadingTransferBudgetMs = 28;
     private const long SplashLoadProcessBudgetMs = 120;
     private const int QuickSplashDoneCounter = 200;
 
@@ -99,6 +99,9 @@ internal static class ModLoadFastPathPatch
     private static CancellationToken _activeModContentLoadToken;
     private static Task? _pendingJitTask;
     private static CancellationTokenSource? _pendingJitCts;
+    private static Task? _deferredJitTask;
+    private static CancellationTokenSource? _deferredJitCts;
+    private static MethodBase[]? _pendingDeferredMethods;
 
     internal static bool IsLoadingOrSplash =>
         _activeModLoading || IsModLoaderLoading() || Main.showSplash;
@@ -147,6 +150,9 @@ internal static class ModLoadFastPathPatch
             _activeModContentLoadToken = default;
             _pendingJitTask = null;
             _pendingJitCts = null;
+            _deferredJitTask = null;
+            _deferredJitCts = null;
+            _pendingDeferredMethods = null;
 
             ResolveMembers();
 
@@ -203,6 +209,7 @@ internal static class ModLoadFastPathPatch
         }
 
         CancelAndDrainPendingJit();
+        CancelAndDrainDeferredJit();
         SetupContentFastPathPatch.ClearGlobalCaches();
 
         foreach (IDisposable hook in toDispose)
@@ -236,6 +243,7 @@ internal static class ModLoadFastPathPatch
 
     private static bool OnModLoaderUnload(ModLoaderUnloadOrig orig)
     {
+        CancelAndDrainDeferredJit();
         try
         {
             return orig();
@@ -283,6 +291,7 @@ internal static class ModLoadFastPathPatch
 
     private static void OnModLoaderLoad(ModLoaderLoadOrig orig, CancellationToken token)
     {
+        CancelAndDrainDeferredJit();
         int seq = Interlocked.Increment(ref _modLoadSequence);
         _loadStageIndex = 0;
         SetupContentFastPathPatch.ResetSessionMetrics();
@@ -295,9 +304,11 @@ internal static class ModLoadFastPathPatch
         bool raisedPool = targetMinWorker > prevMinWorker && ThreadPool.SetMinThreads(targetMinWorker, prevMinIo);
         bool pinnedLoader = TryPinLoaderThread(out ulong savedAffinityMask);
 
+        bool loadSucceeded = false;
         try
         {
             orig(token);
+            loadSucceeded = true;
         }
         finally
         {
@@ -319,6 +330,12 @@ internal static class ModLoadFastPathPatch
                 $"[MobilePerfLoad] ModLoader.Load #{seq} finished in {modLoadMs} ms " +
                 $"(mods={modCount}, splash={_splashCompletedMs} ms, startupTotal={totalFromSessionMs} ms).");
             FlushPerfLog();
+
+            MethodBase[]? deferred = Interlocked.Exchange(ref _pendingDeferredMethods, null);
+            if (loadSucceeded && deferred is { Length: > 0 })
+            {
+                StartDeferredJitTrickle(deferred);
+            }
         }
     }
 
@@ -505,12 +522,13 @@ internal static class ModLoadFastPathPatch
         }
 
         int workers = ComputeJitWorkerCount(1024, overlapped: true);
-        var methodBags = new List<MethodBase>[modWork.Count];
+        var hotBags = new List<MethodBase>[modWork.Count];
+        var coldBags = new List<MethodBase>[modWork.Count];
         if (modWork.Count == 1 || workers <= 1)
         {
             for (int i = 0; i < modWork.Count; i++)
             {
-                methodBags[i] = CollectMethodsForAssemblies(modWork[i].Assemblies, modWork[i].Filter, token);
+                (hotBags[i], coldBags[i]) = CollectSplitMethodsForAssemblies(modWork[i].Assemblies, modWork[i].Filter, token);
             }
         }
         else
@@ -521,34 +539,122 @@ internal static class ModLoadFastPathPatch
                 CancellationToken = token,
             }, idx =>
             {
-                methodBags[idx] = CollectMethodsForAssemblies(modWork[idx].Assemblies, modWork[idx].Filter, token);
+                (hotBags[idx], coldBags[idx]) = CollectSplitMethodsForAssemblies(modWork[idx].Assemblies, modWork[idx].Filter, token);
             });
         }
 
-        int totalCount = 0;
-        for (int i = 0; i < methodBags.Length; i++)
-        {
-            totalCount += methodBags[i].Count;
-        }
-
-        MethodBase[] allMethods = new MethodBase[totalCount];
-        int offset = 0;
-        for (int i = 0; i < methodBags.Length; i++)
-        {
-            List<MethodBase> bag = methodBags[i];
-            bag.CopyTo(allMethods, offset);
-            offset += bag.Count;
-        }
+        MethodBase[] hotMethods = FlattenBags(hotBags);
+        MethodBase[] coldMethods = FlattenBags(coldBags);
+        _pendingDeferredMethods = coldMethods.Length > 0 ? coldMethods : null;
 
         long discoverMs = ElapsedMs(totalStart);
-        int actualWorkers = ComputeJitWorkerCount(allMethods.Length, overlapped: true);
-        await ExecuteWorkStealingJitAsync(allMethods, actualWorkers, lowerPriority: true, token).ConfigureAwait(false);
+        int actualWorkers = ComputeJitWorkerCount(hotMethods.Length, overlapped: true);
+        if (hotMethods.Length > 0)
+        {
+            await ExecuteWorkStealingJitAsync(hotMethods, actualWorkers, lowerPriority: true, token).ConfigureAwait(false);
+        }
 
         long totalMs = ElapsedMs(totalStart);
         LogTmlInfo($"JITModsAsync completed in {totalMs}ms");
         RecordPerfLine(
-            $"[MobilePerfLoad] JITModsAsync: {allMethods.Length} methods across {modWork.Count} mods in {totalMs} ms " +
-            $"(discover={discoverMs} ms, jit={totalMs - discoverMs} ms, workers={actualWorkers}, t={ElapsedMs(_sessionStartTimestamp)} ms).");
+            $"[MobilePerfLoad] JITModsAsync: {hotMethods.Length} hot methods across {modWork.Count} mods in {totalMs} ms " +
+            $"(deferred={coldMethods.Length}, discover={discoverMs} ms, jit={totalMs - discoverMs} ms, workers={actualWorkers}, t={ElapsedMs(_sessionStartTimestamp)} ms).");
+    }
+
+    private static MethodBase[] FlattenBags(List<MethodBase>[] bags)
+    {
+        int totalCount = 0;
+        for (int i = 0; i < bags.Length; i++)
+        {
+            totalCount += bags[i].Count;
+        }
+
+        if (totalCount == 0)
+        {
+            return Array.Empty<MethodBase>();
+        }
+
+        MethodBase[] all = new MethodBase[totalCount];
+        int offset = 0;
+        for (int i = 0; i < bags.Length; i++)
+        {
+            List<MethodBase> bag = bags[i];
+            bag.CopyTo(all, offset);
+            offset += bag.Count;
+        }
+
+        return all;
+    }
+
+    private static void StartDeferredJitTrickle(MethodBase[] methods)
+    {
+        CancelAndDrainDeferredJit();
+        var cts = new CancellationTokenSource();
+        CancellationToken ct = cts.Token;
+        _deferredJitCts = cts;
+        _deferredJitTask = Task.Factory.StartNew(() =>
+        {
+            Thread current = Thread.CurrentThread;
+            ThreadPriority prev = current.Priority;
+            try { current.Priority = ThreadPriority.Lowest; } catch { }
+            long startTs = Stopwatch.GetTimestamp();
+            int done = 0;
+            try
+            {
+                for (int i = 0; i < methods.Length; i++)
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    // Pause completely outside the main menu so world gameplay has zero background JIT interference.
+                    while (!Main.gameMenu || IsModLoaderLoading())
+                    {
+                        if (ct.IsCancellationRequested)
+                        {
+                            return;
+                        }
+
+                        Thread.Sleep(400);
+                    }
+
+                    try
+                    {
+                        ForceJitMethodFast(methods[i]);
+                    }
+                    catch
+                    {
+                        // Cold-path trickle must never crash the menu.
+                    }
+
+                    done++;
+                    if ((done & 7) == 0)
+                    {
+                        Thread.Yield();
+                    }
+                }
+
+                RecordPerfLine($"[MobilePerfLoad] Deferred menu JIT completed: {done}/{methods.Length} cold methods in {ElapsedMs(startTs)} ms.");
+            }
+            finally
+            {
+                try { current.Priority = prev; } catch { }
+            }
+        }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+    }
+
+    private static void CancelAndDrainDeferredJit()
+    {
+        _pendingDeferredMethods = null;
+        CancellationTokenSource? cts = Interlocked.Exchange(ref _deferredJitCts, null);
+        Task? task = Interlocked.Exchange(ref _deferredJitTask, null);
+        try { cts?.Cancel(); } catch { }
+        if (task != null)
+        {
+            try { task.Wait(1500); } catch { }
+        }
+        try { cts?.Dispose(); } catch { }
     }
 
     private static async Task JitAssembliesWorkStealingAsync(
@@ -566,6 +672,33 @@ internal static class ModLoadFastPathPatch
         MethodBase[] methodArray = methods.ToArray();
         int workers = ComputeJitWorkerCount(methodArray.Length, overlapped: false);
         await ExecuteWorkStealingJitAsync(methodArray, workers, lowerPriority: false, token).ConfigureAwait(false);
+    }
+
+    private static (List<MethodBase> Hot, List<MethodBase> Cold) CollectSplitMethodsForAssemblies(
+        Assembly[] assemblies,
+        PreJITFilter filter,
+        CancellationToken token)
+    {
+        var hot = new List<MethodBase>(128);
+        var cold = new List<MethodBase>(256);
+        for (int a = 0; a < assemblies.Length; a++)
+        {
+            token.ThrowIfCancellationRequested();
+            Type[] types = AssemblyManager.GetLoadableTypes(assemblies[a]);
+            for (int t = 0; t < types.Length; t++)
+            {
+                Type type = types[t];
+                if (type.ContainsGenericParameters || !ShouldJitRecursive(type, filter))
+                {
+                    continue;
+                }
+
+                List<MethodBase> target = IsHotGameplayType(type) ? hot : cold;
+                AddTypeMethods(type, filter, target);
+            }
+        }
+
+        return (hot, cold);
     }
 
     private static List<MethodBase> CollectMethodsForAssemblies(
@@ -586,50 +719,110 @@ internal static class ModLoadFastPathPatch
                     continue;
                 }
 
-                MethodInfo[] methods = type.GetMethods(DeclaredMemberFlags);
-                for (int i = 0; i < methods.Length; i++)
-                {
-                    MethodInfo m = methods[i];
-                    if (!m.IsSpecialName && !m.IsAbstract && !m.ContainsGenericParameters && filter.ShouldJIT(m))
-                    {
-                        result.Add(m);
-                    }
-                }
-
-                ConstructorInfo[] ctors = type.GetConstructors(DeclaredMemberFlags);
-                for (int i = 0; i < ctors.Length; i++)
-                {
-                    ConstructorInfo c = ctors[i];
-                    if (!c.IsAbstract && !c.ContainsGenericParameters && filter.ShouldJIT(c))
-                    {
-                        result.Add(c);
-                    }
-                }
-
-                PropertyInfo[] props = type.GetProperties(DeclaredMemberFlags);
-                for (int i = 0; i < props.Length; i++)
-                {
-                    PropertyInfo p = props[i];
-                    if (!filter.ShouldJIT(p))
-                    {
-                        continue;
-                    }
-
-                    MethodInfo[] accessors = p.GetAccessors(nonPublic: true);
-                    for (int j = 0; j < accessors.Length; j++)
-                    {
-                        MethodInfo acc = accessors[j];
-                        if (!acc.IsAbstract && !acc.ContainsGenericParameters && filter.ShouldJIT(acc))
-                        {
-                            result.Add(acc);
-                        }
-                    }
-                }
+                AddTypeMethods(type, filter, result);
             }
         }
 
         return result;
     }
+
+    private static void AddTypeMethods(Type type, PreJITFilter filter, List<MethodBase> result)
+    {
+        MethodInfo[] methods = type.GetMethods(DeclaredMemberFlags);
+        for (int i = 0; i < methods.Length; i++)
+        {
+            MethodInfo m = methods[i];
+            if (!m.IsSpecialName && !m.IsAbstract && !m.ContainsGenericParameters && filter.ShouldJIT(m))
+            {
+                result.Add(m);
+            }
+        }
+
+        ConstructorInfo[] ctors = type.GetConstructors(DeclaredMemberFlags);
+        for (int i = 0; i < ctors.Length; i++)
+        {
+            ConstructorInfo c = ctors[i];
+            if (!c.IsAbstract && !c.ContainsGenericParameters && filter.ShouldJIT(c))
+            {
+                result.Add(c);
+            }
+        }
+
+        PropertyInfo[] props = type.GetProperties(DeclaredMemberFlags);
+        for (int i = 0; i < props.Length; i++)
+        {
+            PropertyInfo p = props[i];
+            if (!filter.ShouldJIT(p))
+            {
+                continue;
+            }
+
+            MethodInfo[] accessors = p.GetAccessors(nonPublic: true);
+            for (int j = 0; j < accessors.Length; j++)
+            {
+                MethodInfo acc = accessors[j];
+                if (!acc.IsAbstract && !acc.ContainsGenericParameters && filter.ShouldJIT(acc))
+                {
+                    result.Add(acc);
+                }
+            }
+        }
+    }
+
+    private static bool IsHotGameplayType(Type type)
+    {
+        // Walk enclosing types so compiler-generated closures/state machines inside bosses,
+        // projectiles, players, or renderers stay in the upfront hot pre-JIT set.
+        for (Type? cur = type; cur != null; cur = cur.DeclaringType)
+        {
+            if (typeof(ModNPC).IsAssignableFrom(cur) ||
+                typeof(ModProjectile).IsAssignableFrom(cur) ||
+                typeof(ModPlayer).IsAssignableFrom(cur) ||
+                typeof(ModSystem).IsAssignableFrom(cur) ||
+                typeof(ModDust).IsAssignableFrom(cur) ||
+                typeof(ModGore).IsAssignableFrom(cur) ||
+                typeof(ModBuff).IsAssignableFrom(cur) ||
+                typeof(ModMount).IsAssignableFrom(cur) ||
+                typeof(ModBossBar).IsAssignableFrom(cur) ||
+                typeof(ModSceneEffect).IsAssignableFrom(cur) ||
+                typeof(PlayerDrawLayer).IsAssignableFrom(cur) ||
+                typeof(GlobalNPC).IsAssignableFrom(cur) ||
+                typeof(GlobalProjectile).IsAssignableFrom(cur) ||
+                typeof(GlobalItem).IsAssignableFrom(cur) ||
+                typeof(GlobalTile).IsAssignableFrom(cur) ||
+                typeof(GlobalWall).IsAssignableFrom(cur) ||
+                typeof(GlobalBuff).IsAssignableFrom(cur) ||
+                typeof(GlobalBossBar).IsAssignableFrom(cur))
+            {
+                return true;
+            }
+
+            string? ns = cur.Namespace;
+            if (!string.IsNullOrEmpty(ns) && ContainsHotKeyword(ns))
+            {
+                return true;
+            }
+
+            string name = cur.Name;
+            if (!string.IsNullOrEmpty(name) && ContainsHotKeyword(name))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ContainsHotKeyword(string text) =>
+        text.Contains("Graphics", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("Particle", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("Shader", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("Primitive", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("Metaball", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("Render", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("Trail", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("Sky", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("Boss", StringComparison.OrdinalIgnoreCase);
 
     private static bool ShouldJitRecursive(Type type, PreJITFilter filter)
     {
@@ -648,10 +841,10 @@ internal static class ModLoadFastPathPatch
             return 1;
         }
 
-        // Leave 3 cores free for Main Thread + Loader Thread + OS while finishing Tier-0
-        // pre-JIT well before ModContent.Load completes.
+        // Leave 4 cores free for Main Thread + Loader Thread + OS so Phase Load runs at
+        // full unthrottled clocks while hot gameplay methods finish pre-JIT in parallel.
         int cpuWorkers = overlapped
-            ? Math.Clamp(Environment.ProcessorCount - 3, 2, MaxOverlappedJitWorkers)
+            ? Math.Clamp(Environment.ProcessorCount - 4, 2, MaxOverlappedJitWorkers)
             : Math.Clamp(Environment.ProcessorCount - 1, 1, 8);
         int byWork = (methodCount + JitChunkSize - 1) / JitChunkSize;
         return Math.Max(1, Math.Min(cpuWorkers, byWork));
