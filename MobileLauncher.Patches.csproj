@@ -8,7 +8,10 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Remove="Mods/*/Gameplay/**/*.cs;Sdk/**/*.cs;Examples/**/*.cs" />
+    <Compile Remove="Mods/*/Gameplay/**/*.cs;Sdk/**/*.cs;Examples/**/*.cs;Tests/**/*.cs" />
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
+      <_Parameter1>MobileLauncher.Patches.Tests</_Parameter1>
+    </AssemblyAttribute>
     <ProjectReference Include="Sdk/Pocket.Patches.Abstractions.csproj" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.12.0" PrivateAssets="all" ExcludeAssets="runtime;analyzers" />
     <EmbeddedResource Include="Mods/*/manifest.json" />

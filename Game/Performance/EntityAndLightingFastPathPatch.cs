@@ -56,14 +56,8 @@ internal static class EntityAndLightingFastPathPatch
     private delegate void AddLightOrig(LightingEngine self, int x, int y, Vector3 color);
     private delegate void AddLightHook(AddLightOrig orig, LightingEngine self, int x, int y, Vector3 color);
 
-    // ---- #24 DrawDust reusable shader bucket & Dust.NewDust O(1) free-slot hint ----
-    private static int[] _shadedDustIndices = new int[256];
-    private static ArmorShaderData[] _shadedDustShaders = new ArmorShaderData[256];
-    private static bool _dustVisualCullEnabled;
+    // ---- Dust.NewDust O(1) free-slot hint ----
     private static int _firstFreeDustHint;
-
-    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "Draw")]
-    private static extern void CallModDustDraw(ModDust modDust, Dust dust, Color alpha, float scale);
 
     // ---- #30 LiquidRenderer wave mask generation gate ----
     private sealed class WaveGenBox
@@ -90,12 +84,9 @@ internal static class EntityAndLightingFastPathPatch
 
         var created = new List<IDisposable>();
         ResetState();
-        _dustVisualCullEnabled = config.OffscreenVisualDrawCulling;
 
         var order = new DetourConfig("app.com.tmlpocket.perf.entitylight", priority: 900);
 
-        bool deferDustToReplay = config.ReplayEntityDraws && !PerfPatchManager.HasStandalonePerformanceFixesMod();
-        bool dustOk = !deferDustToReplay && TryInstallDrawDust(created, order);
         bool dustHintOk = TryInstallDustSlotHint(created, order);
         bool waveOk = TryInstallWaveMaskGate(created, order);
         bool itemsOk = TryInstallDrawItemsCull(created, order);
@@ -106,7 +97,7 @@ internal static class EntityAndLightingFastPathPatch
         {
             created.Insert(0, new StateResetDisposable());
             Console.WriteLine(
-                $"[MobilePerfEntityLight] Active: dustBucket={(dustOk ? "on" : "off")}, " +
+                $"[MobilePerfEntityLight] Active: " +
                 $"dustSlotHint={(dustHintOk ? "on" : "off")}, " +
                 $"waveMaskGate={(waveOk ? "on" : "off")}, " +
                 $"itemCull={(itemsOk ? "on" : "off")}, " +
@@ -115,179 +106,6 @@ internal static class EntityAndLightingFastPathPatch
         }
 
         return created;
-    }
-
-    // =========================================================================
-    // #24: Main.DrawDust shader bucketing & hoisted Lighting.GetColor
-    // =========================================================================
-
-    private static bool TryInstallDrawDust(List<IDisposable> created, DetourConfig order)
-    {
-        try
-        {
-            MethodInfo? drawDust = typeof(Main).GetMethod("DrawDust", AnyFlags, null, Type.EmptyTypes, null);
-            MethodInfo? modDustDraw = typeof(ModDust).GetMethod(
-                "Draw", AnyFlags, null, new[] { typeof(Dust), typeof(Color), typeof(float) }, null);
-            MethodInfo? fastDraw = typeof(EntityAndLightingFastPathPatch).GetMethod(
-                nameof(TryFastDrawDust), AnyFlags, null, new[] { typeof(Main) }, null);
-            if (drawDust is null || modDustDraw is null || fastDraw is null)
-            {
-                return false;
-            }
-
-            // EndOfChain ILHook so mod On_Main.DrawDust detours (e.g. Luminance ParticleManager) execute around us.
-            GuardedHookResult res = IlConflictGuard.TryInstallFastPathILHook(
-                "EntityLight.DrawDustFast", drawDust, fastDraw, config: order);
-            if (res.Hook is null)
-            {
-                return false;
-            }
-
-            created.Add(res.Hook);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[MobilePerfEntityLight] dustBucket skipped: {ex.Message}");
-            return false;
-        }
-    }
-
-    private static bool TryFastDrawDust(Main self)
-    {
-        Vector2 screenPosition = Main.screenPosition;
-        int minX = (int)screenPosition.X - 1000;
-        int minY = (int)screenPosition.Y - 1050;
-        int maxX = (int)screenPosition.X + Main.screenWidth + 1000;
-        int maxY = (int)screenPosition.Y + Main.screenHeight + 1050;
-        // Union with zoomed-out camera bounds so boss zoom-out (Calamity/Infernum/WotG) never deletes visible dust.
-        if (Main.Camera is not null && Main.GameViewMatrix is not null)
-        {
-            Vector2 scaledPos = Main.Camera.ScaledPosition;
-            Vector2 scaledSize = Main.Camera.ScaledSize;
-            int scaledMinX = (int)scaledPos.X - 1000;
-            int scaledMinY = (int)scaledPos.Y - 1050;
-            int scaledMaxX = (int)(scaledPos.X + scaledSize.X) + 1000;
-            int scaledMaxY = (int)(scaledPos.Y + scaledSize.Y) + 1050;
-            if (scaledMinX < minX) minX = scaledMinX;
-            if (scaledMinY < minY) minY = scaledMinY;
-            if (scaledMaxX > maxX) maxX = scaledMaxX;
-            if (scaledMaxY > maxY) maxY = scaledMaxY;
-        }
-
-        SpriteBatch sb = Main.spriteBatch;
-        Texture2D dustTex = TextureAssets.Dust.Value;
-        Dust[] dusts = Main.dust;
-        int limit = Math.Min(Main.maxDustToDraw, dusts.Length);
-        bool visualCull = _dustVisualCullEnabled;
-        int shadedCount = 0;
-
-        sb.Begin(
-            SpriteSortMode.Deferred,
-            BlendState.AlphaBlend,
-            SamplerState.PointClamp,
-            DepthStencilState.None,
-            RasterizerState.CullNone,
-            null,
-            Main.Transform);
-
-        for (int i = 0; i < limit; i++)
-        {
-            Dust dust = dusts[i];
-            if (!dust.active)
-            {
-                continue;
-            }
-
-            int dx = (int)dust.position.X;
-            int dy = (int)dust.position.Y;
-            if (dx + 4 <= minX || dx >= maxX || dy + 4 <= minY || dy >= maxY)
-            {
-                dust.active = false;
-                if (i < _firstFreeDustHint)
-                {
-                    _firstFreeDustHint = i;
-                }
-                continue;
-            }
-
-            if (visualCull && !ParallelAndLockPatch.ShouldDrawDust(dust))
-            {
-                continue;
-            }
-
-            ArmorShaderData? shader = dust.shader;
-            if (shader is not null)
-            {
-                if (shadedCount >= _shadedDustIndices.Length)
-                {
-                    int nextCap = _shadedDustIndices.Length * 2;
-                    Array.Resize(ref _shadedDustIndices, nextCap);
-                    Array.Resize(ref _shadedDustShaders, nextCap);
-                }
-
-                _shadedDustIndices[shadedCount] = i;
-                _shadedDustShaders[shadedCount] = shader;
-                shadedCount++;
-                continue;
-            }
-
-            DrawSingleDust(sb, dustTex, dust, screenPosition);
-        }
-
-        sb.End();
-
-        if (shadedCount > 0)
-        {
-            // Group shaded dusts by ArmorShaderData reference so each unique shader uses one Immediate batch.
-            for (int i = 0; i < shadedCount; i++)
-            {
-                ArmorShaderData? shader = _shadedDustShaders[i];
-                if (shader is null)
-                {
-                    continue;
-                }
-
-                sb.Begin(
-                    SpriteSortMode.Immediate,
-                    BlendState.AlphaBlend,
-                    SamplerState.PointClamp,
-                    DepthStencilState.None,
-                    RasterizerState.CullNone,
-                    null,
-                    Main.Transform);
-                shader.Apply(null);
-
-                bool needReapply = false;
-                for (int j = i; j < shadedCount; j++)
-                {
-                    if (!ReferenceEquals(_shadedDustShaders[j], shader))
-                    {
-                        continue;
-                    }
-
-                    _shadedDustShaders[j] = null!;
-                    Dust d = dusts[_shadedDustIndices[j]];
-                    if (needReapply)
-                    {
-                        shader.Apply(null);
-                        needReapply = false;
-                    }
-
-                    DrawSingleDust(sb, dustTex, d, screenPosition);
-                    if (d.type >= Terraria.ID.DustID.Count)
-                    {
-                        needReapply = true;
-                    }
-                }
-
-                sb.End();
-            }
-        }
-
-        Main.pixelShader.CurrentTechnique.Passes[0].Apply();
-        TimeLogger.DetailedDrawTime(25);
-        return true;
     }
 
     // =========================================================================
@@ -485,92 +303,6 @@ internal static class EntityAndLightingFastPathPatch
 
         index = -1;
         return false;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void DrawSingleDust(SpriteBatch sb, Texture2D dustTex, Dust dust, Vector2 screenPosition)
-    {
-        float scale = dust.GetVisualScale();
-        int type = dust.type;
-
-        // Hoist Lighting.GetColor once per dust instead of repeating up to 11x inside trail loops.
-        Color baseLight = Lighting.GetColor((int)((double)dust.position.X + 4.0) / 16, (int)((double)dust.position.Y + 4.0) / 16);
-
-        if ((type >= 130 && type <= 134) ||
-            type == 278 ||
-            (type >= 219 && type <= 223 && dust.fadeIn == 0f) ||
-            ((type == 226 || type == 272) && dust.fadeIn == 0f))
-        {
-            float count = (Math.Abs(dust.velocity.X) + Math.Abs(dust.velocity.Y)) * 3f;
-            if (count > 10f) count = 10f;
-            Color trailColor = dust.GetAlpha(baseLight);
-            Vector2 origin4 = new Vector2(4f, 4f);
-            Vector2 basePos = dust.position - screenPosition;
-            Vector2 vel = dust.velocity;
-            for (int t = 0; (float)t < count; t++)
-            {
-                float trailScale = dust.scale * (1f - t * 0.1f);
-                sb.Draw(dustTex, basePos - vel * t, dust.frame, trailColor, dust.rotation, origin4, trailScale, SpriteEffects.None, 0f);
-            }
-        }
-        else if (type == 264 && dust.fadeIn == 0f)
-        {
-            float count = (Math.Abs(dust.velocity.X) + Math.Abs(dust.velocity.Y)) * 10f;
-            if (count > 10f) count = 10f;
-            Color alphaColor = dust.GetAlpha(baseLight) * 0.3f;
-            Color tintedColor = dust.GetColor(alphaColor);
-            Vector2 origin5 = new Vector2(5f, 5f);
-            Vector2 basePos = dust.position - screenPosition;
-            Vector2 vel = dust.velocity;
-            for (int t = 0; (float)t < count; t++)
-            {
-                Vector2 pos = basePos - vel * t;
-                float trailScale = dust.scale * (1f - t * 0.1f);
-                sb.Draw(dustTex, pos, dust.frame, alphaColor, dust.rotation, origin5, trailScale, SpriteEffects.None, 0f);
-                sb.Draw(dustTex, pos, dust.frame, tintedColor, dust.rotation, origin5, trailScale, SpriteEffects.None, 0f);
-            }
-        }
-
-        Color newColor = (type == 6 || type == 15 || (type >= 59 && type <= 64)) ? Color.White : baseLight;
-        newColor = dust.GetAlpha(newColor);
-        if (type == 213)
-        {
-            scale = 1f;
-        }
-
-        ModDust? modDust = DustLoader.GetDust(type);
-        if (modDust is not null)
-        {
-            if (modDust.PreDraw(dust))
-            {
-                CallModDustDraw(modDust, dust, newColor, scale);
-            }
-
-            if (newColor == Color.Black)
-            {
-                dust.active = false;
-            }
-
-            return;
-        }
-
-        Vector2 drawPos = dust.position - screenPosition;
-        float visualRot = dust.GetVisualRotation();
-        Vector2 origin = new Vector2(4f, 4f);
-        sb.Draw(dustTex, drawPos, dust.frame, newColor, visualRot, origin, scale, SpriteEffects.None, 0f);
-        if (dust.color.PackedValue != 0)
-        {
-            Color overlay = dust.GetColor(newColor);
-            if (overlay.PackedValue != 0)
-            {
-                sb.Draw(dustTex, drawPos, dust.frame, overlay, visualRot, origin, scale, SpriteEffects.None, 0f);
-            }
-        }
-
-        if (newColor == Color.Black)
-        {
-            dust.active = false;
-        }
     }
 
     // =========================================================================
@@ -926,9 +658,7 @@ internal static class EntityAndLightingFastPathPatch
     private static void ResetState()
     {
         _waveMaskGeneration = 0;
-        _dustVisualCullEnabled = false;
         _firstFreeDustHint = 0;
-        Array.Clear(_shadedDustShaders, 0, _shadedDustShaders.Length);
     }
 
     private sealed class StateResetDisposable : IDisposable
