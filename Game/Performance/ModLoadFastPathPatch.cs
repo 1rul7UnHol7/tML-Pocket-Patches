@@ -46,7 +46,7 @@ internal static class ModLoadFastPathPatch
         BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
     private const int JitChunkSize = 16;
-    private const int MaxOverlappedJitWorkers = 4;
+    private const int MaxOverlappedJitWorkers = 3;
     private const long LoadingTransferBudgetMs = 28;
     private const long SplashLoadProcessBudgetMs = 120;
     private const int QuickSplashDoneCounter = 200;
@@ -771,8 +771,10 @@ internal static class ModLoadFastPathPatch
 
     private static bool IsHotGameplayType(Type type)
     {
-        // Walk enclosing types so compiler-generated closures/state machines inside bosses,
-        // projectiles, players, or renderers stay in the upfront hot pre-JIT set.
+        // Pass 1: classify by concrete tML/Terraria base type across the enclosing chain so
+        // nested closures inherit their owner's hot/cold status without false keyword matches
+        // on ModItem/ModTile/ModWall/ModConfig/UIElement types (and nested projectiles inside
+        // a ModItem still match hot first).
         for (Type? cur = type; cur != null; cur = cur.DeclaringType)
         {
             if (typeof(ModNPC).IsAssignableFrom(cur) ||
@@ -786,6 +788,7 @@ internal static class ModLoadFastPathPatch
                 typeof(ModBossBar).IsAssignableFrom(cur) ||
                 typeof(ModSceneEffect).IsAssignableFrom(cur) ||
                 typeof(PlayerDrawLayer).IsAssignableFrom(cur) ||
+                typeof(Terraria.Graphics.Effects.CustomSky).IsAssignableFrom(cur) ||
                 typeof(GlobalNPC).IsAssignableFrom(cur) ||
                 typeof(GlobalProjectile).IsAssignableFrom(cur) ||
                 typeof(GlobalItem).IsAssignableFrom(cur) ||
@@ -797,32 +800,49 @@ internal static class ModLoadFastPathPatch
                 return true;
             }
 
-            string? ns = cur.Namespace;
-            if (!string.IsNullOrEmpty(ns) && ContainsHotKeyword(ns))
+            if (typeof(ModItem).IsAssignableFrom(cur) ||
+                typeof(ModTile).IsAssignableFrom(cur) ||
+                typeof(ModWall).IsAssignableFrom(cur) ||
+                typeof(Terraria.ModLoader.Config.ModConfig).IsAssignableFrom(cur) ||
+                typeof(Terraria.UI.UIElement).IsAssignableFrom(cur))
             {
-                return true;
+                return false;
             }
+        }
 
+        // Pass 2: match custom rendering/particle/shader/sky helper types by type name or
+        // sub-namespace (skipping the root mod namespace segment, e.g. "NoxusBoss.*").
+        for (Type? cur = type; cur != null; cur = cur.DeclaringType)
+        {
             string name = cur.Name;
             if (!string.IsNullOrEmpty(name) && ContainsHotKeyword(name))
             {
                 return true;
+            }
+
+            string? ns = cur.Namespace;
+            if (!string.IsNullOrEmpty(ns))
+            {
+                int dot = ns.IndexOf('.');
+                if (dot >= 0 && dot + 1 < ns.Length && ContainsHotKeyword(ns.AsSpan(dot + 1)))
+                {
+                    return true;
+                }
             }
         }
 
         return false;
     }
 
-    private static bool ContainsHotKeyword(string text) =>
-        text.Contains("Graphics", StringComparison.OrdinalIgnoreCase) ||
-        text.Contains("Particle", StringComparison.OrdinalIgnoreCase) ||
-        text.Contains("Shader", StringComparison.OrdinalIgnoreCase) ||
-        text.Contains("Primitive", StringComparison.OrdinalIgnoreCase) ||
-        text.Contains("Metaball", StringComparison.OrdinalIgnoreCase) ||
-        text.Contains("Render", StringComparison.OrdinalIgnoreCase) ||
-        text.Contains("Trail", StringComparison.OrdinalIgnoreCase) ||
-        text.Contains("Sky", StringComparison.OrdinalIgnoreCase) ||
-        text.Contains("Boss", StringComparison.OrdinalIgnoreCase);
+    private static bool ContainsHotKeyword(ReadOnlySpan<char> text) =>
+        text.Contains("Graphics".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("Particle".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("Shader".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("Primitive".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("Metaball".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("Render".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("Trail".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("Sky".AsSpan(), StringComparison.OrdinalIgnoreCase);
 
     private static bool ShouldJitRecursive(Type type, PreJITFilter filter)
     {
@@ -841,10 +861,10 @@ internal static class ModLoadFastPathPatch
             return 1;
         }
 
-        // Leave 4 cores free for Main Thread + Loader Thread + OS so Phase Load runs at
-        // full unthrottled clocks while hot gameplay methods finish pre-JIT in parallel.
+        // Keep 5 cores free on 8-core SoCs for Main Thread + Loader Thread + thermal headroom
+        // so hot gameplay pre-JIT finishes during Phase Load before SetupContent starts.
         int cpuWorkers = overlapped
-            ? Math.Clamp(Environment.ProcessorCount - 4, 2, MaxOverlappedJitWorkers)
+            ? Math.Clamp(Environment.ProcessorCount - 5, 2, MaxOverlappedJitWorkers)
             : Math.Clamp(Environment.ProcessorCount - 1, 1, 8);
         int byWork = (methodCount + JitChunkSize - 1) / JitChunkSize;
         return Math.Max(1, Math.Min(cpuWorkers, byWork));
