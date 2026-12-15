@@ -1968,6 +1968,7 @@ public static class ParallelAndLockPatch
                 // Interior coordinates inside tML's flat Tilemap storage always have valid neighbor tiles.
                 Tile tile = tilemap[i, j];
                 bool hasTile = tile.HasTile;
+                bool hasActiveTile = hasTile && !tile.IsActuated;
                 ushort tileType = hasTile ? tile.TileType : (ushort)0;
                 ushort wallType = tile.WallType;
                 byte liquidAmount = tile.LiquidAmount;
@@ -2011,7 +2012,7 @@ public static class ParallelAndLockPatch
                     {
                         applySurface(scanner, tile, i, j, ref outputColor);
                     }
-                    else if (!hasTile && wallType == 0 && liquidAmount < 200 && wall0AllowsLight)
+                    else if (!hasActiveTile && wallType == 0 && liquidAmount < 200 && wall0AllowsLight)
                     {
                         if (0f < surfAvg)
                         {
@@ -2025,7 +2026,7 @@ public static class ParallelAndLockPatch
                         float r = 0f;
                         float g = 0f;
                         float b = 0f;
-                        bool allowWater = hasTile && allowLightInWater is not null &&
+                        bool allowWater = hasActiveTile && allowLightInWater is not null &&
                             (uint)tileType < (uint)allowLightInWater.Length && allowLightInWater[tileType];
                         if (allowWater)
                         {
@@ -2042,7 +2043,7 @@ public static class ParallelAndLockPatch
                         else
                         {
                             bool blocked = false;
-                            if (hasTile && (uint)tileType < (uint)tileNoSunLight.Length && tileNoSunLight[tileType])
+                            if (hasActiveTile && (uint)tileType < (uint)tileNoSunLight.Length && tileNoSunLight[tileType])
                             {
                                 if (tile.Slope != SlopeType.Solid || tile.IsHalfBlock || (tile.IsTileInvisible && !drawInvisibleWalls))
                                 {
@@ -2082,7 +2083,7 @@ public static class ParallelAndLockPatch
                             }
                         }
 
-                        if ((!hasTile || tile.IsHalfBlock || (uint)tileType >= (uint)tileNoSunLight.Length || !tileNoSunLight[tileType]) &&
+                        if ((!hasActiveTile || tile.IsHalfBlock || (uint)tileType >= (uint)tileNoSunLight.Length || !tileNoSunLight[tileType]) &&
                             ((wallType >= 88 && wallType <= 93) || wallType == 241) &&
                             liquidAmount < byte.MaxValue)
                         {
@@ -2116,7 +2117,7 @@ public static class ParallelAndLockPatch
                     {
                         applyHell(scanner, tile, i, j, ref outputColor);
                     }
-                    else if (!hasTile && wallType == 0 && liquidAmount < 200 && wall0AllowsLight)
+                    else if (!hasActiveTile && wallType == 0 && liquidAmount < 200 && wall0AllowsLight)
                     {
                         if (0f < hellR)
                         {
@@ -2131,7 +2132,7 @@ public static class ParallelAndLockPatch
                         float g = 0f;
                         float b = 0f;
                         bool blocked = false;
-                        if (hasTile && (uint)tileType < (uint)tileNoSunLight.Length && tileNoSunLight[tileType])
+                        if (hasActiveTile && (uint)tileType < (uint)tileNoSunLight.Length && tileNoSunLight[tileType])
                         {
                             if (tile.Slope != SlopeType.Solid || tile.IsHalfBlock)
                             {
@@ -2161,7 +2162,7 @@ public static class ParallelAndLockPatch
                             b = hellB;
                         }
 
-                        if ((!hasTile || tile.IsHalfBlock || (uint)tileType >= (uint)tileNoSunLight.Length || !tileNoSunLight[tileType]) &&
+                        if ((!hasActiveTile || tile.IsHalfBlock || (uint)tileType >= (uint)tileNoSunLight.Length || !tileNoSunLight[tileType]) &&
                             wallType >= 88 && wallType <= 93)
                         {
                             r = hellR;

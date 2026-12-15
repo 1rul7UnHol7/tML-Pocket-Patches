@@ -162,6 +162,7 @@ internal static class EntityReplayPatch
     private static long _dustFrame;
     private static long _dustDrawsAtStart;
     private static uint _dustSplit;
+    private static Vector2 _dustScreenPos;
     private static bool _dustActive;
     private static bool _dustRecording;
     private static bool _dustValid;
@@ -192,11 +193,22 @@ internal static class EntityReplayPatch
 
     private static bool ShouldRecordAndReplay => _emaFramesPerTick > 1.15f;
 
+    internal static bool IsEnabledForCurrentFrameCap(PerfConfig config)
+    {
+        if (Main.dedServ || !config.ReplayEntityDraws)
+        {
+            return false;
+        }
+
+        string? capEnv = Environment.GetEnvironmentVariable("TML_GAME_FRAME_RATE_CAP");
+        return capEnv is "0" or "120" || Terraria.ModLoader.ModLoader.HasMod("HighFPSSupport");
+    }
+
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
         var created = new List<IDisposable>();
-        if (Main.dedServ || !config.ReplayEntityDraws)
+        if (!IsEnabledForCurrentFrameCap(config))
         {
             Reset();
             return created;
@@ -946,6 +958,7 @@ internal static class EntityReplayPatch
         DustTypes.Clear();
         DustPlaces.Clear();
         _dustDrawsAtStart = _appliedDraws;
+        _dustScreenPos = Main.screenPosition;
         try
         {
             orig(self);
@@ -1040,6 +1053,16 @@ internal static class EntityReplayPatch
 
         Span<VertexPositionColorTexture> target = VerticesOf(batch);
         _dustVertices.AsSpan(0, _dustSprites * 4).CopyTo(target);
+        Vector2 screenShift = _dustScreenPos - Main.screenPosition;
+        if (screenShift != Vector2.Zero)
+        {
+            int totalVerts = _dustSprites * 4;
+            for (int v = 0; v < totalVerts; v++)
+            {
+                target[v].Position.X += screenShift.X;
+                target[v].Position.Y += screenShift.Y;
+            }
+        }
         for (int i = 0; i < DustIndices.Count; i++)
         {
             if (DustTypes[i] < 0)

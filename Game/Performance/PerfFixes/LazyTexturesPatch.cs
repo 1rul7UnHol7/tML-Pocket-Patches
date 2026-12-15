@@ -8,6 +8,7 @@ using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
@@ -71,8 +72,10 @@ internal static class LazyTexturesPatch
     };
 
     private static readonly Dictionary<Texture, Entry> StandIns = new(ReferenceEqualityComparer.Instance);
+    private static readonly ConditionalWeakTable<Texture, Texture2D> ResolvedStandIns = new();
     private static readonly Dictionary<AssetRepository, Mod> RepositoryOwner = new(ReferenceEqualityComparer.Instance);
     private static readonly object Gate = new();
+    private static int _unresolvedStandInCount;
 
     private static readonly FieldInfo? HandleField = typeof(Texture).GetField("texture", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? WidthField = typeof(Texture2D).GetField("<Width>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -82,7 +85,8 @@ internal static class LazyTexturesPatch
     private static readonly FieldInfo? DeviceField = typeof(GraphicsResource).GetField("graphicsDevice", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? DisposedField = typeof(GraphicsResource).GetField("<IsDisposed>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly MethodInfo? TextureDisposeMethod = typeof(Texture).GetMethod("Dispose", BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(bool) }, null);
-    private static readonly FieldInfo? ModifiedSamplersField = typeof(GraphicsDevice).GetField("modifiedSamplers", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly bool HasModifiedSamplersField =
+        typeof(GraphicsDevice).GetField("modifiedSamplers", BindingFlags.Instance | BindingFlags.NonPublic)?.FieldType == typeof(bool[]);
     private static readonly MethodInfo? SubmitMethod = typeof(Asset<Texture2D>).GetMethod("SubmitLoadedContent", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly MethodInfo? SetStateMethod = typeof(Asset<Texture2D>).GetMethod("set_State", AnyFlags);
     private static readonly MethodInfo? SetWaitMethod = typeof(Asset<Texture2D>).GetMethod("set_Wait", AnyFlags);
@@ -98,6 +102,9 @@ internal static class LazyTexturesPatch
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "texture")]
     private static extern ref IntPtr TextureHandleRef(Texture texture);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "modifiedSamplers")]
+    private static extern ref bool[]? ModifiedSamplersRef(GraphicsDevice gd);
 
     internal static IReadOnlyList<IDisposable> InstallPreLoad(PerfConfig config)
     {
@@ -345,18 +352,13 @@ internal static class LazyTexturesPatch
 
     private static void OnTextureDispose(TextureDisposeBoolOrig orig, Texture self, bool disposing)
     {
+        // Only our deferred stand-ins share _sentinelHandle; never let Dispose free it.
         if (self is not null &&
             _sentinelHandle != IntPtr.Zero &&
             !ReferenceEquals(self, _sentinelTexture) &&
             TextureHandleRef(self) == _sentinelHandle)
         {
-            lock (Gate)
-            {
-                if (StandIns.ContainsKey(self))
-                {
-                    return;
-                }
-            }
+            return;
         }
 
         orig(self!, disposing);
@@ -391,14 +393,14 @@ internal static class LazyTexturesPatch
 
     public static void PreResolveSamplers(GraphicsDevice gd)
     {
-        if (!Active || gd is null)
+        if (!Active || gd is null || Volatile.Read(ref _unresolvedStandInCount) <= 0)
         {
             return;
         }
 
         bool resolvedAny = false;
         TextureCollection textures = gd.Textures;
-        bool[]? modified = ModifiedSamplersField?.GetValue(gd) as bool[];
+        bool[]? modified = HasModifiedSamplersField ? ModifiedSamplersRef(gd) : null;
         int limit = modified is not null ? modified.Length : 16;
 
         for (int i = 0; i < limit; i++)
@@ -436,6 +438,11 @@ internal static class LazyTexturesPatch
             return texture!;
         }
 
+        if (ResolvedStandIns.TryGetValue(texture, out Texture2D? resolved) && !resolved.IsDisposed)
+        {
+            return resolved;
+        }
+
         Entry? entry;
         lock (Gate)
         {
@@ -453,6 +460,7 @@ internal static class LazyTexturesPatch
         Texture2D? current = entry.Asset.Value;
         if (current is not null && !ReferenceEquals(current, entry.StandIn) && !current.IsDisposed)
         {
+            MarkSettled(entry, current);
             return current;
         }
 
@@ -583,6 +591,7 @@ internal static class LazyTexturesPatch
         lock (Gate)
         {
             StandIns[standIn] = entry;
+            Volatile.Write(ref _unresolvedStandInCount, StandIns.Count);
         }
 
         return asset;
@@ -648,6 +657,22 @@ internal static class LazyTexturesPatch
         return t;
     }
 
+    private static void MarkSettled(Entry entry, Texture2D? resolved)
+    {
+        if (resolved is not null)
+        {
+            ResolvedStandIns.AddOrUpdate(entry.StandIn, resolved);
+        }
+
+        lock (Gate)
+        {
+            if (StandIns.Remove(entry.StandIn))
+            {
+                Volatile.Write(ref _unresolvedStandInCount, StandIns.Count);
+            }
+        }
+    }
+
     private static Texture2D? Resolve(Entry entry)
     {
         lock (entry)
@@ -655,6 +680,7 @@ internal static class LazyTexturesPatch
             Texture2D? current = entry.Asset.Value;
             if (current is not null && !ReferenceEquals(current, entry.StandIn) && !current.IsDisposed)
             {
+                MarkSettled(entry, current);
                 return current;
             }
 
@@ -680,6 +706,7 @@ internal static class LazyTexturesPatch
             Texture2D? real = entry.Asset.Value;
             if (entry.Asset.IsLoaded && real is not null && !ReferenceEquals(real, entry.StandIn) && !real.IsDisposed)
             {
+                MarkSettled(entry, real);
                 return real;
             }
         }
@@ -696,6 +723,7 @@ internal static class LazyTexturesPatch
         }
 
         entry.Failed = true;
+        MarkSettled(entry, null);
         return null;
     }
 
@@ -919,6 +947,8 @@ internal static class LazyTexturesPatch
                 }
             }
             StandIns.Clear();
+            ResolvedStandIns.Clear();
+            Volatile.Write(ref _unresolvedStandInCount, 0);
             RepositoryOwner.Clear();
         }
         _device = null;

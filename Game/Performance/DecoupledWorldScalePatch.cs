@@ -119,19 +119,26 @@ internal static class DecoupledWorldScalePatch
             percent = Math.Clamp(parsed, 25, 100);
         }
 
+        int uiPercent = 100;
+        if (int.TryParse(Environment.GetEnvironmentVariable("TML_UI_RESOLUTION_PERCENT"), out int parsedUi) &&
+            parsedUi is >= 25 and <= 100)
+        {
+            uiPercent = parsedUi;
+        }
+
         bool fixed1080 = string.Equals(Environment.GetEnvironmentVariable("TML_FIXED_2400_1080"), "1", StringComparison.Ordinal);
         _ = int.TryParse(Environment.GetEnvironmentVariable("TML_CUSTOM_RESOLUTION_WIDTH"), out int customW);
         _ = int.TryParse(Environment.GetEnvironmentVariable("TML_CUSTOM_RESOLUTION_HEIGHT"), out int customH);
         bool hasCustomRes = customW > 0 && customH > 0;
         bool hasExplicitRes = hasCustomRes || fixed1080;
 
-        // With an explicit resolution the BackBuffer stays at native size (ImportedGameCompatibility
-        // only shrinks it when decoupling is off), so the requested (W x H) becomes the absolute size
-        // of the world render target instead of a fraction of the BackBuffer.
+        // With an explicit resolution the BackBuffer stays at UI resolution (ImportedGameCompatibility
+        // only shrinks it to custom/fixed when decoupling is off), so the requested (W x H) becomes
+        // the absolute size of the world render target instead of a fraction of the BackBuffer.
         _explicitWorldW = hasCustomRes ? customW : fixed1080 ? 2400 : 0;
         _explicitWorldH = hasCustomRes ? customH : fixed1080 ? 1080 : 0;
 
-        float baseScale = ComputeBaseWorldScale(decoupledEnv, hasExplicitRes, percent);
+        float baseScale = ComputeBaseWorldScale(decoupledEnv, hasExplicitRes, percent, uiPercent);
         if (_explicitWorldW <= 0 && baseScale >= 0.995f && !drsEnv)
         {
             return 0;
@@ -141,7 +148,9 @@ internal static class DecoupledWorldScalePatch
         _activeScale = _baseScale;
         _drsEnabled = drsEnv;
         _drsMinScale = Math.Min(_baseScale, DrsMinScale);
-        _crispFilter = string.Equals(Environment.GetEnvironmentVariable("TML_WORLD_UPSCALE_FILTER"), "crisp", StringComparison.OrdinalIgnoreCase);
+        string? requestedFilter = Environment.GetEnvironmentVariable("TML_WORLD_UPSCALE_FILTER");
+        _crispFilter = string.Equals(requestedFilter, "crisp", StringComparison.OrdinalIgnoreCase);
+        bool casFallback = string.Equals(requestedFilter, "cas", StringComparison.OrdinalIgnoreCase);
         _drsStressSinceMs = 0;
         _drsCoolSinceMs = 0;
         _drsLastChangeMs = 0;
@@ -193,9 +202,10 @@ internal static class DecoupledWorldScalePatch
                 created.Clear();
             }
 
+            string filterLabel = _crispFilter ? "crisp" : casFallback ? "smooth(cas-fallback)" : "smooth";
             Console.WriteLine(
-                $"[MobilePerfWorldScale] Active: baseScale={(int)Math.Round(_baseScale * 100)}%, " +
-                $"filter={(_crispFilter ? "crisp" : "smooth")}, drs={(_drsEnabled ? "on" : "off")}.");
+                $"[MobilePerfWorldScale] Active: baseScale={(int)Math.Round(_baseScale * 100)}% (render={percent}%, ui={uiPercent}%), " +
+                $"filter={filterLabel}, drs={(_drsEnabled ? "on" : "off")}.");
             return 0;
         }
         catch (Exception ex)
@@ -232,18 +242,20 @@ internal static class DecoupledWorldScalePatch
         DisposeTargets();
     }
 
-    internal static float ComputeBaseWorldScale(bool decoupledEnv, bool hasExplicitRes, int percent)
+    internal static float ComputeBaseWorldScale(bool decoupledEnv, bool hasExplicitRes, int percent, int uiPercent = 100)
     {
         if (!decoupledEnv || hasExplicitRes)
         {
             return 1f;
         }
 
-        int clamped = Math.Clamp(percent, 25, 100);
-        // BackBuffer has a 50% floor (ImportedGameCompatibility): at >=50%, BackBuffer already matches
-        // target percent (no extra RT pass needed); below 50%, UI stays at 50% while world renders at
-        // (percent / 50)% of the 50% BackBuffer (= exact target percent of physical screen).
-        return clamped < 50 ? Math.Clamp(clamped / 50f, 0.5f, 1f) : 1f;
+        int clampedRender = Math.Clamp(percent, 25, 100);
+        int clampedUi = Math.Clamp(uiPercent, 25, 100);
+        // BackBuffer is sized to uiPercent (ImportedGameCompatibility): scale the world target by
+        // renderPercent / uiPercent so final world resolution matches renderPercent of physical display.
+        return clampedRender < clampedUi
+            ? Math.Clamp((float)clampedRender / clampedUi, MinWorldScale, 1f)
+            : 1f;
     }
 
     internal static float StepDrsScale(

@@ -26,8 +26,7 @@ namespace MobileLauncher.Patches.Performance;
 /// <list type="bullet">
 /// <item><c>#18 Main.DrawBackground / OldDrawBackground</c>: collapses 9-slice/4-slice underground
 /// background quads into single 16x16 quads (4x–9x fewer background vertices and lighting calls).</item>
-/// <item><c>#21 TileDrawing.DrawSingleTile &amp; DrawLiquidBehindTiles</c>: early-exits pitch-black
-/// plain solid terrain tiles before <c>GetTileDrawData</c>/<c>GetTileDrawTexture</c>, and switches
+/// <item><c>#21 TileDrawing.DrawLiquidBehindTiles</c>: switches
 /// <c>DrawLiquidBehindTiles</c> to column-major with dry-viewport &amp; air-tile pre-culling.</item>
 /// <item><c>#22 Main.DrawBlack</c>: column-major vertical run-length batching matching
 /// <c>Main.tile[x, y]</c> memory layout + short-circuiting <c>HasFullWater</c> on dark/dry/walled tiles.</item>
@@ -42,13 +41,6 @@ internal static class WorldRenderFastPathPatch
 {
     private const BindingFlags AnyFlags =
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
-
-    private delegate void DrawSingleTileOrig(
-        TileDrawing self, TileDrawInfo drawData, bool solidLayer, int waterStyleOverride,
-        Vector2 screenPosition, Vector2 screenOffset, int tileX, int tileY);
-    private delegate void DrawSingleTileHook(
-        DrawSingleTileOrig orig, TileDrawing self, TileDrawInfo drawData, bool solidLayer, int waterStyleOverride,
-        Vector2 screenPosition, Vector2 screenOffset, int tileX, int tileY);
 
     private delegate void DrawLiquidBehindOrig(TileDrawing self, int waterStyleOverride);
     private delegate void DrawLiquidBehindHook(DrawLiquidBehindOrig orig, TileDrawing self, int waterStyleOverride);
@@ -72,55 +64,7 @@ internal static class WorldRenderFastPathPatch
 
     private delegate Texture2D WallGetTileDrawTextureDelegate(WallDrawing self, Tile tile, int tileX, int tileY);
 
-    // ---- #21 Plain solid terrain mask (safe to early-exit when tileLight == (0,0,0)) ----
-    private static readonly int[] PlainTerrainTileIds =
-    {
-        0,   // Dirt
-        1,   // Stone
-        2,   // Grass
-        23,  // CorruptGrass
-        25,  // Ebonstone
-        40,  // ClayBlock
-        53,  // Sand
-        56,  // Obsidian
-        57,  // Ash
-        59,  // Mud
-        60,  // JungleGrass
-        70,  // MushroomGrass
-        109, // HallowedGrass
-        112, // Ebonsand
-        116, // Pearlsand
-        117, // Pearlstone
-        123, // Silt
-        147, // SnowBlock
-        161, // IceBlock
-        163, // CorruptIce
-        164, // HallowedIce
-        199, // CrimsonGrass
-        200, // FleshIce
-        203, // Crimstone
-        224, // Slush
-        225, // Hive
-        234, // Crimsand
-        367, // Marble
-        368, // Granite
-        396, // Sandstone
-        397, // HardenedSand
-        398, // CorruptHardenedSand
-        399, // CrimsonHardenedSand
-        400, // CorruptSandstone
-        401, // CrimsonSandstone
-        402, // HallowHardenedSand
-        403, // HallowSandstone
-        633, // AshGrass
-    };
-
-    private static bool[] _plainDarkSkippableMask = Array.Empty<bool>();
-    private static bool _hasGlobalEmitParticles;
-
     // ---- TileDrawing accessors ----
-    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_localPlayer")]
-    private static extern ref Player? TileDrawingLocalPlayerRef(TileDrawing self);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_specialsCount")]
     private static extern ref int[]? TileDrawingSpecialsCountRef(TileDrawing self);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_hatRackTileEntityPositions")]
@@ -155,7 +99,6 @@ internal static class WorldRenderFastPathPatch
         var order = new DetourConfig("app.com.tmlpocket.perf.worldrender", priority: 901);
 
         int bgSliceHooks = InstallBackgroundSliceCollapse(created, order);
-        bool darkTileOk = TryInstallDarkPlainTileSkip(created, order);
         bool liquidBehindOk = TryInstallDrawLiquidBehindTiles(created, order);
         string drawBlackMode = TryInstallDrawBlack(created, order);
         string drawWallsMode = TryInstallDrawWalls(created, order);
@@ -166,7 +109,6 @@ internal static class WorldRenderFastPathPatch
             created.Insert(0, new StateResetDisposable());
             Console.WriteLine(
                 $"[MobilePerfWorldRender] Active: bgSingleQuad={bgSliceHooks}/2, " +
-                $"darkTileSkip={(darkTileOk ? "on" : "off")}, " +
                 $"liquidBehindColMajor={(liquidBehindOk ? "on" : "off")}, " +
                 $"drawBlackColMajor={drawBlackMode}, " +
                 $"drawWallsFast={drawWallsMode}, " +
@@ -267,122 +209,6 @@ internal static class WorldRenderFastPathPatch
         }
 
         return patched >= 4;
-    }
-
-    // =========================================================================
-    // #21a: Early exit pitch-black plain terrain tiles in TileDrawing.DrawSingleTile
-    // =========================================================================
-
-    private static bool TryInstallDarkPlainTileSkip(List<IDisposable> created, DetourConfig order)
-    {
-        try
-        {
-            _hasGlobalEmitParticles = HasAnyGlobalEmitParticlesHook();
-
-            if (typeof(TileDrawing).GetField("_localPlayer", AnyFlags) is null)
-            {
-                return false;
-            }
-
-            MethodInfo? drawSingle = typeof(TileDrawing).GetMethod(
-                "DrawSingleTile",
-                AnyFlags,
-                null,
-                new[]
-                {
-                    typeof(TileDrawInfo), typeof(bool), typeof(int),
-                    typeof(Vector2), typeof(Vector2), typeof(int), typeof(int),
-                },
-                null);
-            if (drawSingle is null || HasExternalHooks(drawSingle))
-            {
-                return false;
-            }
-
-            BuildPlainDarkSkippableMask();
-            created.Add(new Hook(drawSingle, (DrawSingleTileHook)OnDrawSingleTile, order));
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[MobilePerfWorldRender] darkTileSkip skipped: {ex.Message}");
-            return false;
-        }
-    }
-
-    private static bool HasAnyGlobalEmitParticlesHook()
-    {
-        try
-        {
-            FieldInfo? field = typeof(TileLoader).GetField("HookEmitParticles", AnyFlags);
-            if (field?.GetValue(null) is Array arr && arr.Length > 0)
-            {
-                return true;
-            }
-        }
-        catch
-        {
-            return true;
-        }
-
-        return false;
-    }
-
-    private static void BuildPlainDarkSkippableMask()
-    {
-        int len = Math.Max(Main.tileSolid.Length, 700);
-        bool[] mask = new bool[len];
-        for (int i = 0; i < PlainTerrainTileIds.Length; i++)
-        {
-            int id = PlainTerrainTileIds[i];
-            if ((uint)id >= (uint)mask.Length)
-            {
-                continue;
-            }
-
-            if (Main.tileLighted[id] ||
-                (id < TileID.Sets.HasOutlines.Length && TileID.Sets.HasOutlines[id]) ||
-                TileDrawBatchPatch.MayHaveTileDrawHooks(id))
-            {
-                continue;
-            }
-
-            mask[id] = true;
-        }
-
-        _plainDarkSkippableMask = mask;
-    }
-
-    private static void OnDrawSingleTile(
-        DrawSingleTileOrig orig, TileDrawing self, TileDrawInfo drawData, bool solidLayer, int waterStyleOverride,
-        Vector2 screenPosition, Vector2 screenOffset, int tileX, int tileY)
-    {
-        Tile tile = Main.tile[tileX, tileY];
-        ushort type = tile.TileType;
-        bool[] mask = _plainDarkSkippableMask;
-        if ((uint)type < (uint)mask.Length && mask[type])
-        {
-            Player? player = TileDrawingLocalPlayerRef(self);
-            if (player is not null &&
-                !player.dangerSense &&
-                !player.findTreasure &&
-                !player.biomeSight &&
-                !tile.IsTileFullbright &&
-                !(tile.WallType > 0 && (tile.WallType == 318 || tile.IsWallFullbright)))
-            {
-                Color light = Lighting.GetColor(tileX, tileY);
-                if (light.R == 0 && light.G == 0 && light.B == 0)
-                {
-                    if (_hasGlobalEmitParticles && !Main.gamePaused && Main.instance.IsActive)
-                    {
-                        TileLoader.EmitParticles(tileX, tileY, tile, type, tile.TileFrameX, tile.TileFrameY, light, true);
-                    }
-                    return;
-                }
-            }
-        }
-
-        orig(self, drawData, solidLayer, waterStyleOverride, screenPosition, screenOffset, tileX, tileY);
     }
 
     // =========================================================================
@@ -831,8 +657,8 @@ internal static class WorldRenderFastPathPatch
         bool showInvisibleWalls, bool[] tileSolid, bool[] tileSolidTop,
         byte[] tileLargeFrames, bool[] drawsWalls)
     {
-        // Fast reject: ~70% of walled tiles have air or non-solid tiles in front — avoid touching x-1/x+1 columns.
-        if (!tile.HasTile)
+        // Fast reject: air, actuated, sloped, and half blocks never fully occlude the wall behind them.
+        if (!tile.HasTile || tile.IsActuated || tile.BlockType != BlockType.Solid)
         {
             return false;
         }
@@ -1157,8 +983,6 @@ internal static class WorldRenderFastPathPatch
 
     private static void ResetState()
     {
-        _plainDarkSkippableMask = Array.Empty<bool>();
-        _hasGlobalEmitParticles = false;
         _getScreenDrawArea = null;
         _drawTileLiquidBehind = null;
         _wallGetTileDrawTexture = null;
