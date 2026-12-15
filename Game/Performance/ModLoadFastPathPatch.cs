@@ -46,9 +46,9 @@ internal static class ModLoadFastPathPatch
         BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
     private const int JitChunkSize = 16;
-    private const int MaxOverlappedJitWorkers = 8;
-    private const long LoadingTransferBudgetMs = 28;
-    private const long SplashLoadProcessBudgetMs = 30;
+    private const int MaxOverlappedJitWorkers = 3;
+    private const long LoadingTransferBudgetMs = 60;
+    private const long SplashLoadProcessBudgetMs = 120;
     private const int QuickSplashDoneCounter = 200;
 
     private delegate void ModLoaderLoadOrig(CancellationToken token);
@@ -648,10 +648,11 @@ internal static class ModLoadFastPathPatch
             return 1;
         }
 
-        // Leave 2 cores uncontested for the single-threaded ModLoader + MainThread GPU uploads
-        // when overlapping with ModContent.Load; scales cleanly across 4, 6, 8, and 10+ core SoCs.
-        int reserveCores = overlapped ? 2 : 1;
-        int cpuWorkers = Math.Clamp(Environment.ProcessorCount - reserveCores, 1, MaxOverlappedJitWorkers);
+        // Cap overlapped JIT workers to avoid saturating big/prime cores, tripping thermal
+        // throttling, or contending on CoreCLR JIT locks while single-threaded Mod.Load runs.
+        int cpuWorkers = overlapped
+            ? Math.Clamp(Environment.ProcessorCount / 2, 2, MaxOverlappedJitWorkers)
+            : Math.Clamp(Environment.ProcessorCount - 1, 1, 8);
         int byWork = (methodCount + JitChunkSize - 1) / JitChunkSize;
         return Math.Max(1, Math.Min(cpuWorkers, byWork));
     }
@@ -862,11 +863,43 @@ internal static class ModLoadFastPathPatch
             {
                 Thread.Yield();
             }
-            else
+            else if (HasPendingLoadingWork())
             {
                 Thread.Sleep(1);
             }
+            else
+            {
+                break;
+            }
         }
+    }
+
+    private static bool HasPendingLoadingWork()
+    {
+        if (HasPendingMainThreadActions())
+        {
+            return true;
+        }
+
+        if ((Main.Assets?.PendingAssets ?? 0) > 0)
+        {
+            return true;
+        }
+
+        Mod[]? mods = ModLoader.Mods;
+        if (mods != null)
+        {
+            for (int i = 0; i < mods.Length; i++)
+            {
+                AssetRepository? assets = mods[i]?.Assets;
+                if (assets != null && !assets.IsDisposed && assets.PendingAssets > 0)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static bool DrainMainThreadAndAssetsOnce()
