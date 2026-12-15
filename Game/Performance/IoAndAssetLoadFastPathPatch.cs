@@ -105,7 +105,8 @@ internal static class IoAndAssetLoadFastPathPatch
         var created = new List<IDisposable>();
         var order = new DetourConfig("app.com.tmlpocket.perf.iofast", priority: 910);
 
-        bool worldSaveOk = TryInstallWorldSaveStream(created, order);
+        bool worldSaveOk = Environment.GetEnvironmentVariable("TML_NATIVE_WORLD_SAVE") != "1" &&
+            TryInstallWorldSaveStream(created, order);
         bool tmodRandomAccessOk = TryInstallTmodRandomAccess(created, order);
         bool rawImgPoolOk = TryInstallRawImgPooling(created, order);
         bool pngSimdOk = TryInstallPngPreMultiplySimd(created, order);
