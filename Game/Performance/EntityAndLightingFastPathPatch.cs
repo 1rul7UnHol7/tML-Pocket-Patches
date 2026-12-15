@@ -94,9 +94,9 @@ internal static class EntityAndLightingFastPathPatch
 
         var order = new DetourConfig("app.com.tmlpocket.perf.entitylight", priority: 900);
 
-        bool deferDustToReplay = PerfFixes.EntityReplayPatch.IsEnabledForCurrentFrameCap(config) &&
-            !PerfPatchManager.HasStandalonePerformanceFixesMod();
-        bool dustOk = !deferDustToReplay && TryInstallDrawDust(created, order);
+        // Keep vanilla Main.DrawDust (with ParallelAndLockPatch.VisualDrawCull): TryFastDrawDust omits
+        // vanilla special dust cases and double-draws dust.color overlays, causing dust render glitches.
+        bool dustOk = false;
         bool dustHintOk = TryInstallDustSlotHint(created, order);
         bool waveOk = TryInstallWaveMaskGate(created, order);
         bool itemsOk = TryInstallDrawItemsCull(created, order);

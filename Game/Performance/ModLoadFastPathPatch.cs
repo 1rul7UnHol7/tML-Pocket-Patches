@@ -95,6 +95,8 @@ internal static class ModLoadFastPathPatch
     private static int _gameplayModTransferCursor;
     private static volatile bool _activeModLoading;
     private static volatile bool _jitNeedsFullPriority;
+    private static volatile bool _inModContentLoad;
+    private static CancellationToken _activeModContentLoadToken;
     private static Task? _pendingJitTask;
     private static CancellationTokenSource? _pendingJitCts;
 
@@ -141,6 +143,8 @@ internal static class ModLoadFastPathPatch
             _modLoadSequence = 0;
             _activeModLoading = false;
             _jitNeedsFullPriority = false;
+            _inModContentLoad = false;
+            _activeModContentLoadToken = default;
             _pendingJitTask = null;
             _pendingJitCts = null;
 
@@ -322,11 +326,18 @@ internal static class ModLoadFastPathPatch
     {
         long startTs = Stopwatch.GetTimestamp();
         _jitNeedsFullPriority = false;
+        _activeModContentLoadToken = token;
+        _inModContentLoad = true;
         RecordPerfLine($"[MobilePerfLoad] ModContent.Load started at t={ElapsedMs(_sessionStartTimestamp)} ms.");
         try
         {
             orig(token);
             AwaitPendingJit(throwOnError: true);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            CancelAndDrainPendingJit();
+            token.ThrowIfCancellationRequested();
         }
         catch
         {
@@ -335,6 +346,8 @@ internal static class ModLoadFastPathPatch
         }
         finally
         {
+            _inModContentLoad = false;
+            _activeModContentLoadToken = default;
             RecordPerfLine($"[MobilePerfLoad] ModContent.Load finished in {ElapsedMs(startTs)} ms (t={ElapsedMs(_sessionStartTimestamp)} ms).");
         }
     }
@@ -385,7 +398,10 @@ internal static class ModLoadFastPathPatch
     {
         CancelAndDrainPendingJit();
 
-        CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        // ModContent.Load wraps JITModsAsync in ScopedCleanup(localCts.Cancel) which always fires on return;
+        // link the outer ModContent.Load token so normal exit doesn't cancel overlapped JIT.
+        CancellationToken effectiveToken = _inModContentLoad ? _activeModContentLoadToken : token;
+        CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(effectiveToken);
         _jitNeedsFullPriority = false;
         Task jitTask = Task.Run(() => JitAllModsWorkStealingAsync(linkedCts.Token), linkedCts.Token);
 
