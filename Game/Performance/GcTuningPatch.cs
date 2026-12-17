@@ -30,10 +30,21 @@ internal static class GcTuningPatch
     private const long MinPauseCollectIntervalMs = 30000;
     private const long MinPauseHeapGrowthBytes = 64L * 1024L * 1024L;
     private const long MemoryPressureCheckIntervalMs = 30000;
+    private const uint MemoryPressureCheckIntervalTicks = 1800u;
     private const long TrimMemoryCooldownMs = 10000;
     private const int AndroidTrimMemoryRunningLow = 10;
     private const int AndroidTrimMemoryRunningCritical = 15;
     private const int AndroidTrimMemoryUiHidden = 20;
+    private const int AndroidTrimMemoryBackground = 40;
+    private const int AndroidTrimMemoryModerate = 60;
+    private const int AndroidTrimMemoryComplete = 80;
+
+    internal enum MemoryTrimAction
+    {
+        Ignore,
+        TrimNonCritical,
+        TrimCritical,
+    }
     private static readonly Func<IAndroidBridge, int>? ConsumeMemoryTrimDelegate = ResolveConsumeMemoryTrim();
 
     private static Func<IAndroidBridge, int>? ResolveConsumeMemoryTrim()
@@ -66,6 +77,8 @@ internal static class GcTuningPatch
     private static long _lastCompactCollectTickMs;
     private static long _lastCollectHeapBytes;
     private static long _lastPressureCheckTickMs;
+    private static uint _lastPressureCheckGameTick;
+    private static bool _hasPressureCheckGameTick;
     private static long _lastTrimCollectTickMs;
     private static uint _pressureCheckTicks;
 
@@ -119,6 +132,9 @@ internal static class GcTuningPatch
                 _lastCollectTickMs = 0;
                 _lastCompactCollectTickMs = 0;
                 _lastCollectHeapBytes = 0;
+                _lastPressureCheckTickMs = 0;
+                _lastPressureCheckGameTick = 0;
+                _hasPressureCheckGameTick = false;
             }
 
             Console.WriteLine(
@@ -148,6 +164,9 @@ internal static class GcTuningPatch
             Hooks.Clear();
             _inActiveGameplay = false;
             _wasInMenu = true;
+            _lastPressureCheckTickMs = 0;
+            _lastPressureCheckGameTick = 0;
+            _hasPressureCheckGameTick = false;
         }
 
         foreach (IDisposable hook in toDispose)
@@ -467,6 +486,61 @@ internal static class GcTuningPatch
         return Math.Clamp(scaled, MinEmergencyHeapFloorBytes, MaxEmergencyHeapFloorBytes);
     }
 
+    internal static MemoryTrimAction ClassifyAndroidMemoryTrim(int trimLevel, bool inActiveGameplay)
+    {
+        if (trimLevel >= AndroidTrimMemoryModerate || trimLevel == AndroidTrimMemoryRunningCritical)
+        {
+            return MemoryTrimAction.TrimCritical;
+        }
+
+        if (trimLevel == AndroidTrimMemoryRunningLow)
+        {
+            return MemoryTrimAction.TrimNonCritical;
+        }
+
+        if (trimLevel == AndroidTrimMemoryBackground)
+        {
+            return inActiveGameplay ? MemoryTrimAction.Ignore : MemoryTrimAction.TrimNonCritical;
+        }
+
+        return MemoryTrimAction.Ignore;
+    }
+
+    internal static bool ShouldTrimPoolsForAndroidMemoryTrim(int trimLevel) =>
+        trimLevel == AndroidTrimMemoryRunningLow ||
+        trimLevel == AndroidTrimMemoryRunningCritical ||
+        trimLevel >= AndroidTrimMemoryModerate;
+
+    internal static bool ShouldRunGameplayMemoryPressureCheck(
+        uint currentGameTick,
+        ref uint lastCheckGameTick,
+        ref bool hasLastCheckGameTick,
+        long nowMs,
+        ref long lastCheckTickMs)
+    {
+        if (!hasLastCheckGameTick)
+        {
+            lastCheckGameTick = currentGameTick;
+            hasLastCheckGameTick = true;
+            lastCheckTickMs = nowMs;
+            return false;
+        }
+
+        if (unchecked(currentGameTick - lastCheckGameTick) < MemoryPressureCheckIntervalTicks)
+        {
+            return false;
+        }
+
+        if (lastCheckTickMs != 0 && nowMs - lastCheckTickMs < MemoryPressureCheckIntervalMs)
+        {
+            return false;
+        }
+
+        lastCheckGameTick = currentGameTick;
+        lastCheckTickMs = nowMs;
+        return true;
+    }
+
     internal static void PollAndroidMemoryTrim()
     {
         IAndroidBridge? bridge = _bridge;
@@ -477,7 +551,9 @@ internal static class GcTuningPatch
         }
 
         int trimLevel = consumeTrim(bridge);
-        if (trimLevel < AndroidTrimMemoryRunningLow || trimLevel == AndroidTrimMemoryUiHidden)
+        bool safeToCompact = Main.gameMenu || Main.gamePaused;
+        MemoryTrimAction action = ClassifyAndroidMemoryTrim(trimLevel, inActiveGameplay: !safeToCompact);
+        if (action == MemoryTrimAction.Ignore)
         {
             return;
         }
@@ -490,24 +566,21 @@ internal static class GcTuningPatch
         _lastTrimCollectTickMs = now;
 
         long beforeMiB = GC.GetTotalMemory(false) / (1024L * 1024L);
-        bool critical = trimLevel >= AndroidTrimMemoryRunningCritical;
-        if (critical)
+        bool trimmedPools = ShouldTrimPoolsForAndroidMemoryTrim(trimLevel);
+        if (trimmedPools)
+        {
+            TrimManagedPools();
+        }
+
+        if (action == MemoryTrimAction.TrimCritical)
         {
             RenderTargetCachePatch.ReleaseIdleCachedTargetsHint();
-            bool safeToCompact = Main.gameMenu || Main.gamePaused;
-            if (safeToCompact)
-            {
-                RequestSafeBoundaryCollect($"android-trim-{trimLevel}", force: true, compact: true);
-            }
-            else
-            {
-                // Avoid freezing mid-boss fight; run non-blocking Gen2 collect immediately.
-                RequestSafeBoundaryCollect($"android-trim-{trimLevel}", force: true, compact: false);
-            }
+            // Avoid freezing mid-boss fight; run non-blocking Gen2 collect during active gameplay.
+            RequestSafeBoundaryCollect($"android-trim-{trimLevel}", force: true, compact: safeToCompact, trimPools: !trimmedPools);
         }
         else
         {
-            RequestSafeBoundaryCollect($"android-trim-{trimLevel}", force: true, compact: false);
+            RequestSafeBoundaryCollect($"android-trim-{trimLevel}", force: true, compact: false, trimPools: false);
         }
 
         long afterMiB = GC.GetTotalMemory(false) / (1024L * 1024L);
@@ -516,16 +589,15 @@ internal static class GcTuningPatch
 
     private static void CheckActiveGameplayMemoryPressure()
     {
-        if ((Main.GameUpdateCount % 1800u) != 0u)
+        if (!ShouldRunGameplayMemoryPressureCheck(
+                Main.GameUpdateCount,
+                ref _lastPressureCheckGameTick,
+                ref _hasPressureCheckGameTick,
+                Environment.TickCount64,
+                ref _lastPressureCheckTickMs))
         {
             return;
         }
-        long now = Environment.TickCount64;
-        if (now - _lastPressureCheckTickMs < MemoryPressureCheckIntervalMs)
-        {
-            return;
-        }
-        _lastPressureCheckTickMs = now;
 
         GCMemoryInfo info = GC.GetGCMemoryInfo();
         long highThreshold = info.HighMemoryLoadThresholdBytes;
@@ -540,7 +612,26 @@ internal static class GcTuningPatch
         }
     }
 
-    private static void RequestSafeBoundaryCollect(string reason, bool force, bool compact = false)
+    private static void TrimManagedPools()
+    {
+        PerfConfig cfg = PerfPatchManager.CurrentConfig;
+        if (cfg.CompactMemory)
+        {
+            PerfFixes.AssetMemoryPatch.TrimSharedPools();
+        }
+
+        if (cfg.PoolAssetBuffers)
+        {
+            PerfFixes.AssetMemoryPatch.TrimXnbPool();
+        }
+
+        if (cfg.BackgroundXnbPreload)
+        {
+            PerfFixes.TextureAheadPatch.Trim();
+        }
+    }
+
+    private static void RequestSafeBoundaryCollect(string reason, bool force, bool compact = false, bool trimPools = true)
     {
         long now = Environment.TickCount64;
         long minInterval = force ? MinForcedBoundaryIntervalMs : MinSoftBoundaryIntervalMs;
@@ -563,20 +654,9 @@ internal static class GcTuningPatch
 
         if (compact)
         {
-            PerfConfig cfg = PerfPatchManager.CurrentConfig;
-            if (cfg.CompactMemory)
+            if (trimPools)
             {
-                PerfFixes.AssetMemoryPatch.TrimSharedPools();
-            }
-
-            if (cfg.PoolAssetBuffers)
-            {
-                PerfFixes.AssetMemoryPatch.TrimXnbPool();
-            }
-
-            if (cfg.BackgroundXnbPreload)
-            {
-                PerfFixes.TextureAheadPatch.Trim();
+                TrimManagedPools();
             }
 
             // Single compacting Gen2+LOH pass at loading boundaries; avoids double stop-the-world stalls.

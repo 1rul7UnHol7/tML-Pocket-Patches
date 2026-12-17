@@ -963,6 +963,14 @@ internal static class GpuBandwidthFastPathPatch
         return info.HasExternalDetours || info.HasExternalILHooks;
     }
 
+    internal static void OnWorldUnload()
+    {
+        _hasPendingMapBounds = false;
+        _mapThrottleCounter = 0;
+        _lastRasterDevice = null;
+        _lastRasterState = null;
+    }
+
     private static void ResetState()
     {
         _checkLuminanceScreenModifiers = false;

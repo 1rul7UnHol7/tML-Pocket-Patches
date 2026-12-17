@@ -17,7 +17,7 @@ namespace MobileLauncher.Patches.Performance.PerfFixes;
 /// <item><c>TileStreaming</c>: client-side unloaded-section velocity hold (with fixed 1800-tick spam cap) + host/server velocity lookahead section streaming.</item>
 /// <item><c>PlayerSmoothing</c>: smooths remote player server-correction snaps via a static per-player state table.</item>
 /// <item><c>WeakPcMode</c>: throttles far-offscreen non-boss multiplayer entities to 1/6 tick rate (zoom-aware, statically hooked).</item>
-/// <item><c>OtherPlayersAttacks</c>: skips updating and drawing other players' friendly damaging projectiles while keeping healing, enemy attacks, and PvP intact.</item>
+/// <item><c>OtherPlayersAttacks</c>: skips drawing other players' friendly damaging projectiles while keeping updates/lifecycle, healing, enemy attacks, and PvP intact.</item>
 /// </list>
 /// </summary>
 internal static class MultiplayerPerfPatch
@@ -59,6 +59,7 @@ internal static class MultiplayerPerfPatch
     private static bool _tileStreamingEnabled;
     private static int _heldTicks;
     private static Vector2 _heldVelocity;
+    private static Vector2 _heldPosition;
     private static bool _holding;
     private static Vector2 _lastSentPos;
     private static readonly bool[] ServerArrived = new bool[255];
@@ -285,8 +286,31 @@ internal static class MultiplayerPerfPatch
 
         _heldTicks++;
         _heldVelocity = player.velocity;
+        _heldPosition = player.position;
         player.velocity = Vector2.Zero;
         _holding = true;
+    }
+
+    internal static bool ShouldRestoreHeldVelocity(
+        bool holding,
+        bool dead,
+        bool ghost,
+        bool active,
+        Vector2 currentVelocity,
+        Vector2 currentPosition,
+        Vector2 heldPosition)
+    {
+        if (!holding || dead || ghost || !active)
+        {
+            return false;
+        }
+
+        if (currentVelocity != Vector2.Zero)
+        {
+            return false;
+        }
+
+        return Vector2.DistanceSquared(currentPosition, heldPosition) <= 4f;
     }
 
     private static void OnTileStreamPostUpdate(PlayerVoidOrig orig, Player player)
@@ -301,7 +325,21 @@ internal static class MultiplayerPerfPatch
         if (_holding)
         {
             _holding = false;
-            player.velocity = _heldVelocity;
+            if (ShouldRestoreHeldVelocity(
+                    holding: true,
+                    player.dead,
+                    player.ghost,
+                    player.active,
+                    player.velocity,
+                    player.position,
+                    _heldPosition))
+            {
+                player.velocity = _heldVelocity;
+            }
+            else
+            {
+                _heldTicks = 0;
+            }
         }
 
         if (Main.netMode == 1 &&
@@ -531,7 +569,8 @@ internal static class MultiplayerPerfPatch
 
     private static void InstallHideOtherPlayersAttacks(List<IDisposable> created, DetourConfig order)
     {
-        created.Add(new Hook(PerfPatchManager.Method(typeof(Projectile), nameof(Projectile.Update), typeof(int)), (UpdateProjHook)OnHideOtherProjUpdate, order));
+        // Only suppress drawing so Projectile.Update() keeps decrementing timeLeft and updating
+        // minions, sentries, yoyos, whips, flails, and held weapons authoritatively.
         created.Add(new Hook(PerfPatchManager.Method(typeof(Main), "DrawProjDirect", typeof(Projectile)), (DrawProjDirectHook)OnHideOtherProjDraw, order));
     }
 
@@ -555,14 +594,6 @@ internal static class MultiplayerPerfPatch
         }
 
         return !shooter.hostile || !Main.LocalPlayer.hostile;
-    }
-
-    private static void OnHideOtherProjUpdate(UpdateProjOrig orig, Projectile self, int i)
-    {
-        if (!IsHiddenOtherPlayerAttack(self))
-        {
-            orig(self, i);
-        }
     }
 
     private static void OnHideOtherProjDraw(DrawProjDirectOrig orig, Main self, Projectile proj)

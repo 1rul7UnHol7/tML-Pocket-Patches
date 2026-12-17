@@ -87,6 +87,7 @@ internal static class EntityReplayPatch
     {
         public bool Valid;
         public uint Tick;
+        public uint Split;
         public long Frame;
         public PlayerLook Look;
         public Vector2 Anchor;
@@ -827,7 +828,8 @@ internal static class EntityReplayPatch
         Vector2 anchor = position - Main.screenPosition;
         Vector2 item = player.itemLocation - position;
 
-        if (shot.Valid && shot.Tick == Main.GameUpdateCount && shot.Frame != _frame && !Main.gamePaused &&
+        if (shot.Valid && shot.Tick == Main.GameUpdateCount && shot.Split == HighFpsFramePatch.TickSplitCompleted &&
+            shot.Frame != _frame && !Main.gamePaused &&
             (!player.mount.Active || !player.UsingSuperCart) &&
             shot.Look == look && Vector2.DistanceSquared(item, shot.Item) <= 0.25f)
         {
@@ -879,6 +881,7 @@ internal static class EntityReplayPatch
             shot.Position = _pendingPosition;
             shot.Item = _pendingItem;
             shot.Tick = Main.GameUpdateCount;
+            shot.Split = HighFpsFramePatch.TickSplitCompleted;
             shot.Frame = _frame;
             shot.Valid = true;
         }

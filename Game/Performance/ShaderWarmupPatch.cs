@@ -81,6 +81,10 @@ internal static class ShaderWarmupPatch
     private static readonly Queue<LazyShaderRequest> PendingLazyLoads = new();
     private static readonly HashSet<Effect> SeenEffects = new(ReferenceEqualityComparer.Instance);
     private static readonly SamplerState?[] SavedSamplers = new SamplerState?[4];
+    private static WarmupItem? _inProgressItem;
+    private static int _inProgressTechIndex;
+    private static int _inProgressPassIndex;
+    private static bool _inProgressEffectWarmed;
     private static volatile bool _done = true;
     private static bool _collected;
     private static string? _pendingStampPath;
@@ -305,7 +309,7 @@ internal static class ShaderWarmupPatch
         if (!Main.gameMenu)
         {
             // Only write the stamp if the queue actually finished; entering a world early should resume warming next launch.
-            FinishWarmup(writeStamp: PendingEffects.Count == 0 && PendingLazyLoads.Count == 0 && _warmedPasses > 0, reason: "entered-world");
+            FinishWarmup(writeStamp: !_inProgressItem.HasValue && PendingEffects.Count == 0 && PendingLazyLoads.Count == 0 && _warmedPasses > 0, reason: "entered-world");
             return;
         }
 
@@ -436,18 +440,33 @@ internal static class ShaderWarmupPatch
 
             bool isVulkan = IsVulkanBackend();
 
-            while (PendingEffects.Count > 0)
+            while (_inProgressItem.HasValue || PendingEffects.Count > 0)
             {
-                if ((_orbitStageActive && _skipRequested) ||
-                    sw.ElapsedMilliseconds >= frameBudgetMs ||
-                    _warmedPasses >= MaxPassesToWarm ||
-                    _totalWarmupMs + sw.ElapsedMilliseconds >= MaxTotalElapsedMs)
+                if (!HasWarmupBudgetRemaining(
+                        sw.ElapsedMilliseconds,
+                        frameBudgetMs,
+                        _totalWarmupMs,
+                        _warmedPasses,
+                        _orbitStageActive,
+                        _skipRequested))
                 {
                     break;
                 }
 
-                WarmupItem item = PendingEffects.Dequeue();
-                _completedQueued++;
+                WarmupItem item;
+                if (_inProgressItem.HasValue)
+                {
+                    item = _inProgressItem.Value;
+                }
+                else
+                {
+                    item = PendingEffects.Dequeue();
+                    _inProgressItem = item;
+                    _inProgressTechIndex = 0;
+                    _inProgressPassIndex = 0;
+                    _inProgressEffectWarmed = false;
+                }
+
                 _activeModId = item.ModId;
                 _activeModName = item.ModName;
                 _activeShaderName = item.ShaderName;
@@ -455,27 +474,65 @@ internal static class ShaderWarmupPatch
                 Effect effect = item.Effect;
                 if (effect.IsDisposed)
                 {
+                    ClearInProgressItem();
+                    _completedQueued++;
                     continue;
                 }
 
-                bool effectWarmed = false;
+                bool budgetExceeded = false;
                 EffectTechniqueCollection? techniques = effect.Techniques;
                 if (techniques is not null && techniques.Count > 0)
                 {
-                    for (int t = 0; t < techniques.Count && _warmedPasses < MaxPassesToWarm; t++)
+                    while (_inProgressTechIndex < techniques.Count && _warmedPasses < MaxPassesToWarm)
                     {
-                        effectWarmed |= WarmTechnique(device, techniques[t], item.Flags, isVulkan);
+                        bool techFinished = WarmTechnique(
+                            device,
+                            techniques[_inProgressTechIndex],
+                            item.Flags,
+                            isVulkan,
+                            sw,
+                            frameBudgetMs,
+                            ref _inProgressPassIndex,
+                            ref _inProgressEffectWarmed);
+                        if (!techFinished)
+                        {
+                            budgetExceeded = true;
+                            break;
+                        }
+
+                        _inProgressTechIndex++;
+                        _inProgressPassIndex = 0;
                     }
                 }
                 else if (effect.CurrentTechnique is EffectTechnique currentTech)
                 {
-                    effectWarmed |= WarmTechnique(device, currentTech, item.Flags, isVulkan);
+                    bool techFinished = WarmTechnique(
+                        device,
+                        currentTech,
+                        item.Flags,
+                        isVulkan,
+                        sw,
+                        frameBudgetMs,
+                        ref _inProgressPassIndex,
+                        ref _inProgressEffectWarmed);
+                    if (!techFinished)
+                    {
+                        budgetExceeded = true;
+                    }
                 }
 
-                if (effectWarmed)
+                if (budgetExceeded)
+                {
+                    break;
+                }
+
+                if (_inProgressEffectWarmed)
                 {
                     _warmedEffects++;
                 }
+
+                ClearInProgressItem();
+                _completedQueued++;
             }
         }
         catch (Exception ex)
@@ -527,7 +584,7 @@ internal static class ShaderWarmupPatch
             return;
         }
 
-        bool queueDrained = PendingEffects.Count == 0 && PendingLazyLoads.Count == 0;
+        bool queueDrained = !_inProgressItem.HasValue && PendingEffects.Count == 0 && PendingLazyLoads.Count == 0;
         if (queueDrained ||
             _warmedPasses >= MaxPassesToWarm ||
             _totalWarmupMs >= MaxTotalElapsedMs)
@@ -542,20 +599,64 @@ internal static class ShaderWarmupPatch
         }
     }
 
-    private static bool WarmTechnique(GraphicsDevice device, EffectTechnique? technique, WarmupFlags flags, bool isVulkan)
+    internal static bool HasWarmupBudgetRemaining(
+        long frameElapsedMs,
+        int frameBudgetMs,
+        long totalWarmupMs,
+        int warmedPasses,
+        bool orbitStageActive,
+        bool skipRequested)
     {
-        if (technique == null)
+        if (orbitStageActive && skipRequested)
         {
             return false;
         }
 
-        bool anyWarmed = false;
-        foreach (EffectPass pass in technique.Passes)
+        return frameElapsedMs < frameBudgetMs &&
+               warmedPasses < MaxPassesToWarm &&
+               totalWarmupMs + frameElapsedMs < MaxTotalElapsedMs;
+    }
+
+    private static void ClearInProgressItem()
+    {
+        _inProgressItem = null;
+        _inProgressTechIndex = 0;
+        _inProgressPassIndex = 0;
+        _inProgressEffectWarmed = false;
+    }
+
+    private static bool WarmTechnique(
+        GraphicsDevice device,
+        EffectTechnique? technique,
+        WarmupFlags flags,
+        bool isVulkan,
+        Stopwatch sw,
+        int frameBudgetMs,
+        ref int passIndex,
+        ref bool anyWarmed)
+    {
+        if (technique == null)
         {
-            if (_warmedPasses >= MaxPassesToWarm)
+            return true;
+        }
+
+        EffectPassCollection passes = technique.Passes;
+        int passCount = passes.Count;
+        while (passIndex < passCount)
+        {
+            if (!HasWarmupBudgetRemaining(
+                    sw.ElapsedMilliseconds,
+                    frameBudgetMs,
+                    _totalWarmupMs,
+                    _warmedPasses,
+                    _orbitStageActive,
+                    _skipRequested))
             {
-                break;
+                return false;
             }
+
+            EffectPass pass = passes[passIndex];
+            passIndex++;
 
             try
             {
@@ -563,36 +664,57 @@ internal static class ShaderWarmupPatch
                 pass.Apply();
                 device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
 
-                if (isVulkan)
+                if (isVulkan &&
+                    HasWarmupBudgetRemaining(
+                        sw.ElapsedMilliseconds,
+                        frameBudgetMs,
+                        _totalWarmupMs,
+                        _warmedPasses,
+                        _orbitStageActive,
+                        _skipRequested))
                 {
                     device.BlendState = BlendState.Additive;
                     device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
 
-                    if ((flags & WarmupFlags.ScreenFilter) != 0)
+                    if ((flags & WarmupFlags.ScreenFilter) != 0 &&
+                        sw.ElapsedMilliseconds < frameBudgetMs)
                     {
                         device.BlendState = BlendState.NonPremultiplied;
                         device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
-                        device.BlendState = BlendState.Opaque;
-                        device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
+                        if (sw.ElapsedMilliseconds < frameBudgetMs)
+                        {
+                            device.BlendState = BlendState.Opaque;
+                            device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
+                        }
                     }
 
-                    if ((flags & WarmupFlags.PrimitiveTrail) != 0)
+                    if ((flags & WarmupFlags.PrimitiveTrail) != 0 &&
+                        sw.ElapsedMilliseconds < frameBudgetMs)
                     {
                         device.BlendState = BlendState.AlphaBlend;
                         device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupTriangle, 0, 1);
-                        device.BlendState = BlendState.Additive;
-                        device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupTriangle, 0, 1);
-
-                        try
+                        if (sw.ElapsedMilliseconds < frameBudgetMs)
                         {
-                            device.BlendState = BlendState.AlphaBlend;
-                            device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupColorTriangle, 0, 1);
                             device.BlendState = BlendState.Additive;
-                            device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupColorTriangle, 0, 1);
+                            device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupTriangle, 0, 1);
                         }
-                        catch
+
+                        if (sw.ElapsedMilliseconds < frameBudgetMs)
                         {
-                            // Expected when a trail shader requires texcoord attributes.
+                            try
+                            {
+                                device.BlendState = BlendState.AlphaBlend;
+                                device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupColorTriangle, 0, 1);
+                                if (sw.ElapsedMilliseconds < frameBudgetMs)
+                                {
+                                    device.BlendState = BlendState.Additive;
+                                    device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupColorTriangle, 0, 1);
+                                }
+                            }
+                            catch
+                            {
+                                // Expected when a trail shader requires texcoord attributes.
+                            }
                         }
                     }
                 }
@@ -605,9 +727,21 @@ internal static class ShaderWarmupPatch
                 // Custom vertex declarations or mod-specific required parameters can fail safely.
                 _skippedPasses++;
             }
+
+            if (passIndex < passCount &&
+                !HasWarmupBudgetRemaining(
+                    sw.ElapsedMilliseconds,
+                    frameBudgetMs,
+                    _totalWarmupMs,
+                    _warmedPasses,
+                    _orbitStageActive,
+                    _skipRequested))
+            {
+                return false;
+            }
         }
 
-        return anyWarmed;
+        return true;
     }
 
     private static void StartSkipListener(IAndroidBridge bridge)
@@ -744,6 +878,7 @@ internal static class ShaderWarmupPatch
 
         _done = true;
         CancelOrbitStage();
+        ClearInProgressItem();
         PendingEffects.Clear();
         PendingLazyLoads.Clear();
         SeenEffects.Clear();
@@ -876,6 +1011,7 @@ internal static class ShaderWarmupPatch
     private static void CollectEffects()
     {
         SeenEffects.Clear();
+        ClearInProgressItem();
         PendingEffects.Clear();
         PendingLazyLoads.Clear();
         var seenLazy = new HashSet<Asset<Effect>>(ReferenceEqualityComparer.Instance);
@@ -1166,17 +1302,36 @@ internal static class ShaderWarmupPatch
         return Convert.ToHexString(hash);
     }
 
+    internal const uint ExpectedVulkanCacheMagic = 0x43504B56u; // "VKPC"
+    internal const uint MinVulkanCacheFormatVersion = 2u;
+
+    internal static long ComputeMinWarmVulkanCacheBytes(int loadedModCount)
+    {
+        // #54: Match SDL3's 256 KiB ceiling (VULKAN_PIPELINE_CACHE_WARM_BYTES_THRESHOLD) and allow
+        // smaller validated VKPC v2 caches on vanilla / small modpacks so warm boots skip re-warmup.
+        if (loadedModCount <= 2)
+        {
+            return 16L * 1024L;
+        }
+
+        if (loadedModCount <= 10)
+        {
+            return 64L * 1024L;
+        }
+
+        return 256L * 1024L;
+    }
+
     private static bool HasWarmVulkanPipelineCache()
     {
-        const long minWarmCacheBytes = 512L * 1024L;
-        const uint expectedMagic = 0x43504B56u; // "VKPC"
-        const uint minFormatVersion = 2u;
+        int loadedMods = Math.Max(0, (ModLoader.Mods?.Length ?? 0) - 1);
+        long minWarmCacheBytes = ComputeMinWarmVulkanCacheBytes(loadedMods);
         try
         {
             string? explicitPath = Environment.GetEnvironmentVariable("TML_VULKAN_PIPELINE_CACHE");
             if (!string.IsNullOrEmpty(explicitPath))
             {
-                return IsWarmVulkanCacheFile(explicitPath, minWarmCacheBytes, expectedMagic, minFormatVersion);
+                return IsWarmVulkanCacheFile(explicitPath, minWarmCacheBytes, ExpectedVulkanCacheMagic, MinVulkanCacheFormatVersion);
             }
             string? cacheDir = Environment.GetEnvironmentVariable("TML_ANDROID_CACHE");
             if (string.IsNullOrEmpty(cacheDir) || !Directory.Exists(cacheDir))
@@ -1185,7 +1340,7 @@ internal static class ShaderWarmupPatch
             }
             foreach (string file in Directory.EnumerateFiles(cacheDir, "vk_pipeline_*.bin"))
             {
-                if (IsWarmVulkanCacheFile(file, minWarmCacheBytes, expectedMagic, minFormatVersion))
+                if (IsWarmVulkanCacheFile(file, minWarmCacheBytes, ExpectedVulkanCacheMagic, MinVulkanCacheFormatVersion))
                 {
                     return true;
                 }
@@ -1198,7 +1353,7 @@ internal static class ShaderWarmupPatch
         return false;
     }
 
-    private static bool IsWarmVulkanCacheFile(string path, long minBytes, uint expectedMagic, uint minVersion)
+    internal static bool IsWarmVulkanCacheFile(string path, long minBytes, uint expectedMagic, uint minVersion)
     {
         var info = new FileInfo(path);
         if (!info.Exists || info.Length < minBytes)
@@ -1390,6 +1545,7 @@ internal static class ShaderWarmupPatch
         _activeModName = "Terraria";
         _activeShaderName = string.Empty;
         _activePhaseLabel = "Preparing Shaders";
+        ClearInProgressItem();
         PendingEffects.Clear();
         PendingLazyLoads.Clear();
         SeenEffects.Clear();

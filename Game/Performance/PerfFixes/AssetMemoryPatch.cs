@@ -343,7 +343,10 @@ internal static class AssetMemoryPatch
         return array;
     }
 
-    private static void ReturnXnbBuffer(byte[] array)
+    internal static MemoryStream CreatePooledXnbStream(byte[] buffer, int index, int count) =>
+        new PooledXnbStream(buffer, index, count, writable: false, publiclyVisible: true);
+
+    internal static void ReturnXnbBuffer(byte[] array)
     {
         int bucket = array.Length;
         if (BucketOf(bucket) != bucket)

@@ -8,6 +8,7 @@ using Mono.Cecil;
 using Mono.Cecil.Cil;
 using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
+using ReLogic.Content;
 using Terraria;
 using Terraria.DataStructures;
 using Terraria.GameContent;
@@ -54,6 +55,12 @@ internal static class WorldRenderFastPathPatch
     private delegate void DrawWallsOrig(WallDrawing self);
     private delegate void DrawWallsHook(DrawWallsOrig orig, WallDrawing self);
 
+    private delegate void DrawBackgroundOrig(Main self);
+    private delegate void DrawBackgroundHook(DrawBackgroundOrig orig, Main self);
+
+    private delegate void LoadBackgroundOrig(Main self, int i);
+    private delegate void LoadBackgroundHook(LoadBackgroundOrig orig, Main self, int i);
+
     private delegate void GetScreenDrawAreaDelegate(
         TileDrawing self, Vector2 screenPosition, Vector2 offSet,
         out int firstTileX, out int lastTileX, out int firstTileY, out int lastTileY);
@@ -91,8 +98,15 @@ internal static class WorldRenderFastPathPatch
 
         var created = new List<IDisposable>();
         ResetState();
+        var guardOrder = new DetourConfig("app.com.tmlpocket.perf.worldrender.bgguard", priority: 902);
+        int bgDivZeroGuards = TryInstallBackgroundDivZeroGuard(created, guardOrder);
         if (!config.TileBatching && !config.HotLoopPooling)
         {
+            if (created.Count > 0)
+            {
+                created.Insert(0, new StateResetDisposable());
+                Console.WriteLine($"[MobilePerfWorldRender] Active: bgDivZeroGuard={bgDivZeroGuards}/3.");
+            }
             return created;
         }
 
@@ -108,7 +122,8 @@ internal static class WorldRenderFastPathPatch
         {
             created.Insert(0, new StateResetDisposable());
             Console.WriteLine(
-                $"[MobilePerfWorldRender] Active: bgSingleQuad={bgSliceHooks}/2, " +
+                $"[MobilePerfWorldRender] Active: bgDivZeroGuard={bgDivZeroGuards}/3, " +
+                $"bgSingleQuad={bgSliceHooks}/2, " +
                 $"liquidBehindColMajor={(liquidBehindOk ? "on" : "off")}, " +
                 $"drawBlackColMajor={drawBlackMode}, " +
                 $"drawWallsFast={drawWallsMode}, " +
@@ -116,6 +131,164 @@ internal static class WorldRenderFastPathPatch
         }
 
         return created;
+    }
+
+    // =========================================================================
+    // #20: Guard Main.DrawBackground() against DivideByZeroException
+    // =========================================================================
+
+    private static int TryInstallBackgroundDivZeroGuard(List<IDisposable> created, DetourConfig order)
+    {
+        int count = 0;
+        try
+        {
+            MethodInfo? loadBg = typeof(Main).GetMethod("LoadBackground", AnyFlags, null, new[] { typeof(int) }, null);
+            if (loadBg is not null)
+            {
+                created.Add(new Hook(loadBg, (LoadBackgroundHook)OnLoadBackground, order));
+                count++;
+            }
+
+            MethodInfo? drawBg = typeof(Main).GetMethod("DrawBackground", AnyFlags, null, Type.EmptyTypes, null);
+            if (drawBg is not null)
+            {
+                created.Add(new Hook(drawBg, (DrawBackgroundHook)OnDrawBackground, order));
+                count++;
+            }
+
+            MethodInfo? oldDrawBg = typeof(Main).GetMethod("OldDrawBackground", AnyFlags, null, Type.EmptyTypes, null);
+            if (oldDrawBg is not null)
+            {
+                created.Add(new Hook(oldDrawBg, (DrawBackgroundHook)OnDrawBackground, order));
+                count++;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[MobilePerfWorldRender] bgDivZeroGuard skipped: {ex.Message}");
+        }
+
+        return count;
+    }
+
+    internal static void ApplyLoadedBackgroundDimensions(
+        int slot,
+        int textureWidth,
+        int textureHeight,
+        int[]? backgroundWidth,
+        int[]? backgroundHeight)
+    {
+        if (slot < 0)
+        {
+            return;
+        }
+
+        int width = textureWidth;
+        int height = textureHeight;
+        switch (slot)
+        {
+            case 219:
+            case 220:
+            case 221:
+            case 235:
+            case 271:
+            case 272:
+            case 273:
+            case 281:
+                width /= 2;
+                height /= 2;
+                break;
+        }
+
+        if (backgroundWidth is not null && slot < backgroundWidth.Length && backgroundWidth[slot] <= 0 && width > 0)
+        {
+            backgroundWidth[slot] = width;
+        }
+
+        if (backgroundHeight is not null && slot < backgroundHeight.Length && backgroundHeight[slot] <= 0 && height > 0)
+        {
+            backgroundHeight[slot] = height;
+        }
+    }
+
+    private static void EnsureBackgroundSlotReady(Main self, int slot, bool requestIfNotLoaded)
+    {
+        Asset<Texture2D>?[]? backgrounds = TextureAssets.Background;
+        if (backgrounds is null || (uint)slot >= (uint)backgrounds.Length)
+        {
+            return;
+        }
+
+        Asset<Texture2D>? asset = backgrounds[slot];
+        if (asset is null)
+        {
+            return;
+        }
+
+        if (requestIfNotLoaded && asset.State == AssetState.NotLoaded)
+        {
+            if (Main.Assets is not null && !string.IsNullOrEmpty(asset.Name))
+            {
+                Main.Assets.Request<Texture2D>(asset.Name, AssetRequestMode.ImmediateLoad);
+            }
+            else
+            {
+                self.LoadBackground(slot);
+            }
+        }
+        else if (asset.State == AssetState.Loading)
+        {
+            asset.Wait?.Invoke();
+        }
+
+        if (asset.IsLoaded && asset.Value is { } tex)
+        {
+            ApplyLoadedBackgroundDimensions(slot, tex.Width, tex.Height, Main.backgroundWidth, Main.backgroundHeight);
+        }
+    }
+
+    private static void OnLoadBackground(LoadBackgroundOrig orig, Main self, int i)
+    {
+        orig(self, i);
+        if (i < 0)
+        {
+            return;
+        }
+
+        int[]? bh = Main.backgroundHeight;
+        int[]? bw = Main.backgroundWidth;
+        Asset<Texture2D>?[]? bgs = TextureAssets.Background;
+        if (bgs is null || (uint)i >= (uint)bgs.Length)
+        {
+            return;
+        }
+
+        Asset<Texture2D>? asset = bgs[i];
+        bool needsDims = (bh is not null && i < bh.Length && bh[i] <= 0) ||
+                         (bw is not null && i < bw.Length && bw[i] <= 0);
+        if (asset is not null && (needsDims || asset.State == AssetState.Loading))
+        {
+            EnsureBackgroundSlotReady(self, i, requestIfNotLoaded: false);
+        }
+    }
+
+    private static void OnDrawBackground(DrawBackgroundOrig orig, Main self)
+    {
+        int[]? bh = Main.backgroundHeight;
+        Asset<Texture2D>?[]? bgs = TextureAssets.Background;
+        if (bh is null || bh.Length <= 2 || bh[2] <= 0 ||
+            bgs is null || bgs.Length <= 2 || bgs[2] is null || !bgs[2].IsLoaded)
+        {
+            EnsureBackgroundSlotReady(self, 2, requestIfNotLoaded: true);
+            bh = Main.backgroundHeight;
+            if (bh is not null && bh.Length > 2 && bh[2] <= 0)
+            {
+                // Vanilla Background_2 is 160x96; prevent DivideByZeroException if asset load failed.
+                bh[2] = 96;
+            }
+        }
+
+        orig(self);
     }
 
     // =========================================================================

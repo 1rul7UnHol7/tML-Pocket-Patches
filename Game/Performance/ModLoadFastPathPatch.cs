@@ -102,6 +102,7 @@ internal static class ModLoadFastPathPatch
     private static Task? _deferredJitTask;
     private static CancellationTokenSource? _deferredJitCts;
     private static MethodBase[]? _pendingDeferredMethods;
+    private static int _pendingDeferredCombatCount;
 
     internal static bool IsLoadingOrSplash =>
         _activeModLoading || IsModLoaderLoading() || Main.showSplash;
@@ -153,6 +154,7 @@ internal static class ModLoadFastPathPatch
             _deferredJitTask = null;
             _deferredJitCts = null;
             _pendingDeferredMethods = null;
+            _pendingDeferredCombatCount = 0;
 
             ResolveMembers();
 
@@ -332,9 +334,10 @@ internal static class ModLoadFastPathPatch
             FlushPerfLog();
 
             MethodBase[]? deferred = Interlocked.Exchange(ref _pendingDeferredMethods, null);
+            int deferredCombatCount = Interlocked.Exchange(ref _pendingDeferredCombatCount, 0);
             if (loadSucceeded && deferred is { Length: > 0 })
             {
-                StartDeferredJitTrickle(deferred);
+                StartDeferredJitTrickle(deferred, deferredCombatCount);
             }
         }
     }
@@ -545,8 +548,9 @@ internal static class ModLoadFastPathPatch
         }
 
         MethodBase[] hotMethods = FlattenBags(hotBags);
-        // Order menu-idle trickle with ModNPC/ModProjectile first so combat types warm before cold items/tiles/UI.
+        // Order deferred pre-JIT with ModNPC/ModProjectile first so combat types warm before cold items/tiles/UI.
         MethodBase[] deferredMethods = FlattenBagsPair(combatBags, coldBags, out int combatCount, out int coldCount);
+        _pendingDeferredCombatCount = combatCount;
         _pendingDeferredMethods = deferredMethods.Length > 0 ? deferredMethods : null;
 
         long discoverMs = ElapsedMs(totalStart);
@@ -631,12 +635,43 @@ internal static class ModLoadFastPathPatch
         return all;
     }
 
-    private static void StartDeferredJitTrickle(MethodBase[] methods)
+    internal enum DeferredJitPace : byte
+    {
+        Pause = 0,
+        Throttle = 1,
+        Full = 2,
+    }
+
+    internal static DeferredJitPace ComputeDeferredJitPace(
+        int methodIndex,
+        int combatCount,
+        bool inGameMenu,
+        bool isModLoaderLoading,
+        bool isGamePaused)
+    {
+        if (isModLoaderLoading)
+        {
+            return DeferredJitPace.Pause;
+        }
+
+        if (inGameMenu || isGamePaused)
+        {
+            return DeferredJitPace.Full;
+        }
+
+        // #23: Never halt DeferredCombat (ModNPC/ModProjectile) forever when leaving the title menu;
+        // continue warming combat methods gently at Lowest thread priority so enemies/bosses/projectiles
+        // don't trigger 100-450ms synchronous main-thread JIT freezes in SP/MP.
+        return methodIndex < combatCount ? DeferredJitPace.Throttle : DeferredJitPace.Pause;
+    }
+
+    private static void StartDeferredJitTrickle(MethodBase[] methods, int combatCount)
     {
         CancelAndDrainDeferredJit();
         var cts = new CancellationTokenSource();
         CancellationToken ct = cts.Token;
         _deferredJitCts = cts;
+        int clampedCombatCount = Math.Clamp(combatCount, 0, methods.Length);
         _deferredJitTask = Task.Factory.StartNew(() =>
         {
             Thread current = Thread.CurrentThread;
@@ -644,6 +679,7 @@ internal static class ModLoadFastPathPatch
             try { current.Priority = ThreadPriority.Lowest; } catch { }
             long startTs = Stopwatch.GetTimestamp();
             int done = 0;
+            bool loggedCombatDone = clampedCombatCount == 0;
             try
             {
                 for (int i = 0; i < methods.Length; i++)
@@ -653,8 +689,13 @@ internal static class ModLoadFastPathPatch
                         return;
                     }
 
-                    // Pause completely outside the main menu so world gameplay has zero background JIT interference.
-                    while (!Main.gameMenu || IsModLoaderLoading())
+                    DeferredJitPace pace = ComputeDeferredJitPace(
+                        i,
+                        clampedCombatCount,
+                        Main.gameMenu,
+                        IsModLoaderLoading(),
+                        Main.gamePaused);
+                    while (pace == DeferredJitPace.Pause)
                     {
                         if (ct.IsCancellationRequested)
                         {
@@ -672,6 +713,13 @@ internal static class ModLoadFastPathPatch
                         {
                             return;
                         }
+
+                        pace = ComputeDeferredJitPace(
+                            i,
+                            clampedCombatCount,
+                            Main.gameMenu,
+                            IsModLoaderLoading(),
+                            Main.gamePaused);
                     }
 
                     if (ct.IsCancellationRequested)
@@ -685,17 +733,34 @@ internal static class ModLoadFastPathPatch
                     }
                     catch
                     {
-                        // Cold-path trickle must never crash the menu.
+                        // Background trickle must never crash the game.
                     }
 
                     done++;
-                    if ((done & 7) == 0)
+                    if (!loggedCombatDone && done >= clampedCombatCount)
+                    {
+                        loggedCombatDone = true;
+                        RecordPerfLine($"[MobilePerfLoad] Deferred combat JIT completed: {clampedCombatCount} combat methods in {ElapsedMs(startTs)} ms.");
+                    }
+
+                    if (pace == DeferredJitPace.Throttle)
+                    {
+                        if ((done & 15) == 0)
+                        {
+                            Thread.Sleep(1);
+                        }
+                        else if ((done & 3) == 0)
+                        {
+                            Thread.Yield();
+                        }
+                    }
+                    else if ((done & 7) == 0)
                     {
                         Thread.Yield();
                     }
                 }
 
-                RecordPerfLine($"[MobilePerfLoad] Deferred menu JIT completed: {done}/{methods.Length} cold methods in {ElapsedMs(startTs)} ms.");
+                RecordPerfLine($"[MobilePerfLoad] Deferred JIT completed: {done}/{methods.Length} methods (combat={clampedCombatCount}) in {ElapsedMs(startTs)} ms.");
             }
             finally
             {
@@ -709,6 +774,7 @@ internal static class ModLoadFastPathPatch
     private static void CancelAndDrainDeferredJit()
     {
         _pendingDeferredMethods = null;
+        _pendingDeferredCombatCount = 0;
         CancellationTokenSource? cts = Interlocked.Exchange(ref _deferredJitCts, null);
         Task? task = Interlocked.Exchange(ref _deferredJitTask, null);
         try { cts?.Cancel(); } catch { }

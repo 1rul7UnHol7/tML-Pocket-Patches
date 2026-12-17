@@ -47,10 +47,9 @@ internal static class HostInteractionPatches
             if (slot < Main.maxItems)
             {
                 Item drop = Main.item[slot];
+                drop.instanced = true;
                 drop.playerIndexTheItemIsReservedFor = to;
                 drop.keepTime = Main.timeItemSlotCannotBeReusedFor[number];
-                orig(MessageID.SyncItem, -1, -1, null, slot, 0, 0, 0, 0, 0, 0);
-                orig(MessageID.ItemOwner, -1, -1, null, slot, 0, 0, 0, 0, 0, 0);
             }
             return;
         }

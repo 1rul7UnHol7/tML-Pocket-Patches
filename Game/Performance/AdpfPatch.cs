@@ -304,6 +304,9 @@ public static class AdpfPatch
         orig(main, gameTime);
     }
 
+    internal static (bool IsLoading, AndroidGameStateMode Mode) ResolveGameStateAfterModLoadExit(int remainingLoadingDepth) =>
+        (remainingLoadingDepth > 0, AndroidGameStateMode.GameplayInterruptible);
+
     private static void OnModLoaderLoad(LoadOrig orig, CancellationToken token)
     {
         // Cancellation can recursively load just the built-in mod before the outer call returns.
@@ -316,7 +319,10 @@ public static class AdpfPatch
         finally
         {
             if (Interlocked.Decrement(ref _modLoadingDepth) == 0)
-                _bridge?.SetGameState(false, AndroidGameStateMode.Content);
+            {
+                var (isLoading, mode) = ResolveGameStateAfterModLoadExit(Volatile.Read(ref _loadingDepth));
+                _bridge?.SetGameState(isLoading, mode);
+            }
         }
     }
 

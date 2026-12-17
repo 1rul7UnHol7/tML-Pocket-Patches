@@ -335,8 +335,12 @@ internal static class EntityAndLightingFastPathPatch
 
     private static void OnLiquidPrepareDraw(PrepareDrawOrig orig, LiquidRenderer self, Rectangle drawArea)
     {
+        long runBefore = EngineFastPathPatch.LiquidPrepareRunCount;
         orig(self, drawArea);
-        _waveMaskGeneration++;
+        if (!EngineFastPathPatch.LiquidPrepareHookActive || EngineFastPathPatch.LiquidPrepareRunCount != runBefore)
+        {
+            _waveMaskGeneration++;
+        }
     }
 
     private static void OnSetWaveMaskData(SetWaveMaskDataOrig orig, LiquidRenderer self, ref Texture2D texture)
@@ -397,6 +401,56 @@ internal static class EntityAndLightingFastPathPatch
         }
     }
 
+    internal static void ComputeZoomedItemCullBounds(
+        Vector2 screenPos,
+        int screenWidth,
+        int screenHeight,
+        Vector2? cameraScaledPos,
+        Vector2? cameraScaledSize,
+        Vector2 zoom,
+        float padding,
+        out float minX,
+        out float minY,
+        out float maxX,
+        out float maxY)
+    {
+        float left = screenPos.X;
+        float top = screenPos.Y;
+        float right = left + screenWidth;
+        float bottom = top + screenHeight;
+
+        if (cameraScaledPos is { } sp && cameraScaledSize is { } ss && ss.X > 0f && ss.Y > 0f)
+        {
+            if (sp.X < left) left = sp.X;
+            if (sp.Y < top) top = sp.Y;
+            if (sp.X + ss.X > right) right = sp.X + ss.X;
+            if (sp.Y + ss.Y > bottom) bottom = sp.Y + ss.Y;
+        }
+
+        if (zoom.X > 0.05f && zoom.X < 1f)
+        {
+            float extraX = screenWidth * (1f / zoom.X - 1f) * 0.5f;
+            float zLeft = screenPos.X - extraX;
+            float zRight = screenPos.X + screenWidth + extraX;
+            if (zLeft < left) left = zLeft;
+            if (zRight > right) right = zRight;
+        }
+
+        if (zoom.Y > 0.05f && zoom.Y < 1f)
+        {
+            float extraY = screenHeight * (1f / zoom.Y - 1f) * 0.5f;
+            float zTop = screenPos.Y - extraY;
+            float zBottom = screenPos.Y + screenHeight + extraY;
+            if (zTop < top) top = zTop;
+            if (zBottom > bottom) bottom = zBottom;
+        }
+
+        minX = left - padding;
+        minY = top - padding;
+        maxX = right + padding;
+        maxY = bottom + padding;
+    }
+
     private static bool TryFastDrawItems(Main self)
     {
         DrawItemDelegate? drawItem = _drawItem;
@@ -405,34 +459,33 @@ internal static class EntityAndLightingFastPathPatch
             return false;
         }
 
-        Vector2 screenPos = Main.screenPosition;
-        float left = screenPos.X;
-        float top = screenPos.Y;
-        float right = left + Main.screenWidth;
-        float bottom = top + Main.screenHeight;
-        if (Main.Camera is not null)
+        Item[]? items = Main.item;
+        if (items is null)
         {
-            Vector2 sp = Main.Camera.ScaledPosition;
-            Vector2 ss = Main.Camera.ScaledSize;
-            if (ss.X > 0f && ss.Y > 0f)
-            {
-                if (sp.X < left) left = sp.X;
-                if (sp.Y < top) top = sp.Y;
-                if (sp.X + ss.X > right) right = sp.X + ss.X;
-                if (sp.Y + ss.Y > bottom) bottom = sp.Y + ss.Y;
-            }
+            return false;
         }
 
-        float minX = left - ItemCullPaddingPx;
-        float minY = top - ItemCullPaddingPx;
-        float maxX = right + ItemCullPaddingPx;
-        float maxY = bottom + ItemCullPaddingPx;
+        Vector2? cameraPos = Main.Camera is not null ? Main.Camera.ScaledPosition : null;
+        Vector2? cameraSize = Main.Camera is not null ? Main.Camera.ScaledSize : null;
+        Vector2 zoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
+        ComputeZoomedItemCullBounds(
+            Main.screenPosition,
+            Main.screenWidth,
+            Main.screenHeight,
+            cameraPos,
+            cameraSize,
+            zoom,
+            ItemCullPaddingPx,
+            out float minX,
+            out float minY,
+            out float maxX,
+            out float maxY);
 
-        Item[] items = Main.item;
-        for (int i = 0; i < 400; i++)
+        int limit = Math.Min(Main.maxItems, items.Length);
+        for (int i = 0; i < limit; i++)
         {
             Item item = items[i];
-            if (!item.active || item.IsAir)
+            if (item is null || !item.active || item.IsAir)
             {
                 continue;
             }

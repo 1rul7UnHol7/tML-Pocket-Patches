@@ -1,12 +1,23 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net.Sockets;
 using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
+using MobileLauncher.Bootstrap.Platform;
+using MobileLauncher.Patches.Compatibility;
+using MobileLauncher.Patches.FrameRate;
+using MobileLauncher.Patches.Hosting;
 using MobileLauncher.Patches.Performance;
 using MobileLauncher.Patches.Performance.PerfFixes;
+using MobileLauncher.Patches.Rendering;
+using MobileLauncher.Patches.Touch;
 using ReLogic.Content;
+using Terraria;
+using Terraria.ID;
 using Terraria.ModLoader;
 
 namespace MobileLauncher.Patches.Tests;
@@ -20,6 +31,25 @@ internal static class Program
         TestLazyTexturesScanner();
         TestLightingBudgetRestore();
         TestJitTierClassification();
+        TestGcTuningTrimClassificationAndPoolTrim();
+        TestGcTuningGameplayPressureCadence();
+        TestTcpSocketTeardownFilter();
+        TestTextureAheadConcurrentForgetAccounting();
+        TestHostSessionLazyReadBuffers();
+        TestThirtyFpsSpiralBreakerAndUnlimitedTargetFps();
+        TestFullscreenPortraitNormalization();
+        TestRenderTargetAllSceneEdges();
+        TestLiquidPrepareSameTickReuse();
+        TestTopologyClassifierAndFlagshipPreset();
+        TestDeferredCombatJitPacing();
+        TestShaderWarmupBudgetAndVulkanCacheThreshold();
+        TestBackgroundDimensionGuard();
+        TestRenderTargetPerPhaseDirtyAndMpCache();
+        TestMpLiquidScanAndAdjTilesCache();
+        TestZoomedItemCullBounds();
+        TestTileStreamingVelocityRestoreGuard();
+        TestTouchInputFallbackHardwareMouseGuard();
+        TestWaveDParticleTelemetryCleanupsAndPresets();
         Console.WriteLine($"[Patches.Tests] ALL {_passed} CHECKS PASSED.");
         return 0;
     }
@@ -58,6 +88,556 @@ internal static class Program
         Assert(ModLoadFastPathPatch.ClassifyJitTier(typeof(DummyItem)) == ModLoadFastPathPatch.JitTier.DeferredCold, "ModItem must be DeferredCold.");
         Assert(ModLoadFastPathPatch.ClassifyJitTier(typeof(FakeParticleRenderer)) == ModLoadFastPathPatch.JitTier.UpfrontHot, "Particle helper must be UpfrontHot.");
         Assert(ModLoadFastPathPatch.ClassifyJitTier(typeof(PlainColdHelper)) == ModLoadFastPathPatch.JitTier.DeferredCold, "Plain helper must be DeferredCold.");
+    }
+
+    private static void TestGcTuningTrimClassificationAndPoolTrim()
+    {
+        // #35: TRIM_MEMORY_BACKGROUND (40) must be ignored during active gameplay and never critical.
+        Assert(GcTuningPatch.ClassifyAndroidMemoryTrim(40, inActiveGameplay: true) == GcTuningPatch.MemoryTrimAction.Ignore,
+            "BACKGROUND (40) during active gameplay must be ignored.");
+        Assert(GcTuningPatch.ClassifyAndroidMemoryTrim(40, inActiveGameplay: false) == GcTuningPatch.MemoryTrimAction.TrimNonCritical,
+            "BACKGROUND (40) when paused/menu must never be critical.");
+        Assert(!GcTuningPatch.ShouldTrimPoolsForAndroidMemoryTrim(40),
+            "BACKGROUND (40) should not trigger pool trim.");
+
+        // UI_HIDDEN (20) and RUNNING_MODERATE (5) ignored.
+        Assert(GcTuningPatch.ClassifyAndroidMemoryTrim(20, inActiveGameplay: true) == GcTuningPatch.MemoryTrimAction.Ignore,
+            "UI_HIDDEN (20) must be ignored.");
+        Assert(GcTuningPatch.ClassifyAndroidMemoryTrim(5, inActiveGameplay: true) == GcTuningPatch.MemoryTrimAction.Ignore,
+            "RUNNING_MODERATE (5) must be ignored.");
+
+        // #45: RUNNING_LOW (10), RUNNING_CRITICAL (15), MODERATE (60), COMPLETE (80) always trim pools.
+        Assert(GcTuningPatch.ClassifyAndroidMemoryTrim(10, inActiveGameplay: true) == GcTuningPatch.MemoryTrimAction.TrimNonCritical,
+            "RUNNING_LOW (10) must be TrimNonCritical.");
+        Assert(GcTuningPatch.ShouldTrimPoolsForAndroidMemoryTrim(10),
+            "RUNNING_LOW (10) must trim pools.");
+        Assert(GcTuningPatch.ClassifyAndroidMemoryTrim(15, inActiveGameplay: true) == GcTuningPatch.MemoryTrimAction.TrimCritical,
+            "RUNNING_CRITICAL (15) must be TrimCritical.");
+        Assert(GcTuningPatch.ShouldTrimPoolsForAndroidMemoryTrim(15),
+            "RUNNING_CRITICAL (15) must trim pools even during active gameplay.");
+        Assert(GcTuningPatch.ClassifyAndroidMemoryTrim(60, inActiveGameplay: true) == GcTuningPatch.MemoryTrimAction.TrimCritical,
+            "MODERATE (60) must be TrimCritical.");
+        Assert(GcTuningPatch.ClassifyAndroidMemoryTrim(80, inActiveGameplay: true) == GcTuningPatch.MemoryTrimAction.TrimCritical,
+            "COMPLETE (80) must be TrimCritical.");
+        Assert(GcTuningPatch.ShouldTrimPoolsForAndroidMemoryTrim(80),
+            "COMPLETE (80) must trim pools.");
+    }
+
+    private static void TestGcTuningGameplayPressureCadence()
+    {
+        // #45: Verify elapsed-tick cadence triggers across ALL 8 initial mod-8 offsets and uint wraparound.
+        uint[] initialTicks = { 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, uint.MaxValue - 500u };
+        foreach (uint startTick in initialTicks)
+        {
+            uint lastGameTick = 0;
+            bool hasLast = false;
+            long lastMs = 0;
+            long nowMs = 100_000;
+            int fired = 0;
+
+            for (int step = 0; step < 16; step++)
+            {
+                uint currentTick = unchecked(startTick + (uint)(step * 256));
+                if (GcTuningPatch.ShouldRunGameplayMemoryPressureCheck(currentTick, ref lastGameTick, ref hasLast, nowMs, ref lastMs))
+                {
+                    fired++;
+                }
+                nowMs += 4_267; // ~256 ticks at 60 FPS
+            }
+
+            Assert(fired >= 1, $"Memory pressure guard must fire for initial GameUpdateCount offset {startTick}.");
+        }
+    }
+
+    private static void TestTcpSocketTeardownFilter()
+    {
+        var sockEx = new SocketException(103);
+        var disposedEx = new ObjectDisposedException("TcpClient");
+        var wrappedIo = new IOException("aborted", sockEx);
+        var plainIo = new IOException("disk full");
+        var unrelated = new InvalidOperationException("bug");
+
+        Assert(TcpSocketTeardownGuard.IsExpectedSocketTeardownException(sockEx), "SocketException is expected teardown.");
+        Assert(TcpSocketTeardownGuard.IsExpectedSocketTeardownException(disposedEx), "ObjectDisposedException is expected teardown.");
+        Assert(TcpSocketTeardownGuard.IsExpectedSocketTeardownException(wrappedIo), "IOException(SocketException) is expected teardown.");
+        Assert(TcpSocketTeardownGuard.IsExpectedSocketTeardownException(new AggregateException(sockEx, disposedEx, wrappedIo)),
+            "AggregateException of socket teardown faults must be matched.");
+        Assert(!TcpSocketTeardownGuard.IsExpectedSocketTeardownException(plainIo), "Plain IOException must not be suppressed.");
+        Assert(!TcpSocketTeardownGuard.IsExpectedSocketTeardownException(unrelated), "Unrelated exception must not be suppressed.");
+        Assert(!TcpSocketTeardownGuard.IsExpectedSocketTeardownException(new AggregateException(sockEx, unrelated)),
+            "Mixed AggregateException must not be suppressed.");
+        Assert(!TcpSocketTeardownGuard.IsExpectedSocketTeardownException(null), "Null must return false.");
+
+        Task faulted = Task.FromException(sockEx);
+        TcpSocketTeardownGuard.ObserveAsyncResult(faulted);
+        Assert(faulted.IsFaulted, "Faulted task observed cleanly without throwing.");
+    }
+
+    private static void TestTextureAheadConcurrentForgetAccounting()
+    {
+        TextureAheadPatch.ForgetForTest();
+        int gen0 = TextureAheadPatch.CurrentGenerationForTest;
+
+        // Stale generation insert must be rejected without mutating _heldBytes.
+        Assert(TextureAheadPatch.TryStoreReadyForTest("a.xnb", 4096, gen0), "Current-gen insert should succeed.");
+        Assert(TextureAheadPatch.HeldBytesForTest == 4096, "HeldBytes must equal 4096 after insert.");
+        TextureAheadPatch.ForgetForTest();
+        Assert(TextureAheadPatch.HeldBytesForTest == 0, "HeldBytes must return to 0 after Forget.");
+        Assert(!TextureAheadPatch.TryStoreReadyForTest("stale.xnb", 4096, gen0), "Stale-gen insert must be rejected.");
+        Assert(TextureAheadPatch.HeldBytesForTest == 0, "HeldBytes must stay 0 after stale-gen reject.");
+
+        // Concurrent insert + consume + Forget stress test must never underflow or exceed 24 MiB.
+        const long budget = 24L * 1024L * 1024L;
+        int violations = 0;
+        using var cts = new CancellationTokenSource();
+        var tasks = new List<Task>();
+        for (int w = 0; w < 4; w++)
+        {
+            int workerId = w;
+            tasks.Add(Task.Run(() =>
+            {
+                for (int i = 0; i < 600 && !cts.IsCancellationRequested; i++)
+                {
+                    int gen = TextureAheadPatch.CurrentGenerationForTest;
+                    string key = $"tex_{workerId}_{i & 31}.xnb";
+                    TextureAheadPatch.TryStoreReadyForTest(key, 65536, gen);
+                    long held = TextureAheadPatch.HeldBytesForTest;
+                    if (held < 0 || held > budget)
+                    {
+                        Interlocked.Increment(ref violations);
+                    }
+                    if ((i & 3) == 0)
+                    {
+                        TextureAheadPatch.TryConsumeForTest(key);
+                    }
+                }
+            }));
+        }
+
+        tasks.Add(Task.Run(() =>
+        {
+            for (int i = 0; i < 200; i++)
+            {
+                TextureAheadPatch.ForgetForTest();
+                long held = TextureAheadPatch.HeldBytesForTest;
+                if (held < 0 || held > budget)
+                {
+                    Interlocked.Increment(ref violations);
+                }
+                Thread.Yield();
+            }
+        }));
+
+        Task.WaitAll(tasks.ToArray());
+        TextureAheadPatch.ForgetForTest();
+        Assert(violations == 0, $"TextureAhead HeldBytes violated [0..24MiB] {violations} time(s).");
+        Assert(TextureAheadPatch.HeldBytesForTest == 0, $"HeldBytes must be 0 after final Forget, got {TextureAheadPatch.HeldBytesForTest}.");
+        Assert(TextureAheadPatch.ReadyCountForTest == 0, "Ready dictionary must be empty after final Forget.");
+    }
+
+    private static void TestHostSessionLazyReadBuffers()
+    {
+        var buffers = new MessageBuffer[257];
+        var clients = new RemoteClient[256];
+        for (int i = 0; i < clients.Length; i++)
+        {
+            // Avoid Terraria.Main..cctor() inside RemoteClient..ctor() in headless unit tests.
+            clients[i] = (RemoteClient)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(RemoteClient));
+        }
+        Action<RemoteClient> headlessReset = c =>
+        {
+            c.IsActive = false;
+            c.State = 0;
+            buffers[c.Id]?.Reset();
+        };
+
+        HostSession.PrepareHostSlots(ref buffers, ref clients, hostSlotIndex: 0, maxPlayerSlots: 4, resetClient: headlessReset);
+
+        // Only active slots [0..3] + broadcast slot 256 should be allocated when buffers start null.
+        for (int i = 0; i < 4; i++)
+        {
+            Assert(buffers[i] is not null, $"Active slot buffer {i} must be allocated.");
+        }
+        Assert(buffers[256] is not null, "Broadcast slot buffer 256 must be allocated.");
+        Assert(buffers[100] is null, "Unused slot buffer 100 must stay null until needed.");
+
+        // Zero upfront ReadBuffer allocations across all 256 clients.
+        for (int i = 0; i < 256; i++)
+        {
+            Assert(clients[i] is not null, $"Client {i} must exist.");
+            Assert(clients[i].ReadBuffer is null, $"Client {i} ReadBuffer must start null.");
+        }
+
+        // Re-running PrepareHostSlots reuses existing MessageBuffer instances in place.
+        MessageBuffer slot0Before = buffers[0];
+        HostSession.PrepareHostSlots(ref buffers, ref clients, hostSlotIndex: 0, maxPlayerSlots: 4, resetClient: headlessReset);
+        Assert(ReferenceEquals(slot0Before, buffers[0]), "Existing MessageBuffer must be reused in place.");
+
+        // Accepting a peer lazily allocates ReadBuffer; releasing nulls it.
+        HostSession.AttachAcceptedPeer(buffers, clients, slot: 1, socket: null!, resetClient: headlessReset);
+        Assert(clients[1].ReadBuffer is { Length: ushort.MaxValue }, "Accepted peer must lazily allocate 64 KiB ReadBuffer.");
+        Assert(clients[2].ReadBuffer is null, "Other idle slots must keep null ReadBuffer.");
+
+        HostSession.ReleasePeerReadBuffer(clients[1]);
+        Assert(clients[1].ReadBuffer is null, "Released peer ReadBuffer must be nulled.");
+    }
+
+    private static void TestThirtyFpsSpiralBreakerAndUnlimitedTargetFps()
+    {
+        // #48: Unlimited (0) maps to native panel ceiling (240), never stays at 60.
+        Assert(FrameRate.Patcher.ResolveNativeTargetFps(0) == 240, "Unlimited cap must map to 240 Hz ceiling.");
+        Assert(FrameRate.Patcher.ResolveNativeTargetFps(60) == 60, "60 FPS cap must map to 60.");
+        Assert(FrameRate.Patcher.ResolveNativeTargetFps(120) == 120, "120 FPS cap must map to 120.");
+
+        // #32: Two consecutive 33ms frames with >=2 updates and >=4ms FIFO present block must trigger breaker.
+        var breaker = new FrameRate.Patcher.ThirtyFpsSpiralBreaker();
+        Assert(!breaker.ObservePresent(1, 16.6, 2.0), "Normal 60 FPS frame must not trigger.");
+        Assert(!breaker.ObservePresent(2, 33.2, 10.1), "First locked frame arms counter without triggering yet.");
+        Assert(breaker.ObservePresent(2, 33.3, 9.8), "Second consecutive 30 FPS VSync-locked frame must trigger breaker.");
+        // Cooldown prevents spamming resets on truly slow hardware.
+        Assert(!breaker.ObservePresent(2, 33.3, 10.0), "Cooldown must suppress immediate re-trigger.");
+
+        // Truly CPU/GPU bound frame (presentMs < 4.0) must not false-trigger.
+        breaker.Reset();
+        Assert(!breaker.ObservePresent(2, 35.0, 0.8), "CPU-bound frame must not trigger breaker.");
+        Assert(!breaker.ObservePresent(2, 35.0, 0.8), "Consecutive CPU-bound frames must not trigger breaker.");
+
+        // #32 (FrameSkipMode.On): Fixed-timestep catch-up debt lives in FNA Game.accumulatedElapsedTime.
+        var fakeGame = (Microsoft.Xna.Framework.Game)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(
+            typeof(Microsoft.Xna.Framework.Game));
+        var accumField = typeof(Microsoft.Xna.Framework.Game).GetField(
+            "accumulatedElapsedTime",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        fakeGame.IsFixedTimeStep = true;
+        accumField.SetValue(fakeGame, TimeSpan.FromMilliseconds(33.3));
+        FrameRate.Patcher.ClearFixedStepCatchUpDebt(fakeGame);
+        Assert((TimeSpan)accumField.GetValue(fakeGame)! == TimeSpan.Zero, "Fixed-timestep catch-up debt must be cleared.");
+
+        fakeGame.IsFixedTimeStep = false;
+        accumField.SetValue(fakeGame, TimeSpan.FromMilliseconds(33.3));
+        FrameRate.Patcher.ClearFixedStepCatchUpDebt(fakeGame);
+        Assert((TimeSpan)accumField.GetValue(fakeGame)! == TimeSpan.FromMilliseconds(33.3), "Non-fixed-timestep Game must leave accumulatedElapsedTime untouched.");
+    }
+
+    private static void TestFullscreenPortraitNormalization()
+    {
+        // #34: Inverted portrait backbuffer on landscape surface must be normalized back to landscape.
+        Assert(FullscreenPresentPatch.TryNormalizePortraitBackBufferSize(722, 1567, 2848, 1312, out int w, out int h) &&
+               w == 1567 && h == 722,
+            "Portrait 722x1567 on landscape 2848x1312 must swap to 1567x722.");
+        Assert(!FullscreenPresentPatch.TryNormalizePortraitBackBufferSize(1567, 722, 2848, 1312, out w, out h) &&
+               w == 1567 && h == 722,
+            "Landscape backbuffer on landscape surface must stay untouched.");
+        Assert(!FullscreenPresentPatch.TryNormalizePortraitBackBufferSize(722, 1567, 1312, 2848, out w, out h) &&
+               w == 722 && h == 1567,
+            "Portrait backbuffer on genuine portrait surface must stay untouched.");
+    }
+
+    private static void TestRenderTargetAllSceneEdges()
+    {
+        // #24: sceneTile2Pos, sceneBackgroundPos, and sceneWaterPos must trigger approaching-edge when non-empty.
+        var screen = new Vector2(1000f, 1000f);
+        var centered = new Vector2(808f, 808f); // center = 808 + 192 = 1000
+        var drifted = new Vector2(700f, 808f);  // center = 892, delta = 108 >= 192 * 0.45 (86.4)
+
+        Assert(!RenderTargetCachePatch.IsAnyTargetApproachingEdge(
+            screen, 192, centered, centered, centered, false, centered, false, centered, false),
+            "All centered targets must not report approaching edge.");
+
+        Assert(RenderTargetCachePatch.IsAnyTargetApproachingEdge(
+            screen, 192, centered, drifted, centered, false, centered, false, centered, false),
+            "Drifted tile2 target must report approaching edge.");
+
+        Assert(RenderTargetCachePatch.IsAnyTargetApproachingEdge(
+            screen, 192, centered, centered, centered, false, drifted, false, centered, false),
+            "Non-empty drifted background target must report approaching edge.");
+        Assert(!RenderTargetCachePatch.IsAnyTargetApproachingEdge(
+            screen, 192, centered, centered, centered, false, drifted, true, centered, false),
+            "Clean-empty background target must not force unpark.");
+
+        Assert(RenderTargetCachePatch.IsAnyTargetApproachingEdge(
+            screen, 192, centered, centered, centered, false, centered, false, drifted, false),
+            "Non-empty drifted water target must report approaching edge.");
+        Assert(!RenderTargetCachePatch.IsAnyTargetApproachingEdge(
+            screen, 192, centered, centered, centered, false, centered, false, drifted, true),
+            "Clean-empty water target must not force unpark.");
+    }
+
+    private static void TestLiquidPrepareSameTickReuse()
+    {
+        // #44: Same-tick/same-area/same-epoch PrepareDraw reuses prepared cache.
+        var area = new Rectangle(100, 200, 120, 80);
+        Assert(EngineFastPathPatch.CanReusePreparedLiquid(true, true, area, area, 500u, 500u, 7, 7, area),
+            "Identical tick/area/epoch must reuse prepared liquid cache.");
+        Assert(!EngineFastPathPatch.CanReusePreparedLiquid(true, true, area, area, 500u, 501u, 7, 7, area),
+            "New game tick must re-prepare liquid.");
+        Assert(!EngineFastPathPatch.CanReusePreparedLiquid(true, true, area, area, 500u, 500u, 7, 8, area),
+            "Tile mutation epoch change must re-prepare liquid.");
+        Assert(!EngineFastPathPatch.CanReusePreparedLiquid(true, true, area, new Rectangle(101, 200, 120, 80), 500u, 500u, 7, 7, area),
+            "Moved drawArea must re-prepare liquid.");
+    }
+
+    private static void TestTopologyClassifierAndFlagshipPreset()
+    {
+        // #47: Homogeneous 8x 2.0-2.3 GHz LITTLE SoCs must NOT be classified as all-big.
+        int[] littleCaps = { 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024 };
+        int[] littleFreqs = { 2_300_000, 2_300_000, 2_300_000, 2_300_000, 1_800_000, 1_800_000, 1_800_000, 1_800_000 };
+        Assert(!ParallelAndLockPatch.ClassifyAllBigTopology(littleCaps, littleFreqs),
+            "Homogeneous all-LITTLE 2.3 GHz SoC must not be classified as all-big.");
+
+        // Big.LITTLE flagship (SD 8 Gen 2/3) with LITTLE cluster capacity < 55% must stay big.LITTLE.
+        int[] bigLittleCaps = { 380, 380, 380, 750, 750, 750, 750, 1024 };
+        int[] bigLittleFreqs = { 2_016_000, 2_016_000, 2_016_000, 2_803_200, 2_803_200, 2_803_200, 2_803_200, 3_187_200 };
+        Assert(!ParallelAndLockPatch.ClassifyAllBigTopology(bigLittleCaps, bigLittleFreqs),
+            "big.LITTLE SD 8 Gen 2/3 with A510/A520 LITTLE cluster must stay big.LITTLE.");
+
+        // True all-big flagship (Dimensity 9300 / SD 8 Elite) must be classified all-big.
+        int[] allBigCaps = { 620, 620, 620, 620, 920, 920, 920, 1024 };
+        int[] allBigFreqs = { 2_000_000, 2_000_000, 2_000_000, 2_000_000, 2_850_000, 2_850_000, 2_850_000, 3_250_000 };
+        Assert(ParallelAndLockPatch.ClassifyAllBigTopology(allBigCaps, allBigFreqs),
+            "All-big 3.25 GHz Dimensity 9300/SD 8 Elite must be classified all-big.");
+
+        // #47: Flagship preset must enable BigLittleParallelTuning (zero-alloc pooled ParallelBatch).
+        Assert(PerfConfig.CreateFlagshipPreset().BigLittleParallelTuning,
+            "Flagship preset must enable BigLittleParallelTuning.");
+
+        // #14: BigLittle min items parser clamps and falls back cleanly.
+        Assert(ParallelAndLockPatch.ParseBigLittleMinItems(null) == ParallelAndLockPatch.MinItemsPerWorker, "Null env keeps default.");
+        Assert(ParallelAndLockPatch.ParseBigLittleMinItems("64") == 64, "Explicit A/B override 64 parses cleanly.");
+        Assert(ParallelAndLockPatch.ComputeTunedWorkerCount(160, 8, false, isAllBigOverride: true) == 3, "All-big fans out 160 items across 3 workers.");
+        Assert(ParallelAndLockPatch.ComputeTunedWorkerCount(160, 8, false, isAllBigOverride: false, bigLittleMinItemsOverride: 4096) == 1, "big.LITTLE default keeps 160 items inline.");
+    }
+
+    private static void TestDeferredCombatJitPacing()
+    {
+        // #23: DeferredCombat keeps warming gently during gameplay instead of pausing forever.
+        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: false)
+               == ModLoadFastPathPatch.DeferredJitPace.Throttle,
+            "Combat methods must continue in Throttle pace during gameplay.");
+        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(100, 100, inGameMenu: false, isModLoaderLoading: false, isGamePaused: false)
+               == ModLoadFastPathPatch.DeferredJitPace.Pause,
+            "Cold methods past combatCount must pause during active gameplay.");
+        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(100, 100, inGameMenu: true, isModLoaderLoading: false, isGamePaused: false)
+               == ModLoadFastPathPatch.DeferredJitPace.Full,
+            "Menu runs at Full background pace.");
+        Assert(ModLoadFastPathPatch.ComputeDeferredJitPace(0, 100, inGameMenu: true, isModLoaderLoading: true, isGamePaused: false)
+               == ModLoadFastPathPatch.DeferredJitPace.Pause,
+            "ModLoader loading must pause deferred trickle.");
+    }
+
+    private static void TestShaderWarmupBudgetAndVulkanCacheThreshold()
+    {
+        // #37: Budget helper stops immediately at frameBudgetMs, skipRequested, or cap.
+        Assert(ShaderWarmupPatch.HasWarmupBudgetRemaining(10, 45, 0, 10, true, false), "Within budget must continue.");
+        Assert(!ShaderWarmupPatch.HasWarmupBudgetRemaining(45, 45, 0, 10, true, false), "Elapsed >= frameBudgetMs must yield.");
+        Assert(!ShaderWarmupPatch.HasWarmupBudgetRemaining(5, 45, 0, 10, true, true), "Orbit skip request must yield.");
+
+        // #54: Vulkan warm-cache threshold matches SDL3 256 KiB ceiling and scales down for small packs.
+        Assert(ShaderWarmupPatch.ComputeMinWarmVulkanCacheBytes(0) == 16L * 1024L, "Vanilla floor must be 16 KiB.");
+        Assert(ShaderWarmupPatch.ComputeMinWarmVulkanCacheBytes(5) == 64L * 1024L, "Small pack floor must be 64 KiB.");
+        Assert(ShaderWarmupPatch.ComputeMinWarmVulkanCacheBytes(40) == 256L * 1024L, "Large pack ceiling must match SDL3 256 KiB.");
+
+        string tmpPath = Path.Combine(Path.GetTempPath(), $"vk_cache_test_{Guid.NewGuid():N}.bin");
+        try
+        {
+            byte[] valid = new byte[32 * 1024];
+            BitConverter.TryWriteBytes(valid.AsSpan(0, 4), ShaderWarmupPatch.ExpectedVulkanCacheMagic);
+            BitConverter.TryWriteBytes(valid.AsSpan(4, 4), 2u);
+            File.WriteAllBytes(tmpPath, valid);
+            Assert(ShaderWarmupPatch.IsWarmVulkanCacheFile(tmpPath, 16 * 1024, ShaderWarmupPatch.ExpectedVulkanCacheMagic, 2u),
+                "Valid 32 KiB VKPC v2 cache must pass vanilla threshold.");
+            Assert(!ShaderWarmupPatch.IsWarmVulkanCacheFile(tmpPath, 64 * 1024, ShaderWarmupPatch.ExpectedVulkanCacheMagic, 2u),
+                "32 KiB cache below 64 KiB threshold must fail.");
+
+            BitConverter.TryWriteBytes(valid.AsSpan(4, 4), 1u);
+            File.WriteAllBytes(tmpPath, valid);
+            Assert(!ShaderWarmupPatch.IsWarmVulkanCacheFile(tmpPath, 16 * 1024, ShaderWarmupPatch.ExpectedVulkanCacheMagic, 2u),
+                "VKPC v1 cache must fail minVersion=2 check.");
+        }
+        finally
+        {
+            try { File.Delete(tmpPath); } catch { }
+        }
+    }
+
+    private static void TestBackgroundDimensionGuard()
+    {
+        // #20: Ensure backgroundHeight[2] and half-size background slots are populated cleanly.
+        int[] widths = new int[300];
+        int[] heights = new int[300];
+        WorldRenderFastPathPatch.ApplyLoadedBackgroundDimensions(2, 160, 96, widths, heights);
+        Assert(widths[2] == 160 && heights[2] == 96, "Slot 2 dimensions must be populated from loaded texture.");
+
+        // Existing positive values must not be overwritten.
+        WorldRenderFastPathPatch.ApplyLoadedBackgroundDimensions(2, 320, 192, widths, heights);
+        Assert(widths[2] == 160 && heights[2] == 96, "Positive slot 2 dimensions must stay unchanged.");
+
+        // Half-size background IDs (e.g. 219) follow vanilla /2 rule.
+        WorldRenderFastPathPatch.ApplyLoadedBackgroundDimensions(219, 320, 192, widths, heights);
+        Assert(widths[219] == 160 && heights[219] == 96, "Slot 219 dimensions must be halved.");
+    }
+
+    private static void TestRenderTargetPerPhaseDirtyAndMpCache()
+    {
+        // #21: Clearing dirty mask on renderCount=0 must NOT clear pending PhaseWallsMask (phase 1).
+        int mask = RenderTargetCachePatch.ComputeEmptyTransitionDirtyMask(
+            waterCleanEmpty: false,
+            bgCleanEmpty: false,
+            wallCleanEmpty: true,
+            blackCleanEmpty: false,
+            hasTiles: false,
+            hasWalls: true,
+            hasLiquid: false,
+            isAboveSurface: true);
+        Assert(mask == RenderTargetCachePatch.PhaseWallsMask, "Wall transition must set PhaseWallsMask.");
+
+        mask = RenderTargetCachePatch.ClearRenderedPhase(mask, renderCount: 0);
+        Assert(mask == RenderTargetCachePatch.PhaseWallsMask, "Rendering phase 0 (Tiles) must not clear PhaseWallsMask.");
+        mask = RenderTargetCachePatch.ClearRenderedPhase(mask, renderCount: 2);
+        Assert(mask == RenderTargetCachePatch.PhaseWallsMask, "Rendering phase 2 (Bg/Water) must not clear PhaseWallsMask.");
+        mask = RenderTargetCachePatch.ClearRenderedPhase(mask, renderCount: 1);
+        Assert(mask == 0, "Rendering phase 1 (Walls) must clear PhaseWallsMask.");
+
+        // #22: MP client tile scan cache must respect mutation epoch and bounded TTL despite Liquid.numLiquid == 0.
+        Assert(RenderTargetCachePatch.CanReuseViewportTileScanCache(true, 0, 5, 5, netMode: 1, numLiquid: 0, 100u, 110u),
+            "MP client within TTL and matching epoch can reuse scan cache.");
+        Assert(!RenderTargetCachePatch.CanReuseViewportTileScanCache(true, 0, 5, 6, netMode: 1, numLiquid: 0, 100u, 101u),
+            "MP client epoch bump must invalidate scan cache immediately.");
+        Assert(!RenderTargetCachePatch.CanReuseViewportTileScanCache(true, 0, 5, 5, netMode: 1, numLiquid: 0, 100u, 120u),
+            "MP client scan cache must expire after TTL even when Liquid.numLiquid == 0.");
+        Assert(RenderTargetCachePatch.CanReuseViewportTileScanCache(true, 0, 5, 5, netMode: 0, numLiquid: 0, 100u, 500u),
+            "SP dry scan cache stays valid while epoch matches and Liquid.numLiquid == 0.");
+        Assert(!RenderTargetCachePatch.CanReuseViewportTileScanCache(true, 0, 5, 5, netMode: 0, numLiquid: 3, 100u, 101u),
+            "SP active liquids must invalidate dry scan cache.");
+    }
+
+    private static void TestMpLiquidScanAndAdjTilesCache()
+    {
+        // #22: MP message classification & liquid scan cache rules.
+        Assert(EngineFastPathPatch.IsMpTileOrLiquidMutationMessage(MessageID.LiquidUpdate, out bool liq) && liq,
+            "LiquidUpdate (48) must trigger liquid mutation.");
+        Assert(EngineFastPathPatch.IsMpTileOrLiquidMutationMessage(MessageID.TileSection, out liq) && liq,
+            "TileSection (10) must trigger liquid+tile mutation.");
+        Assert(EngineFastPathPatch.IsMpTileOrLiquidMutationMessage(MessageID.PaintWall, out liq) && !liq,
+            "PaintWall (64) must trigger non-liquid tile mutation.");
+        Assert(!EngineFastPathPatch.IsMpTileOrLiquidMutationMessage(MessageID.SyncPlayer, out _),
+            "Unrelated SyncPlayer message must not trigger tile mutation.");
+
+        var area = new Rectangle(10, 20, 80, 50);
+        Assert(EngineFastPathPatch.CanReuseLiquidScanCache(true, area, area, 500u, 500u, 3, 3, true, netMode: 1, numLiquid: 0),
+            "Same-tick MP reuse keeps Sunken Sea dedup active when epoch matches.");
+        Assert(!EngineFastPathPatch.CanReuseLiquidScanCache(true, area, area, 500u, 500u, 3, 4, true, netMode: 1, numLiquid: 0),
+            "Mid-tick liquid epoch bump must invalidate same-tick scan cache.");
+        Assert(!EngineFastPathPatch.CanReuseLiquidScanCache(true, area, area, 500u, 501u, 3, 3, false, netMode: 1, numLiquid: 0),
+            "MP client must not reuse cross-tick dry scan cache based on Liquid.numLiquid == 0.");
+        Assert(EngineFastPathPatch.CanReuseLiquidScanCache(true, area, area, 500u, 505u, 3, 3, false, netMode: 0, numLiquid: 0),
+            "SP dry scan cache can reuse across ticks when Liquid.numLiquid == 0.");
+
+        // #26: Player.AdjTiles cache invalidates on biome flags, liquid epoch, active liquid, or inventory open.
+        Assert(EngineFastPathPatch.CanReuseAdjTilesCache(true, false, 1, 1, 2, 2, 50, 50, 60, 60, false, false, 0, 0, 0, 100u, 110u),
+            "Matching AdjTiles key must reuse cache.");
+        Assert(!EngineFastPathPatch.CanReuseAdjTilesCache(true, false, 1, 1, 2, 3, 50, 50, 60, 60, false, false, 0, 0, 0, 100u, 101u),
+            "Liquid epoch bump must invalidate AdjTiles cache.");
+        Assert(!EngineFastPathPatch.CanReuseAdjTilesCache(true, false, 1, 1, 2, 2, 50, 50, 60, 60, false, false, 0, 2, 0, 100u, 101u),
+            "ZoneGraveyard/ZoneSnow change must invalidate AdjTiles cache.");
+        Assert(!EngineFastPathPatch.CanReuseAdjTilesCache(true, false, 1, 1, 2, 2, 50, 50, 60, 60, false, false, 0, 0, 1, 100u, 101u),
+            "Active Liquid.numLiquid > 0 must invalidate AdjTiles cache.");
+    }
+
+    private static void TestZoomedItemCullBounds()
+    {
+        // #30: Zoomed-out view (zoom=0.5) must expand item cull bounds beyond unzoomed screenWidth/screenHeight.
+        EntityAndLightingFastPathPatch.ComputeZoomedItemCullBounds(
+            new Vector2(1000f, 500f), 800, 400, null, null, new Vector2(0.5f, 0.5f), 256f,
+            out float minX, out float minY, out float maxX, out float maxY);
+        // extraX = 800 * (2 - 1) * 0.5 = 400 -> minX = 1000 - 400 - 256 = 344, maxX = 1800 + 400 + 256 = 2456
+        Assert(MathF.Abs(minX - 344f) < 0.01f && MathF.Abs(maxX - 2456f) < 0.01f,
+            $"Zoom 0.5 X bounds must expand to [344, 2456], got [{minX}, {maxX}].");
+        Assert(MathF.Abs(minY - 44f) < 0.01f && MathF.Abs(maxY - 1356f) < 0.01f,
+            $"Zoom 0.5 Y bounds must expand to [44, 1356], got [{minY}, {maxY}].");
+    }
+
+    private static void TestTileStreamingVelocityRestoreGuard()
+    {
+        // #28: Do not overwrite knockback, grapple, death, or teleport velocity on PostUpdate.
+        var pos = new Vector2(100f, 200f);
+        Assert(MultiplayerPerfPatch.ShouldRestoreHeldVelocity(true, false, false, true, Vector2.Zero, pos, pos),
+            "Normal held stationary player should restore velocity.");
+        Assert(!MultiplayerPerfPatch.ShouldRestoreHeldVelocity(true, false, false, true, new Vector2(8f, -4f), pos, pos),
+            "Knockback/grapple velocity change must not be overwritten.");
+        Assert(!MultiplayerPerfPatch.ShouldRestoreHeldVelocity(true, false, false, true, Vector2.Zero, new Vector2(400f, 200f), pos),
+            "Teleported player must not have pre-freeze velocity restored.");
+        Assert(!MultiplayerPerfPatch.ShouldRestoreHeldVelocity(true, true, false, true, Vector2.Zero, pos, pos),
+            "Dead player must not have pre-freeze velocity restored.");
+    }
+
+    private static void TestTouchInputFallbackHardwareMouseGuard()
+    {
+        // #38: Android must not latch hardware mouse from raw FNA Mouse.GetState() drift/scroll when nativeHardwareInputActive == false.
+        Assert(!TouchInputPatch.ShouldAcceptFallbackHardwareMouse(isAndroid: true, nativeHardwareInputActive: false, hwAnyButton: false, hwMoved: true, hwScrolled: true),
+            "Android without native hardware device must reject fallback mouse move/scroll.");
+        Assert(TouchInputPatch.ShouldAcceptFallbackHardwareMouse(isAndroid: true, nativeHardwareInputActive: true, hwAnyButton: false, hwMoved: false, hwScrolled: true),
+            "Android with active native hardware device accepts mouse scroll.");
+        Assert(TouchInputPatch.ShouldAcceptFallbackHardwareMouse(isAndroid: false, nativeHardwareInputActive: false, hwAnyButton: false, hwMoved: true, hwScrolled: false),
+            "Non-Android desktop preserves fallback mouse detection.");
+    }
+
+    private static void TestWaveDParticleTelemetryCleanupsAndPresets()
+    {
+        // #15: Pre-update dust cull skips zero dust, throttles low dust to every 4th tick, runs every tick under load.
+        Assert(!ParticleBudgetPatch.ShouldRunPreUpdateDustCull(prevActiveDust: 0, limit: 2000, gameUpdateCount: 0u),
+            "Zero previous active dust should skip pre-update cull scan.");
+        Assert(ParticleBudgetPatch.ShouldRunPreUpdateDustCull(prevActiveDust: 20, limit: 2000, gameUpdateCount: 4u),
+            "Low active dust runs pre-update cull on mod-4 ticks.");
+        Assert(!ParticleBudgetPatch.ShouldRunPreUpdateDustCull(prevActiveDust: 20, limit: 2000, gameUpdateCount: 5u),
+            "Low active dust skips pre-update cull on non-mod-4 ticks.");
+        Assert(ParticleBudgetPatch.ShouldRunPreUpdateDustCull(prevActiveDust: 1000, limit: 2000, gameUpdateCount: 5u),
+            "High active dust (>= limit/2) must cull every tick.");
+
+        // #31: Clean-empty mask formatting for [MobilePerfStats].
+        Assert(RenderTargetCachePatch.FormatCleanEmptyMask(0) == "0", "Empty mask 0 formats as '0'.");
+        Assert(RenderTargetCachePatch.FormatCleanEmptyMask(1) == "w", "Wall-only mask formats as 'w'.");
+        Assert(RenderTargetCachePatch.FormatCleanEmptyMask(5) == "wl", "Wall+liquid mask formats as 'wl'.");
+        Assert(RenderTargetCachePatch.FormatCleanEmptyMask(15) == "wblk", "All-empty mask formats as 'wblk'.");
+
+        // #61.4: ModLoader.Load exit restores GameplayInterruptible instead of leaving MODE_CONTENT.
+        var (loadingDone, modeDone) = AdpfPatch.ResolveGameStateAfterModLoadExit(remainingLoadingDepth: 0);
+        Assert(!loadingDone && modeDone == AndroidGameStateMode.GameplayInterruptible,
+            "ModLoader.Load exit with depth 0 must restore non-loading GameplayInterruptible.");
+        var (stillLoading, modeLoading) = AdpfPatch.ResolveGameStateAfterModLoadExit(remainingLoadingDepth: 1);
+        Assert(stillLoading && modeLoading == AndroidGameStateMode.GameplayInterruptible,
+            "ModLoader.Load exit with active world load must keep loading=true in GameplayInterruptible.");
+
+        // #61.5: SmartCursor exclusion includes Gravedigger's Shovel (4711).
+        var shovel = new Item { type = 4711, damage = 12, stack = 1, createTile = -1, tileWand = -1 };
+        Assert(!UiAndInventoryFastPathPatch.IsPureCombatWeaponForSmartCursor(shovel),
+            "Gravedigger's Shovel (4711) must not be treated as a pure combat weapon.");
+
+        // #61.7: FrameStatistics phase hooks only install when diagnostics are explicitly enabled.
+        Assert(!FrameStatistics.ShouldInstallPhaseHooks(_ => null),
+            "Phase hooks must stay off when no diagnostics env var is set.");
+        Assert(FrameStatistics.ShouldInstallPhaseHooks(k => k == "TML_RENDER_DIAGNOSTICS" ? "1" : null),
+            "TML_RENDER_DIAGNOSTICS=1 must enable phase hooks.");
+        Assert(FrameStatistics.ShouldInstallPhaseHooks(k => k == "TML_VULKAN_DIAGNOSTICS" ? "1" : null),
+            "TML_VULKAN_DIAGNOSTICS=1 must enable phase hooks.");
+        Assert(FrameStatistics.ShouldInstallPhaseHooks(k => k == "TML_PERF_PHASE_STATS" ? "true" : null),
+            "TML_PERF_PHASE_STATS=true must enable phase hooks.");
+
+        // #63: Rebalanced Low / Mid / Flagship PerfConfig presets.
+        PerfConfig low = PerfConfig.CreateLowPreset();
+        Assert(!low.BackgroundXnbPreload && !low.ReplayEntityDraws && !low.SplitTicks && !low.BlurLightInBackground && low.WeakPcMode,
+            "Low preset must disable background XNB preload / high-FPS-only features and enable WeakPcMode.");
+        Assert(low.RenderTargetCadence == 3 && low.LightingUpdateBudget == 2,
+            "Low preset must retain RenderTargetCadence=3 and LightingUpdateBudget=2.");
+
+        PerfConfig mid = PerfConfig.CreateRecommendedPreset();
+        Assert(mid.RenderTargetCadence == 2 && mid.BigLittleParallelTuning,
+            "Mid (recommended) preset must use RenderTargetCadence=2 and BigLittleParallelTuning=true.");
+
+        PerfConfig flagship = PerfConfig.CreateFlagshipPreset();
+        Assert(flagship.BigLittleParallelTuning && flagship.OffscreenDustCulling && flagship.OffscreenGoreCulling &&
+               flagship.ThermalAutoStepDown && flagship.EffectiveThermalStepDownMode == PerfConfig.ThermalModeLight,
+            "Flagship preset must enable offscreen dust/gore culling, light thermal step-down, and BigLittleParallelTuning.");
     }
 
     private static void Assert(bool condition, string message)

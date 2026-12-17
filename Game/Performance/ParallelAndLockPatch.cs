@@ -59,6 +59,9 @@ public static class ParallelAndLockPatch
     internal const int AllBigMinItemsPerWorker = 48;
     internal const int MaxBigLittleWorkers = 3;
     internal const int MaxAllBigWorkers = 4;
+    internal const int AllBigMinPeakFreqKHz = 2_500_000;
+    internal const int AllBigMinCoreFreqKHz = 1_800_000;
+    private static readonly int ConfiguredBigLittleMinItems = ReadBigLittleMinItemsEnv();
     private static readonly bool IsAllBigSoc = DetectAllBigTopology();
     internal const int DefaultVanillaProjFluff = 480;
     internal const int OffscreenVisualDrawMargin = 400;
@@ -662,7 +665,7 @@ public static class ParallelAndLockPatch
             }
 
             created.Insert(0, new StateResetDisposable());
-            int effectiveMinItems = IsAllBigSoc ? AllBigMinItemsPerWorker : MinItemsPerWorker;
+            int effectiveMinItems = IsAllBigSoc ? AllBigMinItemsPerWorker : ConfiguredBigLittleMinItems;
             int effectiveMaxWorkers = IsAllBigSoc ? MaxAllBigWorkers : MaxBigLittleWorkers;
             Console.WriteLine(
                 $"[MobilePerfParallelLock] Active: parallelTune={(needParallel ? "on" : "off")} " +
@@ -694,26 +697,100 @@ public static class ParallelAndLockPatch
         FastParallel.For(fromInclusive, toExclusive, callback, context);
     }
 
-    internal static int ComputeTunedWorkerCount(int range, int processorCount, bool forceOnCallingThread)
+    internal static int ParseBigLittleMinItems(string? rawValue)
+    {
+        if (!string.IsNullOrWhiteSpace(rawValue) &&
+            int.TryParse(rawValue.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) &&
+            parsed > 0)
+        {
+            return Math.Clamp(parsed, 16, 65536);
+        }
+
+        return MinItemsPerWorker;
+    }
+
+    private static int ReadBigLittleMinItemsEnv() =>
+        ParseBigLittleMinItems(Environment.GetEnvironmentVariable("TML_PERF_PARALLEL_MIN_ITEMS"));
+
+    internal static int ComputeTunedWorkerCount(
+        int range,
+        int processorCount,
+        bool forceOnCallingThread,
+        bool? isAllBigOverride = null,
+        int? bigLittleMinItemsOverride = null)
     {
         if (forceOnCallingThread || range <= 0 || processorCount <= 2)
         {
             return 1;
         }
 
-        int maxCoreWorkers = IsAllBigSoc ? MaxAllBigWorkers : MaxBigLittleWorkers;
-        int minItems = IsAllBigSoc ? AllBigMinItemsPerWorker : MinItemsPerWorker;
+        bool allBig = isAllBigOverride ?? IsAllBigSoc;
+        int maxCoreWorkers = allBig ? MaxAllBigWorkers : MaxBigLittleWorkers;
+        int minItems = allBig ? AllBigMinItemsPerWorker : (bigLittleMinItemsOverride ?? ConfiguredBigLittleMinItems);
         int maxByCores = processorCount >= 6
             ? maxCoreWorkers
             : processorCount >= 4 ? 2 : 1;
 
-        int maxByWork = range / minItems;
+        int maxByWork = range / Math.Max(1, minItems);
         if (maxByWork <= 1)
         {
             return 1;
         }
 
         return Math.Min(maxByCores, Math.Min(maxByWork, range));
+    }
+
+    internal static bool ClassifyAllBigTopology(ReadOnlySpan<int> capacities, ReadOnlySpan<int> maxFreqsKHz)
+    {
+        if (maxFreqsKHz.Length < 4)
+        {
+            return false;
+        }
+
+        int minFreq = int.MaxValue;
+        int maxFreq = 0;
+        for (int i = 0; i < maxFreqsKHz.Length; i++)
+        {
+            int freq = maxFreqsKHz[i];
+            if (freq <= 0)
+            {
+                return false;
+            }
+            if (freq < minFreq) minFreq = freq;
+            if (freq > maxFreq) maxFreq = freq;
+        }
+
+        // Guard against homogeneous all-LITTLE 8-core SoCs (e.g. Helio G25/G35/G37, Unisoc SC9863A, SD 439)
+        // whose cores have identical capacity/clock (100% >= 55%) but low peak frequency.
+        if (maxFreq < AllBigMinPeakFreqKHz || minFreq < AllBigMinCoreFreqKHz)
+        {
+            return false;
+        }
+
+        if (capacities.Length == maxFreqsKHz.Length)
+        {
+            int minCap = int.MaxValue;
+            int maxCap = 0;
+            bool validCaps = true;
+            for (int i = 0; i < capacities.Length; i++)
+            {
+                int cap = capacities[i];
+                if (cap <= 0)
+                {
+                    validCaps = false;
+                    break;
+                }
+                if (cap < minCap) minCap = cap;
+                if (cap > maxCap) maxCap = cap;
+            }
+
+            if (validCaps && maxCap > 0)
+            {
+                return (long)minCap * 100L >= (long)maxCap * 55L;
+            }
+        }
+
+        return (long)minFreq * 100L >= (long)maxFreq * 55L;
     }
 
     private static bool DetectAllBigTopology()
@@ -725,14 +802,21 @@ public static class ParallelAndLockPatch
                 return false;
             }
 
-            // Trust kernel cpu_capacity when readable across all cores; only fall back to max clock
-            // when cpu_capacity is unavailable (clock ratio alone false-positives SD 8 Gen 1/2/3).
-            if (TryEvaluateAllBigScores("cpu_capacity", out bool isAllBig))
+            int limit = Math.Clamp(Environment.ProcessorCount, 0, 32);
+            if (limit < 4)
             {
-                return isAllBig;
+                return false;
             }
 
-            return TryEvaluateAllBigScores("cpufreq/cpuinfo_max_freq", out isAllBig) && isAllBig;
+            Span<int> freqs = stackalloc int[limit];
+            if (!TryReadCpuAttributes("cpufreq/cpuinfo_max_freq", freqs))
+            {
+                return false;
+            }
+
+            Span<int> caps = stackalloc int[limit];
+            bool hasCaps = TryReadCpuAttributes("cpu_capacity", caps);
+            return ClassifyAllBigTopology(hasCaps ? caps : ReadOnlySpan<int>.Empty, freqs);
         }
         catch
         {
@@ -740,14 +824,9 @@ public static class ParallelAndLockPatch
         }
     }
 
-    private static bool TryEvaluateAllBigScores(string attribute, out bool isAllBig)
+    private static bool TryReadCpuAttributes(string attribute, Span<int> dest)
     {
-        isAllBig = false;
-        int minScore = int.MaxValue;
-        int maxScore = 0;
-        int count = 0;
-        int limit = Math.Clamp(Environment.ProcessorCount, 0, 32);
-        for (int cpu = 0; cpu < limit; cpu++)
+        for (int cpu = 0; cpu < dest.Length; cpu++)
         {
             string path = $"/sys/devices/system/cpu/cpu{cpu}/{attribute}";
             if (!File.Exists(path))
@@ -755,23 +834,14 @@ public static class ParallelAndLockPatch
                 return false;
             }
 
-            if (!int.TryParse(File.ReadAllText(path).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int score) || score <= 0)
+            if (!int.TryParse(File.ReadAllText(path).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) || value <= 0)
             {
                 return false;
             }
 
-            if (score < minScore) minScore = score;
-            if (score > maxScore) maxScore = score;
-            count++;
+            dest[cpu] = value;
         }
 
-        if (count < 4 || maxScore <= 0)
-        {
-            return false;
-        }
-
-        // All-big SoCs keep every core >= 55% of peak core capacity/clock (no Cortex-A5xx LITTLE cluster).
-        isAllBig = (long)minScore * 100L >= (long)maxScore * 55L;
         return true;
     }
 

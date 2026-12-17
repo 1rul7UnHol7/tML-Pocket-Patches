@@ -806,6 +806,8 @@ internal static class SimulationAndWorldFastPathPatch
         return info.HasExternalDetours || info.HasExternalILHooks;
     }
 
+    internal static void OnWorldUnload() => ResetState();
+
     private static void ResetState()
     {
         AnimatingChests.Clear();

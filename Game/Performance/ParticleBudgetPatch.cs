@@ -54,6 +54,21 @@ public static class ParticleBudgetPatch
     private static bool _lowEndMargins;
     private static Func<AndroidThermalPressure>? _getThermalPressure;
     private static AndroidThermalPressure _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
+    private static int _lastObservedActiveDust = -1;
+    private static int _dustSpawnedSinceCull;
+    private static bool _viewportCacheInitialized;
+    private static bool _cachedViewportValid;
+    private static bool _cachedHasCamera;
+    private static float _cachedScreenX;
+    private static float _cachedScreenY;
+    private static int _cachedScreenWidth;
+    private static int _cachedScreenHeight;
+    private static float _cachedZoomX;
+    private static float _cachedZoomY;
+    private static float _cachedViewportLeft;
+    private static float _cachedViewportTop;
+    private static float _cachedViewportWidth;
+    private static float _cachedViewportHeight;
 
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config, Func<AndroidThermalPressure> getThermalPressure)
     {
@@ -232,9 +247,22 @@ public static class ParticleBudgetPatch
             ? SpecialDustCullMargin
             : (_lowEndMargins ? LowEndDustCullMargin : DefaultDustCullMargin);
 
+    internal static bool ShouldRunPreUpdateDustCull(int prevActiveDust, int limit, uint gameUpdateCount)
+    {
+        if (limit <= 0 || prevActiveDust <= 0)
+        {
+            return false;
+        }
+
+        int highPressureThreshold = Math.Max(128, limit / 2);
+        return prevActiveDust >= highPressureThreshold || (gameUpdateCount & 3u) == 0u;
+    }
+
     internal static bool TryGetViewport(out float left, out float top, out float width, out float height)
     {
-        if (Main.screenWidth <= 0 || Main.screenHeight <= 0)
+        int sw = Main.screenWidth;
+        int sh = Main.screenHeight;
+        if (sw <= 0 || sh <= 0)
         {
             left = 0f;
             top = 0f;
@@ -243,9 +271,31 @@ public static class ParticleBudgetPatch
             return false;
         }
 
-        if (Main.Camera is not null && Main.GameViewMatrix is not null)
+        float sx = Main.screenPosition.X;
+        float sy = Main.screenPosition.Y;
+        bool hasCamera = Main.Camera is not null && Main.GameViewMatrix is not null;
+        float zoomX = hasCamera ? Main.GameViewMatrix!.Zoom.X : 1f;
+        float zoomY = hasCamera ? Main.GameViewMatrix!.Zoom.Y : 1f;
+
+        if (_viewportCacheInitialized &&
+            _cachedHasCamera == hasCamera &&
+            _cachedScreenX == sx &&
+            _cachedScreenY == sy &&
+            _cachedScreenWidth == sw &&
+            _cachedScreenHeight == sh &&
+            _cachedZoomX == zoomX &&
+            _cachedZoomY == zoomY)
         {
-            Vector2 scaledSize = Main.Camera.ScaledSize;
+            left = _cachedViewportLeft;
+            top = _cachedViewportTop;
+            width = _cachedViewportWidth;
+            height = _cachedViewportHeight;
+            return _cachedViewportValid;
+        }
+
+        if (hasCamera)
+        {
+            Vector2 scaledSize = Main.Camera!.ScaledSize;
             if (scaledSize.X > 0f && scaledSize.Y > 0f)
             {
                 Vector2 scaledPos = Main.Camera.ScaledPosition;
@@ -253,15 +303,46 @@ public static class ParticleBudgetPatch
                 top = scaledPos.Y;
                 width = scaledSize.X;
                 height = scaledSize.Y;
+                CacheViewport(hasCamera, sx, sy, sw, sh, zoomX, zoomY, left, top, width, height, valid: true);
                 return true;
             }
         }
 
-        left = Main.screenPosition.X;
-        top = Main.screenPosition.Y;
-        width = Main.screenWidth;
-        height = Main.screenHeight;
+        left = sx;
+        top = sy;
+        width = sw;
+        height = sh;
+        CacheViewport(hasCamera, sx, sy, sw, sh, zoomX, zoomY, left, top, width, height, valid: true);
         return true;
+    }
+
+    private static void CacheViewport(
+        bool hasCamera,
+        float sx,
+        float sy,
+        int sw,
+        int sh,
+        float zoomX,
+        float zoomY,
+        float left,
+        float top,
+        float width,
+        float height,
+        bool valid)
+    {
+        _cachedHasCamera = hasCamera;
+        _cachedScreenX = sx;
+        _cachedScreenY = sy;
+        _cachedScreenWidth = sw;
+        _cachedScreenHeight = sh;
+        _cachedZoomX = zoomX;
+        _cachedZoomY = zoomY;
+        _cachedViewportLeft = left;
+        _cachedViewportTop = top;
+        _cachedViewportWidth = width;
+        _cachedViewportHeight = height;
+        _cachedViewportValid = valid;
+        _viewportCacheInitialized = true;
     }
 
     internal static bool IsPointWithinPaddedBounds(
@@ -358,7 +439,13 @@ public static class ParticleBudgetPatch
             }
         }
 
-        return orig(position, width, height, type, speedX, speedY, alpha, newColor, scale);
+        int index = orig(position, width, height, type, speedX, speedY, alpha, newColor, scale);
+        if (index < Main.maxDust)
+        {
+            _dustSpawnedSinceCull++;
+        }
+
+        return index;
     }
 
     private static void OnUpdateDust(UpdateDustOrig orig)
@@ -366,23 +453,37 @@ public static class ParticleBudgetPatch
         if (!Main.gameMenu &&
             !Main.gamePaused &&
             !Main.dedServ &&
-            Main.dust is not null &&
-            TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
+            Main.dust is not null)
         {
             int limit = Math.Min(Main.maxDustToDraw, Main.dust.Length);
-            for (int i = 0; i < limit; i++)
+            int estimatedActive = _lastObservedActiveDust < 0
+                ? limit
+                : _lastObservedActiveDust + _dustSpawnedSinceCull;
+            if (ShouldRunPreUpdateDustCull(estimatedActive, limit, Main.GameUpdateCount) &&
+                TryGetViewport(out float vLeft, out float vTop, out float vWidth, out float vHeight))
             {
-                Dust? d = Main.dust[i];
-                if (d is null || !d.active)
+                int remainingActive = 0;
+                for (int i = 0; i < limit; i++)
                 {
-                    continue;
+                    Dust? d = Main.dust[i];
+                    if (d is null || !d.active)
+                    {
+                        continue;
+                    }
+
+                    float margin = GetDustCullMargin(d.type);
+                    if (!IsPointWithinPaddedBounds(d.position, vLeft, vTop, vWidth, vHeight, margin))
+                    {
+                        d.active = false;
+                    }
+                    else
+                    {
+                        remainingActive++;
+                    }
                 }
 
-                float margin = GetDustCullMargin(d.type);
-                if (!IsPointWithinPaddedBounds(d.position, vLeft, vTop, vWidth, vHeight, margin))
-                {
-                    d.active = false;
-                }
+                _lastObservedActiveDust = remainingActive;
+                _dustSpawnedSinceCull = 0;
             }
         }
 
@@ -558,6 +659,10 @@ public static class ParticleBudgetPatch
         _lowEndMargins = false;
         _getThermalPressure = null;
         _lastLoggedThermalPressure = AndroidThermalPressure.Normal;
+        _lastObservedActiveDust = -1;
+        _dustSpawnedSinceCull = 0;
+        _viewportCacheInitialized = false;
+        _cachedViewportValid = false;
     }
 
     private sealed class StateResetDisposable : IDisposable

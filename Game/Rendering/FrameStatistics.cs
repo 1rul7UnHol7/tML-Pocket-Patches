@@ -66,10 +66,24 @@ internal static class FrameStatistics
     private static int worstGc0;
     private static int worstGc1;
     private static int worstGc2;
+    private static bool phaseHooksInstalled;
     private static (double Fps, double MeanMs, double LowFps, double P95Ms, double WorstMs) sample;
+
+    internal static bool ShouldInstallPhaseHooks() =>
+        ShouldInstallPhaseHooks(Environment.GetEnvironmentVariable);
+
+    internal static bool ShouldInstallPhaseHooks(Func<string, string?> getEnv) =>
+        IsTruthy(getEnv("TML_RENDER_DIAGNOSTICS")) ||
+        IsTruthy(getEnv("TML_VULKAN_DIAGNOSTICS")) ||
+        IsTruthy(getEnv("TML_PERF_PHASE_STATS"));
+
+    private static bool IsTruthy(string? value) =>
+        string.Equals(value, "1", StringComparison.Ordinal) ||
+        string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
 
     internal static void InstallPhaseHooks(List<IDisposable> hooks)
     {
+        phaseHooksInstalled = true;
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
         var order = new DetourConfig("app.com.tmlpocket.perf.framestats", priority: 1000);
         var outerOrder = new DetourConfig("app.com.tmlpocket.perf.framestats.outer", priority: 1050);
@@ -201,6 +215,7 @@ internal static class FrameStatistics
         frames = sampleCount = 0;
         lastGc0 = lastGc1 = lastGc2 = 0;
         lastFrameGc0 = lastFrameGc1 = lastFrameGc2 = 0;
+        phaseHooksInstalled = false;
         ResetPhaseWindow();
         sample = default;
     }
@@ -316,12 +331,23 @@ internal static class FrameStatistics
             string headroomText = float.IsFinite(headroom)
                 ? headroom.ToString("0.00", CultureInfo.InvariantCulture)
                 : "n/a";
-            string gapText = (wOutUpdMs + wOutDrawMs + wOtherMs) >= 3.0
-                ? string.Create(CultureInfo.InvariantCulture, $" gap=u{wOutUpdMs:0.0}/d{wOutDrawMs:0.0}/o{wOtherMs:0.0}")
-                : string.Empty;
-            Console.WriteLine(string.Create(
-                CultureInfo.InvariantCulture,
-                $"[MobilePerfStats] state={state} fps={sample.Fps:0.0} avg={sample.MeanMs:0.0}ms p95={sample.P95Ms:0.0}ms 1%low={sample.LowFps:0.0} max={sample.WorstMs:0.0}ms | phases upd={updMs:0.0} light={lightMs:0.0} draw={drawExclMs:0.0}(rt={rtBuildMs:0.0}) fx={fxMs:0.0} pres={presMs:0.0}ms | worst={wFrameMs:0.0}ms(upd={wUpdMs:0.0} light={wLightMs:0.0} draw={wDrawMs:0.0}(rt={wRtMs:0.0}) fx={wFxMs:0.0} pres={wPresMs:0.0}{gapText} gc=+{wG0}/+{wG1}/+{wG2}) | heap={heapMiB}MiB gc=+{d0}/+{d1}/+{d2} | thermal={AdpfPatch.CurrentThermalPressure}({headroomText}) | dustCap={Main.maxDustToDraw}"));
+            int forcedRenderNow = RenderTargetCachePatch.ConsumeForcedRenderNowCount();
+            string emptyMaskText = RenderTargetCachePatch.FormatCleanEmptyMask(RenderTargetCachePatch.CurrentCleanEmptyMask);
+            if (phaseHooksInstalled)
+            {
+                string gapText = (wOutUpdMs + wOutDrawMs + wOtherMs) >= 3.0
+                    ? string.Create(CultureInfo.InvariantCulture, $" gap=u{wOutUpdMs:0.0}/d{wOutDrawMs:0.0}/o{wOtherMs:0.0}")
+                    : string.Empty;
+                Console.WriteLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"[MobilePerfStats] state={state} fps={sample.Fps:0.0} avg={sample.MeanMs:0.0}ms p95={sample.P95Ms:0.0}ms 1%low={sample.LowFps:0.0} max={sample.WorstMs:0.0}ms | phases upd={updMs:0.0} light={lightMs:0.0} draw={drawExclMs:0.0}(rt={rtBuildMs:0.0}) fx={fxMs:0.0} pres={presMs:0.0}ms | worst={wFrameMs:0.0}ms(upd={wUpdMs:0.0} light={wLightMs:0.0} draw={wDrawMs:0.0}(rt={wRtMs:0.0}) fx={wFxMs:0.0} pres={wPresMs:0.0}{gapText} gc=+{wG0}/+{wG1}/+{wG2}) | heap={heapMiB}MiB gc=+{d0}/+{d1}/+{d2} | thermal={AdpfPatch.CurrentThermalPressure}({headroomText}) | dustCap={Main.maxDustToDraw} | rt rn={forcedRenderNow} empty={emptyMaskText}"));
+            }
+            else
+            {
+                Console.WriteLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"[MobilePerfStats] state={state} fps={sample.Fps:0.0} avg={sample.MeanMs:0.0}ms p95={sample.P95Ms:0.0}ms 1%low={sample.LowFps:0.0} max={sample.WorstMs:0.0}ms | pres={presMs:0.0}ms | worst={wFrameMs:0.0}ms(pres={wPresMs:0.0} gc=+{wG0}/+{wG1}/+{wG2}) | heap={heapMiB}MiB gc=+{d0}/+{d1}/+{d2} | thermal={AdpfPatch.CurrentThermalPressure}({headroomText}) | dustCap={Main.maxDustToDraw} | rt rn={forcedRenderNow} empty={emptyMaskText}"));
+            }
         }
     }
 

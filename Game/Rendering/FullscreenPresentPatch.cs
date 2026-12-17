@@ -213,6 +213,57 @@ internal static class FullscreenPresentPatch
             out polledFreshDisplaySize);
     }
 
+    internal static bool TryNormalizePortraitBackBufferSize(
+        int backBufferWidth,
+        int backBufferHeight,
+        int surfaceWidth,
+        int surfaceHeight,
+        out int normalizedWidth,
+        out int normalizedHeight)
+    {
+        if (surfaceWidth > surfaceHeight &&
+            backBufferWidth > 0 &&
+            backBufferHeight > 0 &&
+            backBufferWidth < backBufferHeight)
+        {
+            normalizedWidth = backBufferHeight;
+            normalizedHeight = backBufferWidth;
+            return true;
+        }
+
+        normalizedWidth = backBufferWidth;
+        normalizedHeight = backBufferHeight;
+        return false;
+    }
+
+    internal static bool NormalizePortraitBackBufferIfLandscape(
+        PresentationParameters presentationParameters,
+        int surfaceWidth,
+        int surfaceHeight)
+    {
+        bool changed = false;
+        if (TryNormalizePortraitBackBufferSize(
+                presentationParameters.BackBufferWidth,
+                presentationParameters.BackBufferHeight,
+                surfaceWidth,
+                surfaceHeight,
+                out int normalizedWidth,
+                out int normalizedHeight))
+        {
+            presentationParameters.BackBufferWidth = normalizedWidth;
+            presentationParameters.BackBufferHeight = normalizedHeight;
+            changed = true;
+        }
+
+        if (surfaceWidth > surfaceHeight && presentationParameters.DisplayOrientation == DisplayOrientation.Portrait)
+        {
+            presentationParameters.DisplayOrientation = DisplayOrientation.Default;
+            changed = true;
+        }
+
+        return changed;
+    }
+
     public static void ResetPrefix(PresentationParameters presentationParameters, IAndroidBridge bridge)
     {
         // Always re-query display bounds and drawable size across a device reset.
@@ -228,6 +279,7 @@ internal static class FullscreenPresentPatch
         if (IsAndroidVideoDriver() &&
             TryGetTargetSurfaceSize(bridge, allowLockSdlGpu: false, out int width, out int height, out _, out _))
         {
+            NormalizePortraitBackBufferIfLandscape(presentationParameters, width, height);
             SynchronizeDrawableSize(presentationParameters.DeviceWindowHandle, width, height);
         }
     }

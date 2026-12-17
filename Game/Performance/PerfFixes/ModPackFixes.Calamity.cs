@@ -78,7 +78,8 @@ internal static class ModPackFixesCalamity
 
     // ---- InvisibleRain (CalamityMod) ----
     private const string NuclearTorrentForegroundName = "CalamityMod.ForegroundDrawing.LoopingTextures.NuclearTorrentForeground";
-    private static FieldInfo? _rainIntensityField;
+    private static Type? _rainType;
+    private static Func<object, float>? _getRainIntensity;
     private static float _rainIntensityMax = -1f;
 
     // ---- SubworldCheckCache (CalamityMod) ----
@@ -163,7 +164,8 @@ internal static class ModPackFixesCalamity
 
         Array.Clear(ClearPixelTargets);
 
-        _rainIntensityField = null;
+        _rainType = null;
+        _getRainIntensity = null;
         _rainIntensityMax = -1f;
 
         _subworldCachedAt = uint.MaxValue;
@@ -349,11 +351,17 @@ internal static class ModPackFixesCalamity
         Type? baseType = calamity.Code.GetType("CalamityMod.ForegroundDrawing.LoopingTextures.LoopingTextureForeground");
         Type? rainType = calamity.Code.GetType(NuclearTorrentForegroundName);
         MethodInfo? target = baseType?.GetMethod("PostDrawTiles", Type.EmptyTypes);
-        _rainIntensityField = baseType?.GetField("Intensity");
-        if (target is null || _rainIntensityField?.FieldType != typeof(float) || rainType?.GetProperty("IntensityMaximum") is null)
+        FieldInfo? rainIntensityField = baseType?.GetField("Intensity");
+        if (baseType is null || rainType is null || target is null ||
+            rainIntensityField?.FieldType != typeof(float) || rainType.GetProperty("IntensityMaximum") is null)
         {
             return false;
         }
+
+        ParameterExpression objParam = Expression.Parameter(typeof(object), "self");
+        _getRainIntensity = Expression.Lambda<Func<object, float>>(
+            Expression.Field(Expression.Convert(objParam, baseType), rainIntensityField), objParam).Compile();
+        _rainType = rainType;
 
         GuardedHookResult res = IlConflictGuard.TryInstallILHook(
             "PerfFixes.Calamity.InvisibleRain",
@@ -394,7 +402,8 @@ internal static class ModPackFixesCalamity
 
     private static bool ShouldDrawRainForeground(ModSystem self)
     {
-        if (_rainIntensityField is null || self.GetType().FullName != NuclearTorrentForegroundName)
+        Func<object, float>? getIntensity = _getRainIntensity;
+        if (getIntensity is null || self.GetType() != _rainType)
         {
             return true;
         }
@@ -404,7 +413,7 @@ internal static class ModPackFixesCalamity
             _rainIntensityMax = (float)(self.GetType().GetProperty("IntensityMaximum")?.GetValue(self) ?? 1f);
         }
 
-        float intensity = (float)_rainIntensityField.GetValue(self)!;
+        float intensity = getIntensity(self);
         if (intensity >= 0.0019607844f) return true;
         return _rainIntensityMax > 0f && intensity / _rainIntensityMax / 4f >= 0.0019607844f;
     }

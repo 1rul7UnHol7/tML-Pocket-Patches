@@ -35,7 +35,7 @@ public sealed partial class MobileExternalUiSystem
 	private static Type cachedBaseStorageUiType, cachedStoragePageType, cachedCraftingStateType, cachedCraftingPageType;
 	private static Type cachedMagicSlotType, cachedMagicScrollbarType;
 	private static FieldInfo baseCurrentPageField, storagePageSlotZoneField, storagePageTopBarField;
-	private static FieldInfo craftingStorageZoneField, craftingResultZoneField, craftingStationZoneField;
+	private static FieldInfo craftingStorageZoneField, craftingStationZoneField;
 	private static Func<object, Item> magicSlotStoredItemGet;
 	private static PropertyInfo magicSlotStoredItemProp;
 	private static Func<object, float> scrollbarViewPosGet, scrollbarViewSizeGet, scrollbarMaxViewSizeGet;
@@ -97,12 +97,13 @@ public sealed partial class MobileExternalUiSystem
 
 					UIElement pageZone = GetStoragePageSlotZone(currentPage);
 					if (!insidePage) {
-						// Fallback when expanded panel padding/viewArea sits under the drop point.
-						if (!ContainsUiPoint(currentPage, uiPoint) && !ContainsUiPoint(pageZone, uiPoint)) continue;
+						// Only accept drop points inside the actual storage deposit grid.
+						if (!ContainsUiPoint(pageZone, uiPoint)) continue;
 					}
-					if (zone == null) zone = pageZone;
+					if (zone == null && ContainsUiPoint(pageZone, uiPoint)) zone = pageZone;
 
-					targetSlot = slot ?? FirstMagicStorageSlot(zone) ?? FirstMagicStorageSlot(currentPage);
+					bool allowFirstSlotFallback = ReferenceEquals(zone, pageZone) && ContainsUiPoint(pageZone, uiPoint);
+					targetSlot = slot ?? (allowFirstSlotFallback ? FirstMagicStorageSlot(pageZone) : null);
 					if (targetSlot == null) continue;
 					state = panel.State;
 					highlightElement = zone ?? currentPage;
@@ -110,9 +111,10 @@ public sealed partial class MobileExternalUiSystem
 					return true;
 				}
 
-				// CraftingUIState / DecraftingUIState: allow dropping on stationZone, storageZone, or resultZone.
+				// CraftingUIState / DecraftingUIState: allow dropping on stationZone or storageZone (never read-only resultZone).
 				if (TryGetCraftingDropZone(panel.State, hit, uiPoint, out UIElement craftSlot, out UIElement craftZone)) {
-					targetSlot = craftSlot ?? FirstMagicStorageSlot(craftZone);
+					bool allowFirstSlotFallback = IsCraftingStorageZone(panel.State, craftZone) && ContainsUiPoint(craftZone, uiPoint);
+					targetSlot = craftSlot ?? (allowFirstSlotFallback ? FirstMagicStorageSlot(craftZone) : null);
 					if (targetSlot == null) continue;
 					state = panel.State;
 					highlightElement = craftZone;
@@ -401,10 +403,6 @@ public sealed partial class MobileExternalUiSystem
 			zone = storageZone;
 			return true;
 		}
-		if (craftingResultZoneField?.GetValue(state) is UIElement resultZone && ContainsUiPoint(resultZone, uiPoint)) {
-			zone = resultZone;
-			return true;
-		}
 		return false;
 	}
 
@@ -422,7 +420,6 @@ public sealed partial class MobileExternalUiSystem
 		if (cachedCraftingStateType == stateType) return;
 		cachedCraftingStateType = stateType;
 		craftingStorageZoneField = FindFieldInHierarchy(stateType, "storageZone");
-		craftingResultZoneField = FindFieldInHierarchy(stateType, "resultZone");
 	}
 
 	private static void EnsureCraftingPageFields(Type pageType)
@@ -432,12 +429,17 @@ public sealed partial class MobileExternalUiSystem
 		craftingStationZoneField = FindFieldInHierarchy(pageType, "stationZone");
 	}
 
+	private static bool IsCraftingStorageZone(UIState state, UIElement zone)
+	{
+		if (state == null || zone == null) return false;
+		EnsureCraftingZoneFields(state.GetType());
+		return ReferenceEquals(zone, craftingStorageZoneField?.GetValue(state));
+	}
+
 	private static bool IsDepositableCraftingZone(UIState state, UIElement recipesPage, UIElement zone)
 	{
 		if (zone == null) return false;
-		EnsureCraftingZoneFields(state.GetType());
-		if (ReferenceEquals(zone, craftingStorageZoneField?.GetValue(state))
-			|| ReferenceEquals(zone, craftingResultZoneField?.GetValue(state)))
+		if (IsCraftingStorageZone(state, zone))
 			return true;
 
 		if (recipesPage != null) {
@@ -611,7 +613,6 @@ public sealed partial class MobileExternalUiSystem
 		storagePageSlotZoneField = null;
 		storagePageTopBarField = null;
 		craftingStorageZoneField = null;
-		craftingResultZoneField = null;
 		craftingStationZoneField = null;
 		magicSlotStoredItemProp = null;
 		magicSlotStoredItemGet = null;

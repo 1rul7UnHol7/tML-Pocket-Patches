@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.IO;
@@ -882,12 +883,23 @@ internal static class LazyTexturesPatch
                     try
                     {
                         // Upload full image in a single SetData when ASTC memory saving is enabled
-                        // so fna3d-astc.patch sees fullImage == true and compresses it 6:1.
+                        // so fna3d-astc.patch sees fullImage == true and compresses (or hits .ta6 cache) 6:1.
                         if (_astcEnabled || totalBytes <= StripBytes)
                         {
-                            byte[] buf = totalBytes <= StripBytes ? _strip : new byte[totalBytes];
-                            ReadFully(stream, buf, (int)totalBytes);
-                            texture.SetData(0, null, buf, 0, (int)totalBytes);
+                            byte[]? rented = totalBytes <= StripBytes ? null : ArrayPool<byte>.Shared.Rent((int)totalBytes);
+                            byte[] buf = rented ?? _strip;
+                            try
+                            {
+                                ReadFully(stream, buf, (int)totalBytes);
+                                texture.SetData(0, null, buf, 0, (int)totalBytes);
+                            }
+                            finally
+                            {
+                                if (rented is not null)
+                                {
+                                    ArrayPool<byte>.Shared.Return(rented);
+                                }
+                            }
                         }
                         else
                         {

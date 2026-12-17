@@ -19,6 +19,8 @@ public sealed class PatchSession : IDisposable
     private delegate Task JitModsAsyncHook(JitModsAsyncOrig orig, CancellationToken token);
 
     private readonly List<IDisposable> hooks = new();
+    private bool _lastAstcGameplayCacheOnly;
+    private long _lastPresentTimestamp;
 
     public static IDisposable Initialize(Assembly game, IAndroidBridge bridge)
     {
@@ -26,6 +28,7 @@ public sealed class PatchSession : IDisposable
         try
         {
             Compatibility.ConsoleCompatibility.Install(session.hooks);
+            Compatibility.TcpSocketTeardownGuard.Install(session.hooks);
             if (Environment.GetEnvironmentVariable("TML_DEDICATED_SERVER") == "1")
             {
                 if (Performance.ModLoadFastPathPatch.Initialize() != 0)
@@ -39,7 +42,8 @@ public sealed class PatchSession : IDisposable
             Touch.TouchInputPatch.Apply(session.hooks, game);
             Compatibility.ItemStackFontFallback.Install(session.hooks);
             FrameStatistics.Publish();
-            FrameStatistics.InstallPhaseHooks(session.hooks);
+            if (FrameStatistics.ShouldInstallPhaseHooks())
+                FrameStatistics.InstallPhaseHooks(session.hooks);
             session.InstallRendering(bridge);
             Ui.ModLoadUiSyncPatch.Install(session.hooks, bridge);
             if (Performance.ModLoadFastPathPatch.Initialize() != 0)
@@ -61,8 +65,10 @@ public sealed class PatchSession : IDisposable
                 null when enabled.Contains("mobile-framerate") => 120,
                 _ => 60
             };
-            bridge.SetTargetFrameRate(60);
+            bridge.SetTargetFrameRate(FrameRate.Patcher.ResolveNativeTargetFps(frameCap == 0 ? 0 : 60));
             FrameRate.Patcher.AttachBridge(bridge, frameCap);
+            if (frameCap == 60)
+                FrameRate.Patcher.InstallStockSixtyFpsGuard(session.hooks);
             if (frameCap != 60 && FrameRate.Patcher.Initialize(IntPtr.Zero, 0) != 0)
                 bridge.ShowToast("高帧率补丁安装失败，已回退为原生帧率");
             bool enableGcTuning = enabled.Contains("mobile-perf-gc") || IsTruthyEnv("TML_PERF_GC_TUNING");
@@ -116,6 +122,15 @@ public sealed class PatchSession : IDisposable
                 Thread.Sleep(16);
                 return;
             }
+            bool inActiveGameplay = !Terraria.Main.gameMenu &&
+                !Terraria.Main.gamePaused &&
+                !Performance.ModLoadFastPathPatch.IsLoadingOrSplash;
+            if (inActiveGameplay != _lastAstcGameplayCacheOnly)
+            {
+                _lastAstcGameplayCacheOnly = inActiveGameplay;
+                try { SDL2.SDL.SDL_SetHint("TML_ASTC_GAMEPLAY_CACHE_ONLY", inActiveGameplay ? "1" : "0"); }
+                catch { }
+            }
             Performance.AdpfPatch.OnBeforePresent(bridge);
             long presentStart = Stopwatch.GetTimestamp();
             if (FullscreenPresentPatch.PresentPrefix(device, bridge, out bool presented))
@@ -123,10 +138,16 @@ public sealed class PatchSession : IDisposable
                 original(device);
                 presented = true;
             }
-            long presentElapsed = Stopwatch.GetTimestamp() - presentStart;
+            long presentEnd = Stopwatch.GetTimestamp();
+            long presentElapsed = presentEnd - presentStart;
             if (presented)
             {
-                FrameRate.Patcher.PaceStockFrames(bridge);
+                double frameMs = _lastPresentTimestamp != 0
+                    ? Stopwatch.GetElapsedTime(_lastPresentTimestamp, presentEnd).TotalMilliseconds
+                    : 0.0;
+                _lastPresentTimestamp = presentEnd;
+                double presentMs = presentElapsed * 1000.0 / Stopwatch.Frequency;
+                FrameRate.Patcher.PaceStockFrames(bridge, frameMs, presentMs);
                 FrameStatistics.AfterPresent(reportFrameRate, presentElapsed);
                 firstFrame.AfterPresent(() => null);
             }
@@ -158,6 +179,12 @@ public sealed class PatchSession : IDisposable
 
     public void Dispose()
     {
+        if (_lastAstcGameplayCacheOnly)
+        {
+            _lastAstcGameplayCacheOnly = false;
+            try { SDL2.SDL.SDL_SetHint("TML_ASTC_GAMEPLAY_CACHE_ONLY", "0"); }
+            catch { }
+        }
         AppContext.SetData("tMLPocket.StartDedicatedHost", null);
         AppContext.SetData("tMLPocket.StartIntegratedHost", null);
         AppContext.SetData("tMLPocket.CanStartIntegratedHost", null);

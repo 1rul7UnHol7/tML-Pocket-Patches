@@ -388,6 +388,7 @@ internal static class RenderHotPathPatch
                 }
                 cursor.X += uniqueSize.X;
                 result.X = Math.Max(result.X, cursor.X);
+                if (maxLineScale < snippetScale) maxLineScale = snippetScale;
                 continue;
             }
 
@@ -403,9 +404,10 @@ internal static class RenderHotPathPatch
             // Fast path: single-line, single-word snippet (zero substring allocations).
             if (text.IndexOf('\n') < 0 && text.IndexOf(' ') < 0)
             {
+                Vector2 sz = font.MeasureString(text);
                 if (maxWidth > 0f)
                 {
-                    float wordW = font.MeasureString(text).X * baseScale.X * snippetScale;
+                    float wordW = sz.X * baseScale.X * snippetScale;
                     if (cursor.X - position.X + wordW > maxWidth)
                     {
                         cursor.X = position.X;
@@ -416,7 +418,6 @@ internal static class RenderHotPathPatch
                 }
                 if (maxLineScale < snippetScale) maxLineScale = snippetScale;
                 spriteBatch.DrawString(font, text, cursor, color, rotation, origin, drawScale, SpriteEffects.None, 0f);
-                Vector2 sz = font.MeasureString(text);
                 if (mouse.Between(cursor, cursor + sz)) hovered = i;
                 cursor.X += sz.X * baseScale.X * snippetScale;
                 result.X = Math.Max(result.X, cursor.X);

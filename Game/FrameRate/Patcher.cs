@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
@@ -18,8 +19,53 @@ namespace MobileLauncher.Patches.FrameRate;
 
 public static class Patcher
 {
+    internal const int UnlimitedNativeTargetFps = 240;
+    private const double OneSixtiethSeconds = 1.0 / 60.0;
+
+    internal struct ThirtyFpsSpiralBreaker
+    {
+        private int _consecutiveLockedFrames;
+        private int _cooldownFrames;
+
+        internal void Reset()
+        {
+            _consecutiveLockedFrames = 0;
+            _cooldownFrames = 0;
+        }
+
+        internal bool ObservePresent(int updatesInFrame, double frameMs, double presentMs)
+        {
+            if (_cooldownFrames > 0)
+            {
+                _cooldownFrames--;
+                _consecutiveLockedFrames = 0;
+                return false;
+            }
+
+            if (updatesInFrame >= 2 &&
+                frameMs >= 28.0 &&
+                frameMs <= 42.0 &&
+                presentMs >= 4.0)
+            {
+                _consecutiveLockedFrames++;
+                if (_consecutiveLockedFrames >= 2)
+                {
+                    _consecutiveLockedFrames = 0;
+                    _cooldownFrames = 20;
+                    return true;
+                }
+                return false;
+            }
+
+            _consecutiveLockedFrames = 0;
+            return false;
+        }
+    }
+
     private delegate void TickOrig(Game game);
     private delegate void TickHook(TickOrig orig, Game game);
+    private delegate void DoUpdateOrig(Main main, ref GameTime gameTime);
+    private delegate void DoUpdateHook(DoUpdateOrig orig, Main main, ref GameTime gameTime);
     private delegate void PrepareOrig(GraphicsDeviceManager manager, object sender, PreparingDeviceSettingsEventArgs args);
     private delegate void PrepareHook(PrepareOrig orig, GraphicsDeviceManager manager, object sender, PreparingDeviceSettingsEventArgs args);
     private delegate void ResetOrig(GraphicsDevice device, PresentationParameters parameters, GraphicsAdapter adapter);
@@ -31,11 +77,29 @@ public static class Patcher
     private static readonly List<IDisposable> hooks = new();
     private static FramePacer pacer = new(120);
     private static readonly FramePacer stockPacer = new(60);
+    private static ThirtyFpsSpiralBreaker spiralBreaker;
+    private static int updatesSinceLastPresent;
+    private static bool breakThirtyFpsLockNextUpdate;
     private static int foregroundFrameCap = 120;
     private static ILHook? timingHook;
     private static IAndroidBridge? bridge;
     private static int lastNativeTargetFps;
     internal static string? LastError { get; private set; }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "accumulatedElapsedTime")]
+    private static extern ref TimeSpan GameAccumulatedElapsedTime(Game game);
+
+    internal static void ClearFixedStepCatchUpDebt(Game? game)
+    {
+        if (game != null && game.IsFixedTimeStep)
+        {
+            ref TimeSpan accumulated = ref GameAccumulatedElapsedTime(game);
+            if (accumulated > TimeSpan.Zero)
+            {
+                accumulated = TimeSpan.Zero;
+            }
+        }
+    }
 
     internal static void AttachBridge(IAndroidBridge? androidBridge, int frameCap = 120)
     {
@@ -43,7 +107,46 @@ public static class Patcher
         foregroundFrameCap = frameCap;
         pacer = new FramePacer(frameCap > 0 ? frameCap : 120);
         stockPacer.Reset();
+        spiralBreaker.Reset();
+        updatesSinceLastPresent = 0;
+        breakThirtyFpsLockNextUpdate = false;
         lastNativeTargetFps = 0;
+    }
+
+    internal static void InstallStockSixtyFpsGuard(List<IDisposable> sessionHooks)
+    {
+        try
+        {
+            MethodInfo doUpdate = Method(typeof(Main), "DoUpdate", typeof(GameTime).MakeByRefType());
+            sessionHooks.Add(new Hook(doUpdate, (DoUpdateHook)OnStockSixtyFpsDoUpdate,
+                new DetourConfig("app.com.tmlpocket.framerate.spiralbreaker", priority: 1020)));
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[TModLoaderFrameRatePatch] 60 FPS spiral-breaker hook skipped: {ex.Message}");
+        }
+    }
+
+    private static void OnStockSixtyFpsDoUpdate(DoUpdateOrig orig, Main main, ref GameTime gameTime)
+    {
+        if (timingHook == null && foregroundFrameCap == 60 && !Main.dedServ)
+        {
+            updatesSinceLastPresent++;
+            if (breakThirtyFpsLockNextUpdate)
+            {
+                breakThirtyFpsLockNextUpdate = false;
+                if (gameTime != null && gameTime.ElapsedGameTime.TotalSeconds > OneSixtiethSeconds)
+                {
+                    gameTime = new GameTime(gameTime.TotalGameTime, TimeSpan.FromSeconds(OneSixtiethSeconds), false);
+                }
+                if (Main.UpdateTimeAccumulator > 0.0)
+                {
+                    Main.UpdateTimeAccumulator = 0.0;
+                }
+                ClearFixedStepCatchUpDebt(main);
+            }
+        }
+        orig(main, ref gameTime);
     }
 
     public static int Initialize(IntPtr arg, int sizeBytes)
@@ -78,8 +181,26 @@ public static class Patcher
 
     internal static int ActiveTargetFps => timingHook != null && IsForeground ? foregroundFrameCap : 60;
 
-    internal static void PaceStockFrames(IAndroidBridge androidBridge)
+    internal static void PaceStockFrames(IAndroidBridge androidBridge, double frameMs = 0.0, double presentMs = 0.0)
     {
+        int updates = updatesSinceLastPresent;
+        updatesSinceLastPresent = 0;
+
+        if (timingHook == null && foregroundFrameCap == 60 && IsForeground &&
+            !Main.gameMenu && !Main.gamePaused && !Performance.ModLoadFastPathPatch.IsLoadingOrSplash)
+        {
+            if (spiralBreaker.ObservePresent(updates, frameMs, presentMs))
+            {
+                breakThirtyFpsLockNextUpdate = true;
+                androidBridge.RequestFramePacingReset();
+            }
+        }
+        else
+        {
+            spiralBreaker.Reset();
+            breakThirtyFpsLockNextUpdate = false;
+        }
+
         // Do not sleep on loading or splash frames so main-thread asset transfers stay unblocked.
         if (timingHook == null && IsForeground && !Performance.ModLoadFastPathPatch.IsLoadingOrSplash)
             stockPacer.WaitForNextFrame(androidBridge.IsFramePacingActive);
@@ -87,15 +208,20 @@ public static class Patcher
             stockPacer.Reset();
     }
 
+    internal static int ResolveNativeTargetFps(int requestedFps) =>
+        requestedFps == 0 ? UnlimitedNativeTargetFps : requestedFps;
+
     private static bool IsNativeFramePacingActive() => bridge?.IsFramePacingActive == true;
     private static bool UseNativePacing => foregroundFrameCap != 0 && IsNativeFramePacingActive();
 
     private static void SyncNativeTargetFps(int fps)
     {
         var currentBridge = bridge;
-        if (currentBridge == null || fps == 0 || lastNativeTargetFps == fps) return;
-        lastNativeTargetFps = fps;
-        currentBridge.SetTargetFrameRate(fps);
+        if (currentBridge == null) return;
+        int nativeTarget = ResolveNativeTargetFps(fps);
+        if (lastNativeTargetFps == nativeTarget) return;
+        lastNativeTargetFps = nativeTarget;
+        currentBridge.SetTargetFrameRate(nativeTarget);
     }
 
     private static void LoadContent(LoadOrig orig, CancellationToken token)
@@ -199,6 +325,9 @@ public static class Patcher
         hooks.Clear();
         pacer.Reset();
         stockPacer.Reset();
+        spiralBreaker.Reset();
+        updatesSinceLastPresent = 0;
+        breakThirtyFpsLockNextUpdate = false;
         bridge = null;
         lastNativeTargetFps = 0;
     }

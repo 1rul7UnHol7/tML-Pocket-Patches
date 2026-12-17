@@ -288,6 +288,9 @@ public static class PerfPatchManager
             PerfFixes.EntityReplayPatch.OnWorldUnload();
             PerfFixes.MultiplayerPerfPatch.OnWorldUnload();
             PerfFixes.ModPackFixesCoordinator.OnWorldUnload();
+            EngineFastPathPatch.OnWorldUnload();
+            SimulationAndWorldFastPathPatch.OnWorldUnload();
+            GpuBandwidthFastPathPatch.OnWorldUnload();
 
             PerfConfig cfg = CurrentConfig;
             if (!GcTuningPatch.IsInitialized)

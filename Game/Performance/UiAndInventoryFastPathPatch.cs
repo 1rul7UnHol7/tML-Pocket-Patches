@@ -400,8 +400,8 @@ internal static class UiAndInventoryFastPathPatch
         }
 
         int type = item.type;
-        // Exclude tools that deal damage (Staff/Axe of Regrowth, Lawn Mower, Paint tools, Buckets, Torches).
-        if (type == 213 || type == 5295 || type == 4049 ||
+        // Exclude tools that deal damage (Staff/Axe of Regrowth, Lawn Mower, Paint tools, Buckets, Gravedigger's Shovel, Torches).
+        if (type == 213 || type == 5295 || type == 4049 || type == 4711 ||
             type == 1071 || type == 1072 || type == 1073 ||
             type == 1543 || type == 1544 || type == 1545 ||
             type == 205 || type == 206 || type == 207 || type == 1128 ||

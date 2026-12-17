@@ -46,9 +46,11 @@ internal static class TouchInputPatch
     [DllImport("main", EntryPoint = "tml_pocket_read_surface_mouse")]
     private static extern int ReadSurfaceMouse(out float x, out float y, out int buttons);
     private static bool _hasSurfaceMouseBridge = true;
+    private static bool _hasHardwareInputBridge = true;
     private static MouseState? _surfaceMouse;
     private static bool _usingHardwareMouse;
     private static long _hardwareMouseSeq;
+    private static int _syntheticWheelDelta;
     private static bool _hasNativeMouse;
     private static long _nextIdleMousePollMs;
     private static int _lastNativeMouseX, _lastNativeMouseY, _lastNativeScrollWheel;
@@ -106,6 +108,8 @@ internal static class TouchInputPatch
             }
         }
         AppContext.SetData("MobileLauncher.HardwareMouseSeq", (Func<long>)(() => Volatile.Read(ref _hardwareMouseSeq)));
+        AppContext.SetData("MobileLauncher.NotifySyntheticWheel", (Action<int>)(delta => Interlocked.Add(ref _syntheticWheelDelta, delta)));
+        AppContext.SetData("MobileLauncher.SetShowMouseCursor", (Action<bool>)(visible => _cachedShowMouseCursor = visible));
         Patcher.Log($"Adapter applied; native contacts -> FNA -> MobileJoystick; capacity={_touches.Length}.");
     }
 
@@ -377,6 +381,47 @@ internal static class TouchInputPatch
         return 0;
     }
 
+    private static bool ReadNativeHardwareInputActive()
+    {
+        if (!_hasHardwareInputBridge)
+        {
+            return false;
+        }
+
+        try
+        {
+            return HardwareInputActive() != 0;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            _hasHardwareInputBridge = false;
+            return false;
+        }
+    }
+
+    internal static bool ShouldAcceptFallbackHardwareMouse(
+        bool isAndroid,
+        bool nativeHardwareInputActive,
+        bool hwAnyButton,
+        bool hwMoved,
+        bool hwScrolled)
+    {
+        if (isAndroid && !nativeHardwareInputActive)
+        {
+            return false;
+        }
+
+        return hwAnyButton || hwMoved || hwScrolled;
+    }
+
+    private static void SyncNativeMouseBaseline(MouseState nativeMouse)
+    {
+        _lastNativeMouseX = nativeMouse.X;
+        _lastNativeMouseY = nativeMouse.Y;
+        _lastNativeScrollWheel = nativeMouse.ScrollWheelValue;
+        _hasNativeMouse = true;
+    }
+
     public static bool PlayerInputMouseInputPrefix()
     {
         try
@@ -389,6 +434,11 @@ internal static class TouchInputPatch
             var pointer = trackpad?.Invoke();
             // FNA may have consumed a wheel event even while a finger owns the cursor.
             MouseState nativeMouse = ReadNativeMouseState();
+            int syntheticWheelDelta = Interlocked.Exchange(ref _syntheticWheelDelta, 0);
+            if (syntheticWheelDelta != 0)
+            {
+                _lastNativeScrollWheel = unchecked(_lastNativeScrollWheel + syntheticWheelDelta);
+            }
             PlayerInput.ScrollWheelValue += nativeMouse.ScrollWheelValue;
             var mapClick = _cachedMapRightClick?.Invoke();
             _mapRightDown = mapClick.HasValue;
@@ -416,6 +466,7 @@ internal static class TouchInputPatch
                 _touchInputActive = _touchPressed = _mapRightDown = false;
                 _primaryFingerId = NO_FINGER;
                 pointer = null;
+                SyncNativeMouseBaseline(nativeMouse);
                 if (status == 2) Interlocked.Increment(ref _hardwareMouseSeq);
             }
             else if (pointer is { } sample)
@@ -425,6 +476,7 @@ internal static class TouchInputPatch
                 _touchPressed = sample.Pressed;
                 _touchInputActive = true;
                 _usingHardwareMouse = false;
+                SyncNativeMouseBaseline(nativeMouse);
             }
             else
             {
@@ -432,9 +484,12 @@ internal static class TouchInputPatch
                 if (_touchInputActive)
                 {
                     _usingHardwareMouse = false;
+                    SyncNativeMouseBaseline(nativeMouse);
                 }
                 else
                 {
+                    bool isAndroid = OperatingSystem.IsAndroid();
+                    bool nativeHwActive = isAndroid && ReadNativeHardwareInputActive();
                     long nowMs = Environment.TickCount64;
                     bool shouldPollMouse = _usingHardwareMouse || !_hasNativeMouse || nowMs >= _nextIdleMousePollMs;
                     bool hwAnyButton = false;
@@ -453,19 +508,16 @@ internal static class TouchInputPatch
                             || nativeMouse.XButton2 == ButtonState.Pressed;
                         hwMoved = _hasNativeMouse && (nativeMouse.X != _lastNativeMouseX || nativeMouse.Y != _lastNativeMouseY);
                         hwScrolled = _hasNativeMouse && nativeMouse.ScrollWheelValue != _lastNativeScrollWheel;
-                        _lastNativeMouseX = nativeMouse.X;
-                        _lastNativeMouseY = nativeMouse.Y;
-                        _lastNativeScrollWheel = nativeMouse.ScrollWheelValue;
-                        _hasNativeMouse = true;
+                        SyncNativeMouseBaseline(nativeMouse);
                     }
 
-                    if (hwAnyButton || hwMoved || hwScrolled)
+                    if (ShouldAcceptFallbackHardwareMouse(isAndroid, nativeHwActive, hwAnyButton, hwMoved, hwScrolled))
                     {
                         _usingHardwareMouse = true;
                         Interlocked.Increment(ref _hardwareMouseSeq);
                         _lastPosition = new Vector2(nativeMouse.X, nativeMouse.Y);
                     }
-                    else if (PlayerInput.UsingGamepad)
+                    else if (PlayerInput.UsingGamepad || (isAndroid && !nativeHwActive))
                     {
                         _usingHardwareMouse = false;
                     }
