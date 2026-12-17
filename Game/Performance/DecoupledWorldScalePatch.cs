@@ -77,6 +77,16 @@ internal static class DecoupledWorldScalePatch
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_overrideSystemViewport")]
     private static extern ref bool ViewMatrixOverrideSystemViewportRef(SpriteViewMatrix self);
 
+    // FNA keeps the viewport reported by GraphicsDevice.Viewport in this field and only applies
+    // the GPU rasterization viewport from the property setter. Rewriting just the field after the
+    // scaled world target is bound lets mods that size or position content from
+    // GraphicsDevice.Viewport (for example custom skies using Utilities.ViewportSize) see the
+    // native BackBuffer dimensions, while rendering still downsamples into worldW x worldH.
+    // Unlike a getter detour this also reaches callers that inline the trivial property getter.
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "INTERNAL_viewport")]
+    private static extern ref Viewport GraphicsDeviceInternalViewportRef(GraphicsDevice self);
+    private static bool _hasInternalViewportField;
+
     private static MethodInfo? _endCaptureMethod;
     private static FieldInfo? _filterCaptureThisFrameField;
     private static FieldInfo? _filterOnPostDrawField;
@@ -161,6 +171,7 @@ internal static class DecoupledWorldScalePatch
         {
             _filterCaptureThisFrameField = typeof(FilterManager).GetField("_captureThisFrame", AnyFlags);
             _filterOnPostDrawField = typeof(FilterManager).GetField("OnPostDraw", AnyFlags);
+            _hasInternalViewportField = typeof(GraphicsDevice).GetField("INTERNAL_viewport", AnyFlags) is not null;
 
             // Priority 950 runs strictly outer to GpuBandwidthFastPathPatch.FilterBypass (902)
             // and mod FilterManager hooks (Luminance/Calamity/Infernum at 0) so scaled world capture
@@ -205,7 +216,7 @@ internal static class DecoupledWorldScalePatch
             string filterLabel = _crispFilter ? "crisp" : casFallback ? "smooth(cas-fallback)" : "smooth";
             Console.WriteLine(
                 $"[MobilePerfWorldScale] Active: baseScale={(int)Math.Round(_baseScale * 100)}% (render={percent}%, ui={uiPercent}%), " +
-                $"filter={filterLabel}, drs={(_drsEnabled ? "on" : "off")}.");
+                $"filter={filterLabel}, drs={(_drsEnabled ? "on" : "off")}, logicalViewport={(_hasInternalViewportField ? "on" : "off")}.");
             return 0;
         }
         catch (Exception ex)
@@ -608,6 +619,7 @@ internal static class DecoupledWorldScalePatch
 
     private static void OnSetRenderTarget(SetRenderTargetOrig orig, GraphicsDevice self, RenderTarget2D? renderTarget)
     {
+        bool bound;
         if (_capturingScaledWorld && !_inInternalEndCapture && _worldTarget1 is not null)
         {
             if (ReferenceEquals(renderTarget, Main.screenTarget))
@@ -615,18 +627,24 @@ internal static class DecoupledWorldScalePatch
                 renderTarget = _worldTarget1;
             }
 
-            _boundToWorldTarget = ReferenceEquals(renderTarget, _worldTarget1);
+            bound = ReferenceEquals(renderTarget, _worldTarget1);
         }
         else
         {
-            _boundToWorldTarget = false;
+            bound = false;
         }
 
+        _boundToWorldTarget = bound;
         orig(self, renderTarget);
+        if (bound)
+        {
+            ApplyLogicalBackBufferViewport(self);
+        }
     }
 
     private static void OnSetRenderTargets(SetRenderTargetsOrig orig, GraphicsDevice self, RenderTargetBinding[]? renderTargets)
     {
+        bool bound;
         if (_capturingScaledWorld && !_inInternalEndCapture && _worldTarget1 is not null &&
             renderTargets is not null && renderTargets.Length == 1)
         {
@@ -636,14 +654,38 @@ internal static class DecoupledWorldScalePatch
                 renderTargets = SingleWorldTargetBinding;
             }
 
-            _boundToWorldTarget = ReferenceEquals(renderTargets[0].RenderTarget, _worldTarget1);
+            bound = ReferenceEquals(renderTargets[0].RenderTarget, _worldTarget1);
         }
         else
         {
-            _boundToWorldTarget = false;
+            bound = false;
         }
 
+        _boundToWorldTarget = bound;
         orig(self, renderTargets);
+        if (bound)
+        {
+            ApplyLogicalBackBufferViewport(self);
+        }
+    }
+
+    private static void ApplyLogicalBackBufferViewport(GraphicsDevice device)
+    {
+        if (!_hasInternalViewportField || _nativeW <= 0 || _nativeH <= 0)
+        {
+            return;
+        }
+
+        try
+        {
+            // Field-only write: keep the GPU viewport at worldW x worldH so drawing still scales
+            // down into the world target. FNA resets the field through the setter on the next bind.
+            GraphicsDeviceInternalViewportRef(device) = new Viewport(0, 0, _nativeW, _nativeH);
+        }
+        catch
+        {
+            // Viewport emulation must never break rendering.
+        }
     }
 
     private static void OnReleaseTargets(ReleaseTargetsOrig orig, Main self)
