@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using Microsoft.Xna.Framework;
@@ -13,18 +14,16 @@ using Terraria.Graphics;
 namespace MobileLauncher.Patches.Performance;
 
 /// <summary>
-/// FORK-ONLY DEBUG TOOL (never upstream). Cheap probe: watches only the six render-target
-/// textures of Main (backgroundTarget, screenTarget, tileTarget, screenTargetSwap and the
-/// decoupled world target) plus any texture whose size equals the world target, and records
-/// the destination rect / viewport / bound target / SpriteBatch transform of each draw.
-/// Non-matching sprites cost four reference compares so the game stays at full speed.
+/// FORK-ONLY DEBUG TOOL (never upstream). Lightweight probe: watches the six render-target
+/// textures of Main and separately flags any SpriteBatch/TileBatch draw whose final on-screen
+/// rectangle is the decoupled world-target rect anchored at the origin (the misplaced
+/// background square), printing the call stack of the drawing code (e.g. a mod method).
 /// </summary>
 internal static class RenderDiagPatch
 {
     private const BindingFlags AnyFlags =
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
-    // Slot order: 0 backgroundTarget, 1 screenTarget, 2 tileTarget, 3 screenTargetSwap, 4 world target, 5 world-sized unknown.
     private const int SlotCount = 6;
     private static readonly string[] SlotName = { "B", "S", "T", "X", "W", "Z" };
 
@@ -32,6 +31,9 @@ internal static class RenderDiagPatch
     private static readonly object Gate = new();
     private static readonly string[] SlotLine = new string[SlotCount];
     private static readonly int[] SlotCounts = new int[SlotCount];
+    private static readonly List<string> SquareLines = new();
+    private static readonly HashSet<string> SquareSeen = new();
+    private static int _squareHits;
     private static bool _enabled;
     private static int _frame;
 
@@ -48,6 +50,7 @@ internal static class RenderDiagPatch
     private static FieldInfo? _drawToScreenField;
     private static FieldInfo? _bgScaleField;
     private static FieldInfo? _batchTransformField;
+    private static FieldInfo? _tileBatchInnerField;
     private static string _logPath = "";
 
     private static Texture2D? _bgTex;
@@ -62,14 +65,29 @@ internal static class RenderDiagPatch
     private delegate void DrawOrig(Main self, GameTime gameTime);
     private delegate void DrawHook(DrawOrig orig, Main self, GameTime gameTime);
 
-    private delegate void PosColorOrig(SpriteBatch self, Texture2D texture, Vector2 position, Color color);
-    private delegate void PosColorHook(PosColorOrig orig, SpriteBatch self, Texture2D texture, Vector2 position, Color color);
+    private delegate void PCOrig(SpriteBatch self, Texture2D texture, Vector2 position, Color color);
+    private delegate void PCHook(PCOrig orig, SpriteBatch self, Texture2D texture, Vector2 position, Color color);
 
-    private delegate void RectColorOrig(SpriteBatch self, Texture2D texture, Rectangle destinationRectangle, Color color);
-    private delegate void RectColorHook(RectColorOrig orig, SpriteBatch self, Texture2D texture, Rectangle destinationRectangle, Color color);
+    private delegate void PC4Orig(SpriteBatch self, Texture2D texture, Vector2 position, Rectangle? sourceRectangle, Color color);
+    private delegate void PC4Hook(PC4Orig orig, SpriteBatch self, Texture2D texture, Vector2 position, Rectangle? sourceRectangle, Color color);
 
-    private delegate void FullOrig(SpriteBatch self, Texture2D texture, Vector2 position, Rectangle? sourceRectangle, Color color, float rotation, Vector2 origin, float scale, SpriteEffects effects, float layerDepth);
-    private delegate void FullHook(FullOrig orig, SpriteBatch self, Texture2D texture, Vector2 position, Rectangle? sourceRectangle, Color color, float rotation, Vector2 origin, float scale, SpriteEffects effects, float layerDepth);
+    private delegate void Full1Orig(SpriteBatch self, Texture2D texture, Vector2 position, Rectangle? sourceRectangle, Color color, float rotation, Vector2 origin, float scale, SpriteEffects effects, float layerDepth);
+    private delegate void Full1Hook(Full1Orig orig, SpriteBatch self, Texture2D texture, Vector2 position, Rectangle? sourceRectangle, Color color, float rotation, Vector2 origin, float scale, SpriteEffects effects, float layerDepth);
+
+    private delegate void Full2Orig(SpriteBatch self, Texture2D texture, Vector2 position, Rectangle? sourceRectangle, Color color, float rotation, Vector2 origin, Vector2 scale, SpriteEffects effects, float layerDepth);
+    private delegate void Full2Hook(Full2Orig orig, SpriteBatch self, Texture2D texture, Vector2 position, Rectangle? sourceRectangle, Color color, float rotation, Vector2 origin, Vector2 scale, SpriteEffects effects, float layerDepth);
+
+    private delegate void RCOrig(SpriteBatch self, Texture2D texture, Rectangle destinationRectangle, Color color);
+    private delegate void RCHook(RCOrig orig, SpriteBatch self, Texture2D texture, Rectangle destinationRectangle, Color color);
+
+    private delegate void RC4Orig(SpriteBatch self, Texture2D texture, Rectangle destinationRectangle, Rectangle? sourceRectangle, Color color);
+    private delegate void RC4Hook(RC4Orig orig, SpriteBatch self, Texture2D texture, Rectangle destinationRectangle, Rectangle? sourceRectangle, Color color);
+
+    private delegate void RC4FullOrig(SpriteBatch self, Texture2D texture, Rectangle destinationRectangle, Rectangle? sourceRectangle, Color color, float rotation, Vector2 origin, SpriteEffects effects, float layerDepth);
+    private delegate void RC4FullHook(RC4FullOrig orig, SpriteBatch self, Texture2D texture, Rectangle destinationRectangle, Rectangle? sourceRectangle, Color color, float rotation, Vector2 origin, SpriteEffects effects, float layerDepth);
+
+    private delegate void TileOrig(TileBatch self, Texture2D texture, ref Vector4 destination, bool scaleDestination, ref Rectangle? sourceRectangle, ref VertexColors colors, ref Vector2 origin, SpriteEffects effects, float rotation);
+    private delegate void TileHook(TileOrig orig, TileBatch self, Texture2D texture, ref Vector4 destination, bool scaleDestination, ref Rectangle? sourceRectangle, ref VertexColors colors, ref Vector2 origin, SpriteEffects effects, float rotation);
 
     internal static int Initialize()
     {
@@ -79,20 +97,27 @@ internal static class RenderDiagPatch
             var order = new DetourConfig("app.com.tmlpocket.diag.rendersquare", priority: 30000);
             Type spriteBatch = typeof(SpriteBatch);
 
-            MethodInfo? draw = typeof(Main).GetMethod("Draw", AnyFlags, null, new[] { typeof(GameTime) }, null);
-            MethodInfo? posColor = spriteBatch.GetMethod("Draw", AnyFlags, null, new[] { typeof(Texture2D), typeof(Vector2), typeof(Color) }, null);
-            MethodInfo? rectColor = spriteBatch.GetMethod("Draw", AnyFlags, null, new[] { typeof(Texture2D), typeof(Rectangle), typeof(Color) }, null);
-            MethodInfo? full = spriteBatch.GetMethod("Draw", AnyFlags, null,
-                new[] { typeof(Texture2D), typeof(Vector2), typeof(Rectangle?), typeof(Color), typeof(float), typeof(Vector2), typeof(float), typeof(SpriteEffects), typeof(float) }, null);
+            AddHook(created, order, typeof(Main).GetMethod("Draw", AnyFlags, null, new[] { typeof(GameTime) }, null), (DrawHook)OnDraw);
+            AddHook(created, order, FindDraw(spriteBatch, typeof(Vector2), typeof(Color)), (PCHook)OnDrawPC);
+            AddHook(created, order, FindDraw(spriteBatch, typeof(Vector2), typeof(Rectangle?), typeof(Color)), (PC4Hook)OnDrawPC4);
+            AddHook(created, order, FindDraw(spriteBatch, typeof(Vector2), typeof(Rectangle?), typeof(Color), typeof(float), typeof(Vector2), typeof(float), typeof(SpriteEffects), typeof(float)), (Full1Hook)OnDrawFull1);
+            AddHook(created, order, FindDraw(spriteBatch, typeof(Vector2), typeof(Rectangle?), typeof(Color), typeof(float), typeof(Vector2), typeof(Vector2), typeof(SpriteEffects), typeof(float)), (Full2Hook)OnDrawFull2);
+            AddHook(created, order, FindDraw(spriteBatch, typeof(Rectangle), typeof(Color)), (RCHook)OnDrawRC);
+            AddHook(created, order, FindDraw(spriteBatch, typeof(Rectangle), typeof(Rectangle?), typeof(Color)), (RC4Hook)OnDrawRC4);
+            AddHook(created, order, FindDraw(spriteBatch, typeof(Rectangle), typeof(Rectangle?), typeof(Color), typeof(float), typeof(Vector2), typeof(SpriteEffects), typeof(float)), (RC4FullHook)OnDrawRC4Full);
 
-            if (draw is not null)
-                created.Add(new Hook(draw, (DrawHook)OnDraw, order));
-            if (posColor is not null)
-                created.Add(new Hook(posColor, (PosColorHook)OnDrawPosColor, order));
-            if (rectColor is not null)
-                created.Add(new Hook(rectColor, (RectColorHook)OnDrawRectColor, order));
-            if (full is not null)
-                created.Add(new Hook(full, (FullHook)OnDrawFull, order));
+            _tileBatchInnerField = typeof(TileBatch).GetField("_spriteBatch", AnyFlags);
+            try
+            {
+                MethodInfo? tileDraw = typeof(TileBatch).GetMethod("InternalDraw", AnyFlags);
+                if (tileDraw is not null)
+                    created.Add(new Hook(tileDraw, (TileHook)OnTileDraw, order));
+                Console.WriteLine($"[RenderDiag] tileBatch hook={(tileDraw is not null ? "on" : "missing")}");
+            }
+            catch (Exception tex)
+            {
+                Console.WriteLine($"[RenderDiag] tileBatch hook skipped ({tex.Message})");
+            }
 
             Type main = typeof(Main);
             _bgField = main.GetField("backgroundTarget", AnyFlags);
@@ -118,7 +143,7 @@ internal static class RenderDiagPatch
                 _enabled = true;
             }
 
-            Console.WriteLine($"[RenderDiag] v2 installed draw={draw is not null} pos={posColor is not null} rect={rectColor is not null} full={full is not null} bgField={_bgField is not null}");
+            Console.WriteLine($"[RenderDiag] v3 installed hooks={created.Count} inner={_tileBatchInnerField is not null} bgField={_bgField is not null}");
             return 0;
         }
         catch (Exception ex)
@@ -133,6 +158,43 @@ internal static class RenderDiagPatch
             Console.WriteLine($"[RenderDiag] skipped ({ex.Message}).");
             return -1;
         }
+    }
+
+    private static MethodInfo? FindDraw(Type spriteBatch, params Type[] parameterTypes)
+    {
+        foreach (MethodInfo m in spriteBatch.GetMethods(AnyFlags))
+        {
+            if (m.Name != "Draw")
+                continue;
+            ParameterInfo[] ps = m.GetParameters();
+            if (ps.Length != parameterTypes.Length)
+                continue;
+            bool match = true;
+            for (int i = 0; i < ps.Length; i++)
+            {
+                if (ps[i].ParameterType != parameterTypes[i])
+                {
+                    match = false;
+                    break;
+                }
+            }
+
+            if (match)
+                return m;
+        }
+
+        return null;
+    }
+
+    private static void AddHook(List<IDisposable> created, DetourConfig order, MethodInfo? target, Delegate hook)
+    {
+        if (target is null)
+        {
+            Console.WriteLine($"[RenderDiag] missing target for {hook.Method.Name}");
+            return;
+        }
+
+        created.Add(new Hook(target, hook, order));
     }
 
     internal static void Shutdown()
@@ -174,42 +236,73 @@ internal static class RenderDiagPatch
         _worldH = Read(_worldHField) is int h ? h : 0;
     }
 
-    private static void OnDrawPosColor(PosColorOrig orig, SpriteBatch self, Texture2D texture, Vector2 position, Color color)
+    private static void OnDrawPC(PCOrig orig, SpriteBatch self, Texture2D texture, Vector2 position, Color color)
     {
         Probe(self, texture, position.X, position.Y, texture?.Width ?? 0, texture?.Height ?? 0);
         orig(self, texture, position, color);
     }
 
-    private static void OnDrawRectColor(RectColorOrig orig, SpriteBatch self, Texture2D texture, Rectangle destinationRectangle, Color color)
+    private static void OnDrawPC4(PC4Orig orig, SpriteBatch self, Texture2D texture, Vector2 position, Rectangle? sourceRectangle, Color color)
     {
-        Probe(self, texture, destinationRectangle.X, destinationRectangle.Y, destinationRectangle.Width, destinationRectangle.Height);
-        orig(self, texture, destinationRectangle, color);
+        Probe(self, texture, position.X, position.Y,
+            sourceRectangle?.Width ?? texture?.Width ?? 0, sourceRectangle?.Height ?? texture?.Height ?? 0);
+        orig(self, texture, position, sourceRectangle, color);
     }
 
-    private static void OnDrawFull(
-        FullOrig orig,
-        SpriteBatch self,
-        Texture2D texture,
-        Vector2 position,
-        Rectangle? sourceRectangle,
-        Color color,
-        float rotation,
-        Vector2 origin,
-        float scale,
-        SpriteEffects effects,
-        float layerDepth)
+    private static void OnDrawFull1(Full1Orig orig, SpriteBatch self, Texture2D texture, Vector2 position, Rectangle? sourceRectangle, Color color, float rotation, Vector2 origin, float scale, SpriteEffects effects, float layerDepth)
     {
         if (texture is not null)
         {
-            float width = (sourceRectangle?.Width ?? texture.Width) * scale;
-            float height = (sourceRectangle?.Height ?? texture.Height) * scale;
-            Probe(self, texture, position.X - origin.X * scale, position.Y - origin.Y * scale, width, height);
+            Probe(self, texture, position.X - origin.X * scale, position.Y - origin.Y * scale,
+                (sourceRectangle?.Width ?? texture.Width) * scale, (sourceRectangle?.Height ?? texture.Height) * scale);
         }
 
         orig(self, texture, position, sourceRectangle, color, rotation, origin, scale, effects, layerDepth);
     }
 
-    private static void Probe(SpriteBatch batch, Texture2D? texture, float x, float y, float width, float height)
+    private static void OnDrawFull2(Full2Orig orig, SpriteBatch self, Texture2D texture, Vector2 position, Rectangle? sourceRectangle, Color color, float rotation, Vector2 origin, Vector2 scale, SpriteEffects effects, float layerDepth)
+    {
+        if (texture is not null)
+        {
+            Probe(self, texture, position.X - origin.X * scale.X, position.Y - origin.Y * scale.Y,
+                (sourceRectangle?.Width ?? texture.Width) * scale.X, (sourceRectangle?.Height ?? texture.Height) * scale.Y);
+        }
+
+        orig(self, texture, position, sourceRectangle, color, rotation, origin, scale, effects, layerDepth);
+    }
+
+    private static void OnDrawRC(RCOrig orig, SpriteBatch self, Texture2D texture, Rectangle destinationRectangle, Color color)
+    {
+        Probe(self, texture, destinationRectangle.X, destinationRectangle.Y, destinationRectangle.Width, destinationRectangle.Height);
+        orig(self, texture, destinationRectangle, color);
+    }
+
+    private static void OnDrawRC4(RC4Orig orig, SpriteBatch self, Texture2D texture, Rectangle destinationRectangle, Rectangle? sourceRectangle, Color color)
+    {
+        Probe(self, texture, destinationRectangle.X, destinationRectangle.Y, destinationRectangle.Width, destinationRectangle.Height);
+        orig(self, texture, destinationRectangle, sourceRectangle, color);
+    }
+
+    private static void OnDrawRC4Full(RC4FullOrig orig, SpriteBatch self, Texture2D texture, Rectangle destinationRectangle, Rectangle? sourceRectangle, Color color, float rotation, Vector2 origin, SpriteEffects effects, float layerDepth)
+    {
+        Probe(self, texture, destinationRectangle.X, destinationRectangle.Y, destinationRectangle.Width, destinationRectangle.Height);
+        orig(self, texture, destinationRectangle, sourceRectangle, color, rotation, origin, effects, layerDepth);
+    }
+
+    private static void OnTileDraw(TileOrig orig, TileBatch self, Texture2D texture, ref Vector4 destination, bool scaleDestination, ref Rectangle? sourceRectangle, ref VertexColors colors, ref Vector2 origin, SpriteEffects effects, float rotation)
+    {
+        if (_enabled && texture is not null)
+        {
+            float w = scaleDestination ? destination.Z * texture.Width : destination.Z;
+            float h = scaleDestination ? destination.W * texture.Height : destination.W;
+            SpriteBatch? inner = _tileBatchInnerField?.GetValue(self) as SpriteBatch;
+            Probe(inner, texture, destination.X, destination.Y, w, h);
+        }
+
+        orig(self, texture, ref destination, scaleDestination, ref sourceRectangle, ref colors, ref origin, effects, rotation);
+    }
+
+    private static void Probe(SpriteBatch? batch, Texture2D? texture, float x, float y, float width, float height)
     {
         if (!_enabled || texture is null || Main.dedServ)
             return;
@@ -225,66 +318,102 @@ internal static class RenderDiagPatch
             slot = 3;
         else if (ReferenceEquals(texture, _worldTex))
             slot = 4;
-        else if (_worldW > 0 && texture.Width == _worldW && texture.Height == _worldH &&
-                 x > -512f && x < 512f && y > -512f && y < 512f)
-            slot = 5;
 
-        if (slot < 0)
+        if (slot >= 0)
+        {
+            try
+            {
+                string line = $"{texture.Width}x{texture.Height} @({x:0},{y:0}) {width:0}x{height:0} {Target()} {Batch(batch)}";
+                lock (Gate)
+                {
+                    SlotLine[slot] = line;
+                    SlotCounts[slot]++;
+                }
+            }
+            catch
+            {
+                // ignore
+            }
+        }
+
+        // Square probe: cheap bounding-box prefilter before touching the batch transform.
+        if (x < -700f || x > 700f || y < -700f || y > 700f || width < 200f || width > 4000f || height < 100f || height > 3000f)
+            return;
+
+        float fx, fy, fw, fh;
+        if (batch is not null && _batchTransformField?.GetValue(batch) is Matrix m && m.M11 != 0f && m.M22 != 0f)
+        {
+            fx = x * m.M11 + y * m.M21 + m.M41;
+            fy = x * m.M12 + y * m.M22 + m.M42;
+            fw = width * Math.Abs(m.M11);
+            fh = height * Math.Abs(m.M22);
+        }
+        else
+        {
+            fx = x;
+            fy = y;
+            fw = width;
+            fh = height;
+        }
+
+        int worldW = _worldW > 0 ? _worldW : 1080;
+        int worldH = _worldH > 0 ? _worldH : 720;
+        bool square = Math.Abs(fx) < 48f && Math.Abs(fy) < 48f &&
+                      Math.Abs(fw - worldW) < 80f && Math.Abs(fh - worldH) < 80f;
+        if (!square)
             return;
 
         try
         {
-            string line = $"{texture.Width}x{texture.Height} @({x:0},{y:0}) {width:0}x{height:0} {Target()} {Batch(batch)}";
-            if (slot == 5)
-                line = $"[{FieldName(texture)}] {line}";
             lock (Gate)
             {
-                SlotLine[slot] = line;
-                SlotCounts[slot]++;
+                _squareHits++;
+            }
+
+            string line = $"SQ {texture.Width}x{texture.Height} raw=({x:0},{y:0},{width:0},{height:0}) fin=({fx:0},{fy:0},{fw:0},{fh:0}) {Target()} {Batch(batch)}";
+            string stack = Stack();
+            string key = line + "|" + stack;
+            lock (Gate)
+            {
+                if (!SquareSeen.Contains(key))
+                {
+                    SquareSeen.Add(key);
+                    if (SquareLines.Count >= 6)
+                        SquareLines.RemoveAt(0);
+                    SquareLines.Add(line);
+                    SquareLines.Add("  " + stack);
+                }
             }
         }
         catch
         {
-            // Probes must never disturb the frame.
+            // ignore
         }
     }
 
-    private static string FieldName(Texture2D texture)
+    private static string Stack()
     {
         try
         {
-            Dictionary<Texture2D, string>? names = _names;
-            if (names is null)
+            var trace = new StackTrace(1, false);
+            var parts = new List<string>();
+            for (int i = 0; i < trace.FrameCount && parts.Count < 5; i++)
             {
-                names = new Dictionary<Texture2D, string>(ReferenceComparer.Instance);
-                Type main = typeof(Main);
-                object? instance = Main.instance;
-                foreach (FieldInfo field in main.GetFields(AnyFlags))
-                {
-                    Type ft = field.FieldType;
-                    if (!typeof(Texture2D).IsAssignableFrom(ft))
-                        continue;
-                    object? value = field.IsStatic ? field.GetValue(null) : (instance is null ? null : field.GetValue(instance));
-                    if (value is Texture2D tex && !names.ContainsKey(tex))
-                        names[tex] = field.Name;
-                }
-
-                _names = names;
+                MethodBase? method = trace.GetFrame(i)?.GetMethod();
+                if (method is null)
+                    continue;
+                Type? declaring = method.DeclaringType;
+                if (declaring == typeof(RenderDiagPatch) || declaring?.Namespace == "MonoMod.RuntimeDetour")
+                    continue;
+                parts.Add($"{declaring?.Name}.{method.Name}");
             }
 
-            return names.TryGetValue(texture, out string? name) ? name : "unknown";
+            return string.Join(" <- ", parts);
         }
         catch
         {
             return "?";
         }
-    }
-
-    private sealed class ReferenceComparer : IEqualityComparer<Texture2D>
-    {
-        public static readonly ReferenceComparer Instance = new();
-        public bool Equals(Texture2D? x, Texture2D? y) => ReferenceEquals(x, y);
-        public int GetHashCode(Texture2D obj) => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj);
     }
 
     private static string Target()
@@ -308,11 +437,11 @@ internal static class RenderDiagPatch
         }
     }
 
-    private static string Batch(SpriteBatch batch)
+    private static string Batch(SpriteBatch? batch)
     {
         try
         {
-            if (_batchTransformField?.GetValue(batch) is Matrix m)
+            if (batch is not null && _batchTransformField?.GetValue(batch) is Matrix m)
                 return $"m={m.M11:0.00},{m.M22:0.00} t={m.M41:0},{m.M42:0}";
         }
         catch
@@ -354,9 +483,8 @@ internal static class RenderDiagPatch
 
         var lines = new List<string>
         {
-            $"HOLY DIAG 2  s={scale:0.000} bound={(bound ? 1 : 0)} d2s={Bool(_drawToScreenField)} bgS={Num(_bgScaleField)}",
-            $"bb={device.PresentationParameters.BackBufferWidth}x{device.PresentationParameters.BackBufferHeight} vp={vp.Width}x{vp.Height} off={off}",
-            $"world={_worldW}x{_worldH} scr={Main.screenWidth}x{Main.screenHeight} zG={Zoom(Main.GameViewMatrix)} zB={Zoom(Main.BackgroundViewMatrix)}",
+            $"HOLY DIAG 3  s={scale:0.000} bound={(bound ? 1 : 0)} d2s={Bool(_drawToScreenField)} bgS={Num(_bgScaleField)} sq={_squareHits}",
+            $"bb={device.PresentationParameters.BackBufferWidth}x{device.PresentationParameters.BackBufferHeight} vp={vp.Width}x{vp.Height} off={off} world={_worldW}x{_worldH}",
             $"bg={Size(_bgTex)} screen={Size(_screenTex)} tile={Size(_tileTex)} swap={Size(_swapTex)} wt={Size(_worldTex)}",
         };
 
@@ -367,6 +495,11 @@ internal static class RenderDiagPatch
                 if (SlotCounts[i] > 0)
                     lines.Add($"{SlotName[i]}#{SlotCounts[i]} {SlotLine[i]}");
             }
+        }
+
+        lock (Gate)
+        {
+            lines.AddRange(SquareLines);
         }
 
         SpriteBatch batch = Main.spriteBatch;
@@ -442,18 +575,6 @@ internal static class RenderDiagPatch
             null => "-",
             _ => value.ToString() ?? "?"
         };
-    }
-
-    private static string Zoom(SpriteViewMatrix? matrix)
-    {
-        try
-        {
-            return matrix is null ? "-" : matrix.Zoom.X.ToString("0.00");
-        }
-        catch
-        {
-            return "?";
-        }
     }
 
     private static string Size(Texture2D? texture)
