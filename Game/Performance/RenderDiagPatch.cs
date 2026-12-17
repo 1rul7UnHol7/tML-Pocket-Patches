@@ -13,36 +13,51 @@ using Terraria.Graphics;
 namespace MobileLauncher.Patches.Performance;
 
 /// <summary>
-/// FORK-ONLY DEBUG TOOL (never upstream). Shows the live render-target geometry of the frame
-/// and, for every draw of <c>Main.backgroundTarget</c>, the destination rectangle, the bound
-/// render target, the SpriteBatch transform and the view matrix zoom. One screenshot of this
-/// overlay is enough to tell whether the misplaced background square comes from a
-/// world-sized background target, a stale view-matrix viewport, or a 1:1 composite.
+/// FORK-ONLY DEBUG TOOL (never upstream). Cheap probe: watches only the six render-target
+/// textures of Main (backgroundTarget, screenTarget, tileTarget, screenTargetSwap and the
+/// decoupled world target) plus any texture whose size equals the world target, and records
+/// the destination rect / viewport / bound target / SpriteBatch transform of each draw.
+/// Non-matching sprites cost four reference compares so the game stays at full speed.
 /// </summary>
 internal static class RenderDiagPatch
 {
     private const BindingFlags AnyFlags =
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
+    // Slot order: 0 backgroundTarget, 1 screenTarget, 2 tileTarget, 3 screenTargetSwap, 4 world target, 5 world-sized unknown.
+    private const int SlotCount = 6;
+    private static readonly string[] SlotName = { "B", "S", "T", "X", "W", "Z" };
+
     private static readonly List<IDisposable> Hooks = new();
     private static readonly object Gate = new();
+    private static readonly string[] SlotLine = new string[SlotCount];
+    private static readonly int[] SlotCounts = new int[SlotCount];
     private static bool _enabled;
     private static int _frame;
 
     private static FieldInfo? _bgField;
     private static FieldInfo? _screenField;
     private static FieldInfo? _tileField;
+    private static FieldInfo? _swapField;
     private static FieldInfo? _offField;
     private static FieldInfo? _worldWField;
     private static FieldInfo? _worldHField;
     private static FieldInfo? _scaleField;
     private static FieldInfo? _boundField;
+    private static FieldInfo? _worldTargetField;
     private static FieldInfo? _drawToScreenField;
     private static FieldInfo? _bgScaleField;
     private static FieldInfo? _batchTransformField;
-    private static string _bgDraw = "-";
-    private static string _topLeftDraw = "-";
     private static string _logPath = "";
+
+    private static Texture2D? _bgTex;
+    private static Texture2D? _screenTex;
+    private static Texture2D? _tileTex;
+    private static Texture2D? _swapTex;
+    private static Texture2D? _worldTex;
+    private static int _worldW;
+    private static int _worldH;
+    private static Dictionary<Texture2D, string>? _names;
 
     private delegate void DrawOrig(Main self, GameTime gameTime);
     private delegate void DrawHook(DrawOrig orig, Main self, GameTime gameTime);
@@ -83,16 +98,18 @@ internal static class RenderDiagPatch
             _bgField = main.GetField("backgroundTarget", AnyFlags);
             _screenField = main.GetField("screenTarget", AnyFlags);
             _tileField = main.GetField("tileTarget", AnyFlags);
+            _swapField = main.GetField("screenTargetSwap", AnyFlags);
             _offField = main.GetField("offScreenRange", AnyFlags);
             _batchTransformField = spriteBatch.GetField("transformMatrix", AnyFlags);
+            _drawToScreenField = main.GetField("drawToScreen", AnyFlags);
+            _bgScaleField = main.GetField("bgScale", AnyFlags);
 
             Type dws = typeof(DecoupledWorldScalePatch);
             _worldWField = dws.GetField("_worldW", AnyFlags);
             _worldHField = dws.GetField("_worldH", AnyFlags);
             _scaleField = dws.GetField("_activeScale", AnyFlags);
             _boundField = dws.GetField("_boundToWorldTarget", AnyFlags);
-            _drawToScreenField = main.GetField("drawToScreen", AnyFlags);
-            _bgScaleField = main.GetField("bgScale", AnyFlags);
+            _worldTargetField = dws.GetField("_worldTarget1", AnyFlags);
 
             lock (Gate)
             {
@@ -101,7 +118,7 @@ internal static class RenderDiagPatch
                 _enabled = true;
             }
 
-            Console.WriteLine($"[RenderDiag] installed draw={draw is not null} pos={posColor is not null} rect={rectColor is not null} full={full is not null} bg={_bgField is not null} xf={_batchTransformField is not null}");
+            Console.WriteLine($"[RenderDiag] v2 installed draw={draw is not null} pos={posColor is not null} rect={rectColor is not null} full={full is not null} bgField={_bgField is not null}");
             return 0;
         }
         catch (Exception ex)
@@ -130,6 +147,31 @@ internal static class RenderDiagPatch
 
         for (int i = toDispose.Count - 1; i >= 0; i--)
             toDispose[i].Dispose();
+    }
+
+    private static object? Read(FieldInfo? field)
+    {
+        if (field is null)
+            return null;
+        try
+        {
+            return field.IsStatic ? field.GetValue(null) : field.GetValue(Main.instance);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void RefreshTextureRefs()
+    {
+        _bgTex = Read(_bgField) as Texture2D;
+        _screenTex = Read(_screenField) as Texture2D;
+        _tileTex = Read(_tileField) as Texture2D;
+        _swapTex = Read(_swapField) as Texture2D;
+        _worldTex = Read(_worldTargetField) as Texture2D;
+        _worldW = Read(_worldWField) is int w ? w : 0;
+        _worldH = Read(_worldHField) is int h ? h : 0;
     }
 
     private static void OnDrawPosColor(PosColorOrig orig, SpriteBatch self, Texture2D texture, Vector2 position, Color color)
@@ -169,28 +211,80 @@ internal static class RenderDiagPatch
 
     private static void Probe(SpriteBatch batch, Texture2D? texture, float x, float y, float width, float height)
     {
-        if (!_enabled || texture is null || texture.IsDisposed || Main.dedServ)
+        if (!_enabled || texture is null || Main.dedServ)
+            return;
+
+        int slot = -1;
+        if (ReferenceEquals(texture, _bgTex))
+            slot = 0;
+        else if (ReferenceEquals(texture, _screenTex))
+            slot = 1;
+        else if (ReferenceEquals(texture, _tileTex))
+            slot = 2;
+        else if (ReferenceEquals(texture, _swapTex))
+            slot = 3;
+        else if (ReferenceEquals(texture, _worldTex))
+            slot = 4;
+        else if (_worldW > 0 && texture.Width == _worldW && texture.Height == _worldH &&
+                 x > -512f && x < 512f && y > -512f && y < 512f)
+            slot = 5;
+
+        if (slot < 0)
             return;
 
         try
         {
-            bool isBackground = ReferenceEquals(texture, _bgField?.GetValue(null));
-            bool nearOrigin = x > -64f && x < 64f && y > -64f && y < 64f && width >= 96f && height >= 96f;
-            if (!isBackground && !nearOrigin)
-                return;
-
-            string line =
-                $"{(isBackground ? "BG" : "TL")} {texture.Width}x{texture.Height} @({x:0},{y:0}) {width:0}x{height:0} tgt={Target()} {Batch(batch)}";
-
-            if (isBackground)
-                _bgDraw = line;
-            else
-                _topLeftDraw = line;
+            string line = $"{texture.Width}x{texture.Height} @({x:0},{y:0}) {width:0}x{height:0} {Target()} {Batch(batch)}";
+            if (slot == 5)
+                line = $"[{FieldName(texture)}] {line}";
+            lock (Gate)
+            {
+                SlotLine[slot] = line;
+                SlotCounts[slot]++;
+            }
         }
         catch
         {
             // Probes must never disturb the frame.
         }
+    }
+
+    private static string FieldName(Texture2D texture)
+    {
+        try
+        {
+            Dictionary<Texture2D, string>? names = _names;
+            if (names is null)
+            {
+                names = new Dictionary<Texture2D, string>(ReferenceComparer.Instance);
+                Type main = typeof(Main);
+                object? instance = Main.instance;
+                foreach (FieldInfo field in main.GetFields(AnyFlags))
+                {
+                    Type ft = field.FieldType;
+                    if (!typeof(Texture2D).IsAssignableFrom(ft))
+                        continue;
+                    object? value = field.IsStatic ? field.GetValue(null) : (instance is null ? null : field.GetValue(instance));
+                    if (value is Texture2D tex && !names.ContainsKey(tex))
+                        names[tex] = field.Name;
+                }
+
+                _names = names;
+            }
+
+            return names.TryGetValue(texture, out string? name) ? name : "unknown";
+        }
+        catch
+        {
+            return "?";
+        }
+    }
+
+    private sealed class ReferenceComparer : IEqualityComparer<Texture2D>
+    {
+        public static readonly ReferenceComparer Instance = new();
+        public bool Equals(Texture2D? x, Texture2D? y) => ReferenceEquals(x, y);
+        public int GetHashCode(Texture2D obj) => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj);
     }
 
     private static string Target()
@@ -231,6 +325,7 @@ internal static class RenderDiagPatch
 
     private static void OnDraw(DrawOrig orig, Main self, GameTime gameTime)
     {
+        RefreshTextureRefs();
         orig(self, gameTime);
         if (!_enabled)
             return;
@@ -252,31 +347,35 @@ internal static class RenderDiagPatch
             return;
 
         _frame++;
-        int worldW = _worldWField?.GetValue(null) is int worldWidth ? worldWidth : 0;
-        int worldH = _worldHField?.GetValue(null) is int worldHeight ? worldHeight : 0;
-        float scale = _scaleField?.GetValue(null) is float activeScale ? activeScale : 0f;
-        bool bound = _boundField?.GetValue(null) is bool isBound && isBound;
-        int off = _offField?.GetValue(null) is int range ? range : 0;
+        float scale = Read(_scaleField) is float activeScale ? activeScale : 0f;
+        bool bound = Read(_boundField) is bool isBound && isBound;
+        int off = Read(_offField) is int range ? range : 0;
         Viewport vp = device.Viewport;
 
         var lines = new List<string>
         {
-            $"HOLY DIAG 1  s={scale:0.000} bound={(bound ? 1 : 0)} d2s={Num(_drawToScreenField)} bgS={Num(_bgScaleField)}",
+            $"HOLY DIAG 2  s={scale:0.000} bound={(bound ? 1 : 0)} d2s={Bool(_drawToScreenField)} bgS={Num(_bgScaleField)}",
             $"bb={device.PresentationParameters.BackBufferWidth}x{device.PresentationParameters.BackBufferHeight} vp={vp.Width}x{vp.Height} off={off}",
-            $"world={worldW}x{worldH} scr={Main.screenWidth}x{Main.screenHeight}",
-            $"bg={Size(_bgField)} screen={Size(_screenField)} tile={Size(_tileField)}",
-            $"zG={Zoom(Main.GameViewMatrix)} zB={Zoom(Main.BackgroundViewMatrix)}",
-            _bgDraw,
-            _topLeftDraw,
+            $"world={_worldW}x{_worldH} scr={Main.screenWidth}x{Main.screenHeight} zG={Zoom(Main.GameViewMatrix)} zB={Zoom(Main.BackgroundViewMatrix)}",
+            $"bg={Size(_bgTex)} screen={Size(_screenTex)} tile={Size(_tileTex)} swap={Size(_swapTex)} wt={Size(_worldTex)}",
         };
+
+        lock (Gate)
+        {
+            for (int i = 0; i < SlotCount; i++)
+            {
+                if (SlotCounts[i] > 0)
+                    lines.Add($"{SlotName[i]}#{SlotCounts[i]} {SlotLine[i]}");
+            }
+        }
 
         SpriteBatch batch = Main.spriteBatch;
         batch.Begin(SpriteSortMode.Deferred, BlendState.AlphaBlend, SamplerState.PointClamp, DepthStencilState.None, RasterizerState.CullNone);
         try
         {
             DynamicSpriteFont font = FontAssets.MouseText.Value;
-            const float FontScale = 1.35f;
-            float lineHeight = 30f;
+            const float FontScale = 1.15f;
+            float lineHeight = 26f;
             float boxWidth = 0f;
             foreach (string line in lines)
             {
@@ -285,13 +384,12 @@ internal static class RenderDiagPatch
                     boxWidth = size.X;
             }
 
-            // Bottom-left on purpose: the misplaced background square is anchored top-left,
-            // so the overlay must not cover it.
+            // Bottom-left on purpose: the misplaced square is anchored top-left.
             int boxHeight = (int)(lines.Count * lineHeight) + 20;
-            float y = Math.Max(12f, device.PresentationParameters.BackBufferHeight - boxHeight - 10f);
+            float y = Math.Max(8f, device.PresentationParameters.BackBufferHeight - boxHeight - 8f);
             batch.Draw(TextureAssets.MagicPixel.Value,
                 new Rectangle(0, (int)y - 10, (int)boxWidth + 24, boxHeight),
-                new Color(0, 0, 0, 210));
+                new Color(0, 0, 0, 215));
 
             foreach (string line in lines)
             {
@@ -328,23 +426,22 @@ internal static class RenderDiagPatch
         }
     }
 
+    private static string Bool(FieldInfo? field)
+    {
+        object? value = Read(field);
+        return value is bool b ? (b ? "1" : "0") : "-";
+    }
+
     private static string Num(FieldInfo? field)
     {
-        try
+        object? value = Read(field);
+        return value switch
         {
-            object? value = field?.GetValue(null);
-            return value switch
-            {
-                bool b => b ? "1" : "0",
-                float f => f.ToString("0.00"),
-                null => "-",
-                _ => value.ToString() ?? "?"
-            };
-        }
-        catch
-        {
-            return "?";
-        }
+            float f => f.ToString("0.00"),
+            bool b => b ? "1" : "0",
+            null => "-",
+            _ => value.ToString() ?? "?"
+        };
     }
 
     private static string Zoom(SpriteViewMatrix? matrix)
@@ -359,11 +456,11 @@ internal static class RenderDiagPatch
         }
     }
 
-    private static string Size(FieldInfo? field)
+    private static string Size(Texture2D? texture)
     {
         try
         {
-            return field?.GetValue(null) is Texture2D texture && !texture.IsDisposed ? $"{texture.Width}x{texture.Height}" : "-";
+            return texture is not null && !texture.IsDisposed ? $"{texture.Width}x{texture.Height}" : "-";
         }
         catch
         {
