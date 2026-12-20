@@ -791,6 +791,20 @@ internal static class Program
         Assert(RenderTargetCachePatch.HasZoomOrRangeChanged(Vector2.One, Vector2.One, 405, 192),
             "Changing offScreenRange (BetterZoom InitTargets) must trigger RT cache invalidation.");
 
+        // Z5: Zooming out shrinks the remaining RT buffer margin, waking round-robin earlier without firing while stationary.
+        var zoomScreen = new Vector2(1000f, 1000f);
+        var zoomOrigin = new Vector2(550f, 550f); // center = 1000 for offScreenRange=450
+        var slightDrift = new Vector2(1070f, 1000f); // dx=70: safe at 1.0x (limit 202.5), exceeds 0.75x zoomed margin (130*0.45=58.5)
+        Assert(!RenderTargetCachePatch.IsApproachingEdge(slightDrift, zoomOrigin, 450, 0.45f, 1f, 1f, 1920, 1080),
+            "70px drift at 1.0x zoom must remain inside 450px offScreenRange.");
+        Assert(RenderTargetCachePatch.IsApproachingEdge(slightDrift, zoomOrigin, 450, 0.45f, 0.75f, 0.75f, 1920, 1080),
+            "70px drift at 0.75x zoom must trigger approaching-edge due to zoomed-out viewport half-extent.");
+        var zoomOrigin192 = new Vector2(808f, 808f); // center = 1000 for offScreenRange=192
+        Assert(!RenderTargetCachePatch.IsApproachingEdge(zoomScreen, zoomOrigin192, 192, 0.45f, 0.5f, 0.5f, 1920, 1080),
+            "Stationary camera under extreme zoom-out must not trigger constant rebuilds.");
+        Assert(RenderTargetCachePatch.IsApproachingEdge(new Vector2(1003f, 1000f), zoomOrigin192, 192, 0.45f, 0.5f, 0.5f, 1920, 1080),
+            "Moving camera when zoomed-out extent exceeds offScreenRange must wake round-robin immediately.");
+
         int xStart = -25, xEnd = 6420, yStart = -10, yEnd = 1850;
         WorldRenderFastPathPatch.ClampTileDrawRange(ref xStart, ref xEnd, ref yStart, ref yEnd, 6400, 1800, border: 1);
         Assert(xStart == 1 && xEnd == 6399 && yStart == 1 && yEnd == 1799,

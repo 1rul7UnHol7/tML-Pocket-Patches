@@ -338,18 +338,38 @@ public static class RenderTargetCachePatch
         Vector2 screenPosition,
         Vector2 targetOrigin,
         int offScreenRange,
-        float thresholdFraction = 0.45f)
+        float thresholdFraction = 0.45f,
+        float zoomX = 1f,
+        float zoomY = 1f,
+        int screenWidth = 0,
+        int screenHeight = 0)
     {
         if (offScreenRange <= 0)
         {
             return false;
         }
 
-        float limit = offScreenRange * thresholdFraction;
         float centerX = targetOrigin.X + offScreenRange;
         float centerY = targetOrigin.Y + offScreenRange;
-        return Math.Abs(screenPosition.X - centerX) >= limit ||
-               Math.Abs(screenPosition.Y - centerY) >= limit;
+        float dx = Math.Abs(screenPosition.X - centerX);
+        float dy = Math.Abs(screenPosition.Y - centerY);
+
+        float marginX = offScreenRange;
+        float marginY = offScreenRange;
+        if (screenWidth > 0 && zoomX > 0f && zoomX < 1f)
+        {
+            float safeZoomX = Math.Max(zoomX, 0.1f);
+            marginX -= screenWidth * (1f / safeZoomX - 1f) * 0.5f;
+        }
+        if (screenHeight > 0 && zoomY > 0f && zoomY < 1f)
+        {
+            float safeZoomY = Math.Max(zoomY, 0.1f);
+            marginY -= screenHeight * (1f / safeZoomY - 1f) * 0.5f;
+        }
+
+        bool hitX = marginX <= 0f ? dx > 1f : dx >= marginX * thresholdFraction;
+        bool hitY = marginY <= 0f ? dy > 1f : dy >= marginY * thresholdFraction;
+        return hitX || hitY;
     }
 
     internal static bool IsAnyTargetApproachingEdge(
@@ -363,13 +383,17 @@ public static class RenderTargetCachePatch
         bool bgCleanEmpty,
         Vector2 sceneWaterPos,
         bool waterCleanEmpty,
-        float thresholdFraction = 0.45f)
+        float thresholdFraction = 0.45f,
+        float zoomX = 1f,
+        float zoomY = 1f,
+        int screenWidth = 0,
+        int screenHeight = 0)
     {
-        return IsApproachingEdge(screenPosition, sceneTilePos, offScreenRange, thresholdFraction) ||
-               IsApproachingEdge(screenPosition, sceneTile2Pos, offScreenRange, thresholdFraction) ||
-               (!wallCleanEmpty && IsApproachingEdge(screenPosition, sceneWallPos, offScreenRange, thresholdFraction)) ||
-               (!bgCleanEmpty && IsApproachingEdge(screenPosition, sceneBackgroundPos, offScreenRange, thresholdFraction)) ||
-               (!waterCleanEmpty && IsApproachingEdge(screenPosition, sceneWaterPos, offScreenRange, thresholdFraction));
+        return IsApproachingEdge(screenPosition, sceneTilePos, offScreenRange, thresholdFraction, zoomX, zoomY, screenWidth, screenHeight) ||
+               IsApproachingEdge(screenPosition, sceneTile2Pos, offScreenRange, thresholdFraction, zoomX, zoomY, screenWidth, screenHeight) ||
+               (!wallCleanEmpty && IsApproachingEdge(screenPosition, sceneWallPos, offScreenRange, thresholdFraction, zoomX, zoomY, screenWidth, screenHeight)) ||
+               (!bgCleanEmpty && IsApproachingEdge(screenPosition, sceneBackgroundPos, offScreenRange, thresholdFraction, zoomX, zoomY, screenWidth, screenHeight)) ||
+               (!waterCleanEmpty && IsApproachingEdge(screenPosition, sceneWaterPos, offScreenRange, thresholdFraction, zoomX, zoomY, screenWidth, screenHeight));
     }
 
     internal static void NotifyWorldTilesMutated(bool includeLiquid = true)
@@ -582,7 +606,11 @@ public static class RenderTargetCachePatch
                     Main.sceneBackgroundPos,
                     _bgCleanEmpty,
                     Main.sceneWaterPos,
-                    _waterCleanEmpty);
+                    _waterCleanEmpty,
+                    zoomX: currentZoom.X,
+                    zoomY: currentZoom.Y,
+                    screenWidth: Main.screenWidth,
+                    screenHeight: Main.screenHeight);
             int effectiveCadence = _cadence;
             if (_thermalCadenceStepDown && _getGovernorState is not null && _getGovernorState() >= 2)
             {
