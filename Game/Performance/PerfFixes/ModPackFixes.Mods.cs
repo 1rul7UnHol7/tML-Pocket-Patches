@@ -391,13 +391,24 @@ internal static class ModPackFixesOtherMods
             if (get is null || !get.IsStatic || get.GetParameters().Length != 0) continue;
 
             int slot = i;
-            ConstantGetterValues[slot] = get.Invoke(null, null);
+            ConstantGetterValues[slot] = null;
             GuardedHookResult res = IlConflictGuard.TryInstallILHook(
                 $"PerfFixes.ConstGetter.{propName}",
                 get,
                 il =>
                 {
                     if (!BuildsConstantCollection(il)) return false;
+                    object? cached;
+                    try
+                    {
+                        cached = get.Invoke(null, null);
+                    }
+                    catch
+                    {
+                        return false;
+                    }
+                    if (cached is null) return false;
+                    ConstantGetterValues[slot] = cached;
                     var c = new ILCursor(il);
                     c.Emit(CecilOpCodes.Ldc_I4, slot);
                     c.Emit(CecilOpCodes.Call, il.Import(getter));
@@ -407,14 +418,22 @@ internal static class ModPackFixesOtherMods
                 },
                 config: order);
 
-            if (res.Hook is not null) { created.Add(res.Hook); patched++; }
+            if (res.Hook is not null)
+            {
+                created.Add(res.Hook);
+                patched++;
+            }
+            else
+            {
+                ConstantGetterValues[slot] = null;
+            }
         }
         return patched > 0;
     }
 
     private static object? GetConstantValue(int slot) => ConstantGetterValues[slot];
 
-    private static bool BuildsConstantCollection(ILContext il)
+    internal static bool BuildsConstantCollection(ILContext il)
     {
         foreach (Instruction ins in il.Instrs)
         {

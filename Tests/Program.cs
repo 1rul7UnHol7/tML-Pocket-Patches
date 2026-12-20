@@ -54,6 +54,7 @@ internal static class Program
         TestTouchInputFallbackHardwareMouseGuard();
         TestWaveDParticleTelemetryCleanupsAndPresets();
         TestReentrantTextureDisposeGuard();
+        TestPresentBackendLabel();
         Console.WriteLine($"[Patches.Tests] ALL {_passed} CHECKS PASSED.");
         return 0;
     }
@@ -734,6 +735,16 @@ internal static class Program
         Assert(LazyTexturesPatch.TryEnterTextureDispose(first),
             "Texture.Dispose entry must reset after outer disposal exits.");
         LazyTexturesPatch.ExitTextureDispose(first);
+    }
+
+    private static void TestPresentBackendLabel()
+    {
+        Assert(FullscreenPresentPatch.ResolvePresentBackendLabel(isEgl: true, openGlDriverEnv: null) == "EGL",
+            "Native EGL surface must report EGL.");
+        Assert(FullscreenPresentPatch.ResolvePresentBackendLabel(isEgl: false, openGlDriverEnv: "angle") == "ANGLE",
+            "Plugin ANGLE without libEGL.so surface must report ANGLE, not SDL_GPU.");
+        Assert(FullscreenPresentPatch.ResolvePresentBackendLabel(isEgl: false, openGlDriverEnv: null) == "SDL_GPU",
+            "Vulkan SDL_GPU without FNA3D_OPENGL_DRIVER must report SDL_GPU.");
     }
 
     private static void Assert(bool condition, string message)

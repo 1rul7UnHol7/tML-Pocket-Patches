@@ -352,8 +352,9 @@ internal static class FullscreenPresentPatch
                     _lastPresentSizes = sizes;
                     _presentLogCount++;
                     var scissor = device.ScissorRectangle;
+                    string backendLabel = ResolvePresentBackendLabel(isEgl, Environment.GetEnvironmentVariable("FNA3D_OPENGL_DRIVER"));
                     Console.WriteLine(
-                        $"[TModLoaderFullscreenPatch] Present ({(isEgl ? "EGL" : "SDL_GPU")}) surface={width}x{height}, " +
+                        $"[TModLoaderFullscreenPatch] Present ({backendLabel}) surface={width}x{height}, " +
                         $"backbuffer={parameters.BackBufferWidth}x{parameters.BackBufferHeight}, " +
                         $"viewport={viewport.X},{viewport.Y} {viewport.Width}x{viewport.Height}, " +
                         $"scissor={scissor.Width}x{scissor.Height}, " +
@@ -379,6 +380,13 @@ internal static class FullscreenPresentPatch
             Console.WriteLine($"[TModLoaderFullscreenPatch] Fullscreen present failed; using FNA default: {ex.Message}");
             return true;
         }
+    }
+
+    internal static string ResolvePresentBackendLabel(bool isEgl, string? openGlDriverEnv)
+    {
+        if (isEgl) return "EGL";
+        if (!string.IsNullOrWhiteSpace(openGlDriverEnv)) return openGlDriverEnv.Trim().ToUpperInvariant();
+        return "SDL_GPU";
     }
 
     private static string FormatSize(Point? size) => size is Point value ? $"{value.X}x{value.Y}" : "null";

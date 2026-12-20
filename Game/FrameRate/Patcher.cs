@@ -240,7 +240,9 @@ public static class Patcher
             Main.QueueMainThreadAction(() =>
             {
                 if (timingHook == null || Main.graphics == null) return;
-                Main.graphics.SynchronizeWithVerticalRetrace = UseNativePacing;
+                bool wantVsync = UseNativePacing;
+                if (Main.graphics.SynchronizeWithVerticalRetrace == wantVsync) return;
+                Main.graphics.SynchronizeWithVerticalRetrace = wantVsync;
                 Main.graphics.ApplyChanges();
             });
         }
