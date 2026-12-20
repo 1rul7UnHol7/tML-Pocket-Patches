@@ -272,11 +272,19 @@ internal static class ModPackFixesOtherMods
     private static bool IsCalamityCandle(int type) => (uint)type < (uint)_isCandle.Length && _isCandle[type];
 
     // ---- 3. ShrapnelScan ----
+    // This optimization skips the entire override. Only the reviewed 1.7.3.9 body
+    // draws shrapnel alone. Returnal inherits GlobalNPC.PostDraw instead.
+    internal static MethodInfo? ShrapnelDrawTarget(Type? globalNpc, Version version) =>
+        version == new Version(1, 7, 3, 9)
+            ? globalNpc?.GetMethod(nameof(GlobalNPC.PostDraw),
+                BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly, null,
+                [typeof(NPC), typeof(SpriteBatch), typeof(Vector2), typeof(Color)], null)
+            : null;
+
     private static bool ApplyShrapnelScan(List<IDisposable> created, DetourConfig order)
     {
-        if (Main.dedServ) return false;
-        MethodInfo? target = ModPackFixesCoordinator.FindMethod("FargowiltasSouls", "FargowiltasSouls.Core.Globals.FargoSoulsGlobalNPC", "PostDraw",
-            new[] { typeof(NPC), typeof(SpriteBatch), typeof(Vector2), typeof(Color) });
+        if (Main.dedServ || !ModLoader.TryGetMod("FargowiltasSouls", out Mod souls)) return false;
+        MethodInfo? target = ShrapnelDrawTarget(souls.Code?.GetType("FargowiltasSouls.Core.Globals.FargoSoulsGlobalNPC"), souls.Version);
         if (target is null || !ModContent.TryFind<ModProjectile>("FargowiltasSouls", "BaronTuskShrapnel", out ModProjectile shrapnel)) return false;
 
         _shrapnelType = shrapnel.Type;

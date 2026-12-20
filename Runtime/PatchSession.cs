@@ -39,6 +39,8 @@ public sealed class PatchSession : IDisposable
                 Hosting.DedicatedServer.InstallLoadProgress(session.hooks);
                 return session;
             }
+            // A dependency can JIT DoUpdateInWorld while loading, before other mods register their hooks.
+            Compatibility.ParticleUpdateCompatibility.Prepare();
             Touch.TouchInputPatch.Apply(session.hooks, game);
             Compatibility.ItemStackFontFallback.Install(session.hooks);
             FrameStatistics.Publish();

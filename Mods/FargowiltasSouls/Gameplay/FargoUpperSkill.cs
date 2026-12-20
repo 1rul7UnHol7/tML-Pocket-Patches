@@ -29,11 +29,25 @@ public partial class MobileInventorySystem
 
     private void LoadUpperSkill()
     {
-        if (Main.dedServ || !ModLoader.TryGetMod("FargowiltasSouls", out var mod)) return;
-        var menu = mod.Code.GetType("FargowiltasSouls.Content.UI.ActiveSkillMenu");
-        var manager = mod.Code.GetType("FargowiltasSouls.Content.UI.FargoUIManager");
-        var method = manager?.GetMethods(BindingFlags.Public | BindingFlags.Static).FirstOrDefault(m => m.Name == "Toggle" && m.IsGenericMethodDefinition && m.GetParameters().Length == 0);
-        if (menu != null && method != null) upperSkill = method.MakeGenericMethod(menu).CreateDelegate<Action>();
+        if (Main.dedServ || !ModLoader.TryGetMod("FargowiltasSouls", out var souls)) return;
+        ModLoader.TryGetMod("Fargowiltas", out var mutant);
+        upperSkill = BindSkillMenu(souls.Code, mutant?.Code);
+    }
+
+    internal static Action BindSkillMenu(Assembly souls, Assembly mutant)
+    {
+        // Returnal opens the combined menu and closes its other tabs through this same hotkey path.
+        const string ns = "FargowiltasSouls.Content.UI.";
+        var menu = souls?.GetType(ns + "ActiveSkills.ActiveSkillUI");
+        bool combined = menu != null;
+        menu ??= souls?.GetType(ns + "ActiveSkillMenu");
+        if (menu == null || !typeof(Terraria.UI.UIState).IsAssignableFrom(menu)) return null;
+        var owner = combined ? mutant?.GetType("Fargowiltas.Content.UI.CombinedUI") : souls.GetType(ns + "FargoUIManager");
+        var method = owner?.GetMethods(BindingFlags.Public | BindingFlags.Static).FirstOrDefault(m =>
+            m.Name == (combined ? "ToggleUI" : "Toggle") && m.IsGenericMethodDefinition && m.ReturnType == typeof(void)
+            && m.GetGenericArguments().Length == 1 && m.GetParameters().Length == 0);
+        try { return method?.MakeGenericMethod(menu).CreateDelegate<Action>(); }
+        catch (ArgumentException) { return null; } // A changed generic constraint must not disable mobile controls.
     }
 
     private void DrawUpperSkill()

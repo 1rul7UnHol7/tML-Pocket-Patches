@@ -23,12 +23,15 @@ internal sealed class FargoMultiplayerGuard : MobileSystem
 
         MethodInfo target = mod.Code
             .GetType("FargowiltasSouls.Core.ModPlayers.FargoSoulsPlayer")
-            ?.GetMethod("SyncLocalMousePosition", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, new[] { typeof(int), typeof(int) }, null);
-        if (target == null) return;
+            ?.GetMethod("SyncLocalMousePosition", BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic
+                | BindingFlags.DeclaredOnly, null, new[] { typeof(int), typeof(int) }, null);
+        if (target == null || target.ReturnType != typeof(void) || target.ContainsGenericParameters) return;
 
         try
         {
-            syncMouseHook = new Hook(target, (Action<SyncLocalMouseOrig, object, int, int>)GuardedSyncLocalMousePosition);
+            syncMouseHook = target.IsStatic
+                ? new Hook(target, (Action<Action<int, int>, int, int>)GuardedStaticSync)
+                : new Hook(target, (Action<SyncLocalMouseOrig, object, int, int>)GuardedSyncLocalMousePosition);
         }
         catch (Exception ex)
         {
@@ -41,6 +44,18 @@ internal sealed class FargoMultiplayerGuard : MobileSystem
         syncMouseHook?.Dispose();
         syncMouseHook = null;
         loggedGuard = false;
+    }
+
+    // Returnal's static sender indexes Main.player[fromWho] even when SyncPlayer passed
+    // the broadcast sentinel. A missing sender is not a player slot. Never guess its identity.
+    internal static bool ValidStaticSender(int fromWho, int slots) =>
+        (uint)fromWho < Main.maxPlayers && fromWho < slots;
+
+    private static void GuardedStaticSync(Action<int, int> orig, int toWho, int fromWho)
+    {
+        if (Main.netMode == 1 && !Main.gameMenu &&
+            (!ValidStaticSender(fromWho, Main.player?.Length ?? 0) || Main.player[fromWho] == null)) return;
+        orig(toWho, fromWho);
     }
 
     private static void GuardedSyncLocalMousePosition(SyncLocalMouseOrig orig, object self, int toWho, int fromWho)

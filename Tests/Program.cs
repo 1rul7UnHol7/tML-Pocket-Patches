@@ -17,6 +17,7 @@ using MobileLauncher.Patches.Rendering;
 using MobileLauncher.Patches.Touch;
 using Mono.Cecil.Cil;
 using MonoMod.Cil;
+using MonoMod.RuntimeDetour;
 using ReLogic.Content;
 using Terraria;
 using Terraria.ID;
@@ -30,6 +31,8 @@ internal static class Program
 
     public static int Main()
     {
+        TestParticleUpdateHook();
+        TestShrapnelDrawTarget();
         TestLazyTexturesScanner();
         TestLightingBudgetRestore();
         TestJitTierClassification();
@@ -59,6 +62,47 @@ internal static class Program
         TestZoomOutRenderTargetAndDrawGuards();
         Console.WriteLine($"[Patches.Tests] ALL {_passed} CHECKS PASSED.");
         return 0;
+    }
+
+    private static void TestParticleUpdateHook()
+    {
+        Assert(ParticleUpdateCompatibility.Prepare(), "MonoMod must preserve the particle call before mod loading.");
+        var update = typeof(Terraria.Main).GetMethod(nameof(Terraria.Main.UpdateParticleSystems))!;
+        // Compile a caller before the listener is loaded, like an early IL edit by a dependency.
+        // End with a non-void result to avoid turning the call into a tail jump.
+        var caller = new System.Reflection.Emit.DynamicMethod("ParticleTick", typeof(int), [typeof(Terraria.Main)]);
+        var il = caller.GetILGenerator();
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Call, update);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldc_I4_1);
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+        var tick = caller.CreateDelegate<Func<Terraria.Main, int>>();
+        System.Runtime.CompilerServices.RuntimeHelpers.PrepareDelegate(tick);
+        int calls = 0;
+        for (int pass = 1; pass <= 2; pass++) {
+            // Stop before the vanilla body so this needs no world or graphics device.
+            using var hook = new Hook(update, (Action<Terraria.Main>)(_ => calls++));
+            for (int i = 0; i < 60; i++) tick(null!);
+            Assert(calls == pass * 60, "Late particle hook should run exactly once per tick, including after reload.");
+        }
+    }
+
+    private sealed class InheritedDraw : GlobalNPC { }
+
+    private sealed class OwnDraw : GlobalNPC
+    {
+        public override void PostDraw(NPC npc, SpriteBatch batch, Vector2 screenPos, Color drawColor) { }
+    }
+
+    private static void TestShrapnelDrawTarget()
+    {
+        var legacy = new Version(1, 7, 3, 9);
+        Assert(ModPackFixesOtherMods.ShrapnelDrawTarget(typeof(OwnDraw), legacy)?.DeclaringType == typeof(OwnDraw),
+            "Keep the known legacy shrapnel optimization.");
+        Assert(ModPackFixesOtherMods.ShrapnelDrawTarget(typeof(InheritedDraw), legacy) == null,
+            "A removed override must never detour the shared GlobalNPC base method.");
+        Assert(ModPackFixesOtherMods.ShrapnelDrawTarget(typeof(OwnDraw), new Version(2, 0, 0, 3)) == null,
+            "Unknown draw bodies can have other effects and must not be skipped.");
     }
 
     private static void TestLazyTexturesScanner()
