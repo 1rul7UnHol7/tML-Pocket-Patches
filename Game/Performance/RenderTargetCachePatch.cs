@@ -38,6 +38,8 @@ public static class RenderTargetCachePatch
     private delegate void DoDrawHook(DoDrawOrig orig, Main main, GameTime gameTime);
     private delegate void MainNoArgOrig(Main main);
     private delegate void MainNoArgHook(MainNoArgOrig orig, Main main);
+    private delegate void InitTargets2Orig(Main main, int width, int height);
+    private delegate void InitTargets2Hook(InitTargets2Orig orig, Main main, int width, int height);
     private delegate void SquareFrameOrig(int i, int j, bool resetFrame);
     private delegate void SquareFrameHook(SquareFrameOrig orig, int i, int j, bool resetFrame);
 
@@ -67,6 +69,8 @@ public static class RenderTargetCachePatch
     private static LightMode _lastLightMode;
     private static bool _hasLastState;
     private static Vector2 _lastScreenPos;
+    private static Vector2 _lastZoom;
+    private static int _lastOffScreenRange;
     private static int _scanFrameId;
     private static int _lastScanFrameId = -1;
     private static int _lastEmptyRecheckFrame = -EmptyRecheckFrameInterval;
@@ -157,6 +161,19 @@ public static class RenderTargetCachePatch
                 PerfPatchManager.Method(typeof(Main), "InitTargets"),
                 (MainNoArgHook)OnTargetsReset,
                 hookOrder));
+            MethodInfo? initTargets2 = typeof(Main).GetMethod(
+                "InitTargets",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+                null,
+                new[] { typeof(int), typeof(int) },
+                null);
+            if (initTargets2 is not null)
+            {
+                created.Add(new Hook(
+                    initTargets2,
+                    (InitTargets2Hook)OnTargetsReset2,
+                    hookOrder));
+            }
             created.Add(new Hook(
                 PerfPatchManager.Method(typeof(Main), "ReleaseTargets"),
                 (MainNoArgHook)OnTargetsReset,
@@ -435,6 +452,15 @@ public static class RenderTargetCachePatch
         return numLiquid == 0;
     }
 
+    internal static bool HasZoomOrRangeChanged(
+        Vector2 currentZoom,
+        Vector2 lastZoom,
+        int currentOffScreenRange,
+        int lastOffScreenRange) =>
+        Math.Abs(currentZoom.X - lastZoom.X) > 0.001f ||
+        Math.Abs(currentZoom.Y - lastZoom.Y) > 0.001f ||
+        currentOffScreenRange != lastOffScreenRange;
+
     internal static bool ShouldParkRoundRobin(
         int cadence,
         bool isPaused,
@@ -478,6 +504,9 @@ public static class RenderTargetCachePatch
 
         _scanFrameId++;
 
+        Vector2 currentZoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
+        int currentOffScreenRange = Main.offScreenRange;
+
         if (Main.renderNow)
         {
             Interlocked.Increment(ref _forcedRenderNowCount);
@@ -486,6 +515,8 @@ public static class RenderTargetCachePatch
             _hasBuiltWorldTargets = true;
             _lastScreenPos = Main.screenPosition;
             _lastLightMode = Lighting.Mode;
+            _lastZoom = currentZoom;
+            _lastOffScreenRange = currentOffScreenRange;
             _hasLastState = true;
             orig(main, gameTime);
             return;
@@ -494,10 +525,13 @@ public static class RenderTargetCachePatch
         bool cameraJumped = _hasLastState &&
             Vector2.DistanceSquared(Main.screenPosition, _lastScreenPos) > 128f * 128f;
         bool modeChanged = _hasLastState && Lighting.Mode != _lastLightMode;
-        if (cameraJumped || modeChanged)
+        bool zoomOrRangeChanged = _hasLastState &&
+            HasZoomOrRangeChanged(currentZoom, _lastZoom, currentOffScreenRange, _lastOffScreenRange);
+        if (cameraJumped || modeChanged || zoomOrRangeChanged)
         {
             ClearEmptyFlags();
             _dirtyPhaseMask |= AllPhasesMask;
+            _hasTileRectCache = false;
         }
 
         // If any previously-empty target now has visible content in the padded viewport,
@@ -572,6 +606,8 @@ public static class RenderTargetCachePatch
 
         _lastScreenPos = Main.screenPosition;
         _lastLightMode = Lighting.Mode;
+        _lastZoom = currentZoom;
+        _lastOffScreenRange = currentOffScreenRange;
         _hasLastState = true;
 
         try
@@ -716,6 +752,12 @@ public static class RenderTargetCachePatch
         orig(main);
     }
 
+    private static void OnTargetsReset2(InitTargets2Orig orig, Main main, int width, int height)
+    {
+        ResetTransientState();
+        orig(main, width, height);
+    }
+
     private static void OnSquareFrame(SquareFrameOrig orig, int i, int j, bool resetFrame)
     {
         if (!SuppressOffscreenFrameDirty)
@@ -765,6 +807,25 @@ public static class RenderTargetCachePatch
                 if (sp.X + ss.X > viewRight) viewRight = sp.X + ss.X;
                 if (sp.Y + ss.Y > viewBottom) viewBottom = sp.Y + ss.Y;
             }
+        }
+
+        // Expand for zoom-out mods (e.g. BetterZoom) even when Camera.ScaledSize lags behind Zoom.
+        Vector2 zoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
+        if (zoom.X > 0.05f && zoom.X < 1f)
+        {
+            float extraX = Main.screenWidth * (1f / zoom.X - 1f) * 0.5f;
+            float zLeft = Main.screenPosition.X - extraX;
+            float zRight = Main.screenPosition.X + Main.screenWidth + extraX;
+            if (zLeft < viewLeft) viewLeft = zLeft;
+            if (zRight > viewRight) viewRight = zRight;
+        }
+        if (zoom.Y > 0.05f && zoom.Y < 1f)
+        {
+            float extraY = Main.screenHeight * (1f / zoom.Y - 1f) * 0.5f;
+            float zTop = Main.screenPosition.Y - extraY;
+            float zBottom = Main.screenPosition.Y + Main.screenHeight + extraY;
+            if (zTop < viewTop) viewTop = zTop;
+            if (zBottom > viewBottom) viewBottom = zBottom;
         }
 
         int firstX = Math.Clamp((int)((viewLeft - padPx) / 16f), 0, maxW - 1);
@@ -894,6 +955,8 @@ public static class RenderTargetCachePatch
         _hasLastState = false;
         _lastScreenPos = Vector2.Zero;
         _lastLightMode = default;
+        _lastZoom = Vector2.One;
+        _lastOffScreenRange = 0;
         _lastScanFrameId = -1;
         _lastEmptyRecheckFrame = -EmptyRecheckFrameInterval;
         _lastEmptyRecheckPos = Vector2.Zero;

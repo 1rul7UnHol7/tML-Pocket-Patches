@@ -690,6 +690,24 @@ internal static class EntityHookDispatchPatch
             }
         }
 
+        Vector2 zoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
+        if (zoom.X > 0.05f && zoom.X < 1f)
+        {
+            float extraX = Main.screenWidth * (1f / zoom.X - 1f) * 0.5f;
+            float zLeft = screenPos.X - extraX;
+            float zRight = screenPos.X + Main.screenWidth + extraX;
+            if (zLeft < left) left = zLeft;
+            if (zRight > right) right = zRight;
+        }
+        if (zoom.Y > 0.05f && zoom.Y < 1f)
+        {
+            float extraY = Main.screenHeight * (1f / zoom.Y - 1f) * 0.5f;
+            float zTop = screenPos.Y - extraY;
+            float zBottom = screenPos.Y + Main.screenHeight + extraY;
+            if (zTop < top) top = zTop;
+            if (zBottom > bottom) bottom = zBottom;
+        }
+
         return pos.X + width < left - margin || pos.X > right + margin ||
             pos.Y + height < top - margin || pos.Y > bottom + margin;
     }

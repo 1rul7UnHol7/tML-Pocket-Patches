@@ -432,6 +432,25 @@ internal static class WorldRenderFastPathPatch
         }
     }
 
+    internal static void ClampTileDrawRange(
+        ref int xStart,
+        ref int xEnd,
+        ref int yStart,
+        ref int yEnd,
+        int maxTilesX,
+        int maxTilesY,
+        int border)
+    {
+        int minBoundX = Math.Max(0, border);
+        int maxBoundX = Math.Max(minBoundX, maxTilesX - border);
+        int minBoundY = Math.Max(0, border);
+        int maxBoundY = Math.Max(minBoundY, maxTilesY - border);
+        if (xStart < minBoundX) xStart = minBoundX;
+        if (xEnd > maxBoundX) xEnd = maxBoundX;
+        if (yStart < minBoundY) yStart = minBoundY;
+        if (yEnd > maxBoundY) yEnd = maxBoundY;
+    }
+
     private static void OnDrawLiquidBehindTiles(DrawLiquidBehindOrig orig, TileDrawing self, int waterStyleOverride)
     {
         if (!Main.drawToScreen && RenderTargetCachePatch.IsWaterCleanEmpty)
@@ -454,6 +473,8 @@ internal static class WorldRenderFastPathPatch
         int xEnd = lastTileX + 2;
         int yStart = firstTileY;
         int yEnd = lastTileY + 4;
+        ClampTileDrawRange(ref xStart, ref xEnd, ref yStart, ref yEnd,
+            Math.Min(Main.maxTilesX, tilemap.Width), Math.Min(Main.maxTilesY, tilemap.Height), border: 0);
 
         // Column-major traversal matching Main.tile[x, y] layout; skip inactive/solidTop/blocking tiles
         // before calling DrawTile_LiquidBehindTile (which otherwise fetches 4 neighbor tiles first).
@@ -921,6 +942,9 @@ internal static class WorldRenderFastPathPatch
         int xEnd = lastX + padX - overdraw.X;
         int yStart = firstY - padY + overdraw.Y;
         int yEnd = lastY + padY - overdraw.Y;
+        // Clamp after applying overdraw so zoom-out mods (negative overdraw) cannot index tileArray[x±1, y] OOB.
+        ClampTileDrawRange(ref xStart, ref xEnd, ref yStart, ref yEnd,
+            Math.Min(maxTilesX, tileArray.Width), Math.Min(maxTilesY, tileArray.Height), border: 1);
 
         bool showInvisibleWalls = WallDrawingShowInvisibleRef(self);
         VertexColors glowPaintColors = WallDrawingGlowPaintRef(null);

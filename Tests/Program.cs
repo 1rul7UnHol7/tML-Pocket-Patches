@@ -55,6 +55,8 @@ internal static class Program
         TestWaveDParticleTelemetryCleanupsAndPresets();
         TestReentrantTextureDisposeGuard();
         TestPresentBackendLabel();
+        TestLightweightHostingLootAndSpawnGuards();
+        TestZoomOutRenderTargetAndDrawGuards();
         Console.WriteLine($"[Patches.Tests] ALL {_passed} CHECKS PASSED.");
         return 0;
     }
@@ -745,6 +747,60 @@ internal static class Program
             "Plugin ANGLE without libEGL.so surface must report ANGLE, not SDL_GPU.");
         Assert(FullscreenPresentPatch.ResolvePresentBackendLabel(isEgl: false, openGlDriverEnv: null) == "SDL_GPU",
             "Vulkan SDL_GPU without FNA3D_OPENGL_DRIVER must report SDL_GPU.");
+    }
+
+    private static void TestLightweightHostingLootAndSpawnGuards()
+    {
+        const int maxItems = 400;
+        const int maxPlayers = 255;
+
+        // H1: Instanced personal loot bags must never broadcast world-item updates/ownership to guests.
+        Assert(HostInteractionPatches.ShouldSuppressInstancedItemBroadcast(MessageID.SyncItem, 0, maxItems, isInstanced: true),
+            "SyncItem must be suppressed for host instanced loot bags.");
+        Assert(HostInteractionPatches.ShouldSuppressInstancedItemBroadcast(MessageID.ItemOwner, 0, maxItems, isInstanced: true),
+            "ItemOwner must be suppressed for host instanced loot bags.");
+        Assert(HostInteractionPatches.ShouldSuppressInstancedItemBroadcast(MessageID.SyncItemsWithShimmer, 0, maxItems, isInstanced: true),
+            "SyncItemsWithShimmer must be suppressed for host instanced loot bags.");
+        Assert(!HostInteractionPatches.ShouldSuppressInstancedItemBroadcast(MessageID.InstancedItem, 0, maxItems, isInstanced: true),
+            "InstancedItem itself must NOT be suppressed so guests still receive their own bags.");
+        Assert(!HostInteractionPatches.ShouldSuppressInstancedItemBroadcast(MessageID.SyncItem, 0, maxItems, isInstanced: false),
+            "Regular non-instanced world items must still broadcast SyncItem.");
+        Assert(!HostInteractionPatches.ShouldSuppressInstancedItemBroadcast(MessageID.SyncItem, -1, maxItems, isInstanced: true),
+            "Negative item index must not be treated as a valid instanced item.");
+
+        // H5: Boss summon playerIndex bounds validation.
+        Assert(HostInteractionPatches.IsValidSpawnPlayerIndex(0, maxPlayers),
+            "Player index 0 must be valid.");
+        Assert(!HostInteractionPatches.IsValidSpawnPlayerIndex(-1, maxPlayers),
+            "Negative player index must be rejected.");
+        Assert(!HostInteractionPatches.IsValidSpawnPlayerIndex(maxPlayers, maxPlayers),
+            "Out-of-range player index must be rejected.");
+
+        // H4: Pending accept queue cap must stay bounded.
+        int maxAccepts = HostTransport.MaxPendingAccepts;
+        Assert(maxAccepts > 0 && maxAccepts <= 64,
+            "HostTransport.MaxPendingAccepts must be a sane positive cap.");
+    }
+
+    private static void TestZoomOutRenderTargetAndDrawGuards()
+    {
+        Assert(!RenderTargetCachePatch.HasZoomOrRangeChanged(Vector2.One, Vector2.One, 192, 192),
+            "Unchanged zoom and offScreenRange must not trigger RT invalidation.");
+        Assert(RenderTargetCachePatch.HasZoomOrRangeChanged(new Vector2(0.5f, 0.5f), Vector2.One, 192, 192),
+            "Zooming out must trigger RT cache invalidation.");
+        Assert(RenderTargetCachePatch.HasZoomOrRangeChanged(Vector2.One, Vector2.One, 405, 192),
+            "Changing offScreenRange (BetterZoom InitTargets) must trigger RT cache invalidation.");
+
+        int xStart = -25, xEnd = 6420, yStart = -10, yEnd = 1850;
+        WorldRenderFastPathPatch.ClampTileDrawRange(ref xStart, ref xEnd, ref yStart, ref yEnd, 6400, 1800, border: 1);
+        Assert(xStart == 1 && xEnd == 6399 && yStart == 1 && yEnd == 1799,
+            "Negative BetterZoom overdraw near world borders must clamp inside [1, maxTiles-1].");
+
+        // C1: Critical Android memory trim (TRIM_MEMORY_RUNNING_CRITICAL / >=MODERATE) must compact even during active gameplay.
+        Assert(GcTuningPatch.ShouldCompactOnAndroidMemoryTrim(GcTuningPatch.MemoryTrimAction.TrimCritical, safeToCompact: false),
+            "TrimCritical must run compacting Gen2+LOH collect even in active gameplay to avert LMKD OOM.");
+        Assert(!GcTuningPatch.ShouldCompactOnAndroidMemoryTrim(GcTuningPatch.MemoryTrimAction.TrimNonCritical, safeToCompact: false),
+            "Non-critical trim during gameplay must remain non-compacting.");
     }
 
     private static void Assert(bool condition, string message)
