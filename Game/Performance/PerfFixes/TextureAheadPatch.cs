@@ -28,12 +28,23 @@ namespace MobileLauncher.Patches.Performance.PerfFixes;
 internal static class TextureAheadPatch
 {
     private const long MobileBudgetBytes = 24L * 1024L * 1024L;
+    private const long ConserveBudgetBytes = 8L * 1024L * 1024L;
     private const int MaxConcurrentUnpacks = 2;
     private const int MarginTiles = 48;
     private const float UnderworldMargin = 1920f;
     private const int ColsPerTick = 8;
     private const int EntityEveryTicks = 6;
     private static readonly long ExpiryTicks = Stopwatch.Frequency * 20;
+    private static long _budgetBytes = MobileBudgetBytes;
+
+    internal static long ResolveBudgetBytes(string? performanceProfile, string? conserveMemoryEnv)
+    {
+        if (string.Equals(performanceProfile, "power-saving", StringComparison.OrdinalIgnoreCase))
+            return ConserveBudgetBytes;
+        if (int.TryParse(conserveMemoryEnv, out int conserve) && conserve >= 7)
+            return ConserveBudgetBytes;
+        return MobileBudgetBytes;
+    }
 
     private sealed class Unpacked
     {
@@ -127,8 +138,11 @@ internal static class TextureAheadPatch
 
             created.Add(new Hook(open, (OpenHook)OnOpenStream, new DetourConfig("app.com.tmlpocket.perf.textureahead", priority: 840)));
             created.Add(new AssetMemoryPatch.CallbackDisposable(Reset));
+            _budgetBytes = ResolveBudgetBytes(
+                Environment.GetEnvironmentVariable("TML_PERFORMANCE_PROFILE"),
+                Environment.GetEnvironmentVariable("DOTNET_GCConserveMemory"));
             _active = true;
-            Console.WriteLine("[MobilePerfTextureAhead] Active (24 MiB budget, max 2 workers).");
+            Console.WriteLine($"[MobilePerfTextureAhead] Active ({_budgetBytes / (1024 * 1024)} MiB budget, max 2 workers).");
         }
         catch (Exception ex)
         {
@@ -157,7 +171,7 @@ internal static class TextureAheadPatch
             Expire();
         }
 
-        if (Interlocked.Read(ref _heldBytes) >= MobileBudgetBytes || Volatile.Read(ref _activeWorkers) >= MaxConcurrentUnpacks)
+        if (Interlocked.Read(ref _heldBytes) >= _budgetBytes || Volatile.Read(ref _activeWorkers) >= MaxConcurrentUnpacks)
         {
             return;
         }
@@ -318,7 +332,7 @@ internal static class TextureAheadPatch
             return;
         }
 
-        if (Interlocked.Read(ref _heldBytes) >= MobileBudgetBytes || Volatile.Read(ref _activeWorkers) >= MaxConcurrentUnpacks)
+        if (Interlocked.Read(ref _heldBytes) >= _budgetBytes || Volatile.Read(ref _activeWorkers) >= MaxConcurrentUnpacks)
         {
             return;
         }
@@ -449,7 +463,7 @@ internal static class TextureAheadPatch
         while (true)
         {
             long next = current + bytes;
-            if (next > MobileBudgetBytes)
+            if (next > _budgetBytes)
             {
                 return false;
             }

@@ -53,6 +53,7 @@ internal static class Program
         TestTileStreamingVelocityRestoreGuard();
         TestTouchInputFallbackHardwareMouseGuard();
         TestWaveDParticleTelemetryCleanupsAndPresets();
+        TestReentrantTextureDisposeGuard();
         Console.WriteLine($"[Patches.Tests] ALL {_passed} CHECKS PASSED.");
         return 0;
     }
@@ -292,13 +293,27 @@ internal static class Program
         Assert(FrameRate.Patcher.ResolveNativeTargetFps(60) == 60, "60 FPS cap must map to 60.");
         Assert(FrameRate.Patcher.ResolveNativeTargetFps(120) == 120, "120 FPS cap must map to 120.");
 
-        // #32: Two consecutive 33ms frames with >=2 updates and >=4ms FIFO present block must trigger breaker.
+        // #32: Six consecutive ~33ms frames (30-38ms) with >=2 updates and >=4ms FIFO present block must trigger breaker;
+        // short 2-frame modded combat dips must NOT false-trigger Swappy resets.
         var breaker = new FrameRate.Patcher.ThirtyFpsSpiralBreaker();
         Assert(!breaker.ObservePresent(1, 16.6, 2.0), "Normal 60 FPS frame must not trigger.");
-        Assert(!breaker.ObservePresent(2, 33.2, 10.1), "First locked frame arms counter without triggering yet.");
-        Assert(breaker.ObservePresent(2, 33.3, 9.8), "Second consecutive 30 FPS VSync-locked frame must trigger breaker.");
+        for (int i = 0; i < 5; i++)
+        {
+            Assert(!breaker.ObservePresent(2, 33.3, 10.0), $"Frame {i + 1}/6 must arm counter without triggering yet.");
+        }
+        Assert(breaker.ObservePresent(2, 33.3, 9.8), "Sixth consecutive 30 FPS VSync-locked frame must trigger breaker.");
         // Cooldown prevents spamming resets on truly slow hardware.
         Assert(!breaker.ObservePresent(2, 33.3, 10.0), "Cooldown must suppress immediate re-trigger.");
+
+        // Modded boss 2-frame spike (28-42ms) outside tight 30 FPS lock must not trigger.
+        breaker.Reset();
+        Assert(!breaker.ObservePresent(2, 29.0, 6.0), "29ms combat frame must not arm 30 FPS lock breaker.");
+        Assert(!breaker.ObservePresent(2, 41.0, 6.0), "41ms combat frame must not arm 30 FPS lock breaker.");
+
+        // TextureAhead budget must step down to 8 MiB under power-saving / aggressive GC.
+        Assert(TextureAheadPatch.ResolveBudgetBytes("power-saving", "0") == 8L * 1024L * 1024L, "power-saving must cap TextureAhead at 8 MiB.");
+        Assert(TextureAheadPatch.ResolveBudgetBytes("balanced", "7") == 8L * 1024L * 1024L, "aggressive GC (conserve=7) must cap TextureAhead at 8 MiB.");
+        Assert(TextureAheadPatch.ResolveBudgetBytes("high", "0") == 24L * 1024L * 1024L, "high profile must keep 24 MiB TextureAhead budget.");
 
         // Truly CPU/GPU bound frame (presentMs < 4.0) must not false-trigger.
         breaker.Reset();
@@ -695,6 +710,30 @@ internal static class Program
         Assert(flagship.BigLittleParallelTuning && flagship.OffscreenDustCulling && flagship.OffscreenGoreCulling &&
                flagship.ThermalAutoStepDown && flagship.EffectiveThermalStepDownMode == PerfConfig.ThermalModeLight,
             "Flagship preset must enable offscreen dust/gore culling, light thermal step-down, and BigLittleParallelTuning.");
+    }
+
+    private static void TestReentrantTextureDisposeGuard()
+    {
+        var first = new object();
+        var second = new object();
+        Assert(LazyTexturesPatch.TryEnterTextureDispose(first),
+            "Initial Texture.Dispose entry must be allowed.");
+        try
+        {
+            Assert(!LazyTexturesPatch.TryEnterTextureDispose(first),
+                "Re-entrant Texture.Dispose on the same texture must be blocked.");
+            Assert(LazyTexturesPatch.TryEnterTextureDispose(second),
+                "Nested Texture.Dispose on a different texture must remain allowed.");
+            LazyTexturesPatch.ExitTextureDispose(second);
+        }
+        finally
+        {
+            LazyTexturesPatch.ExitTextureDispose(first);
+        }
+
+        Assert(LazyTexturesPatch.TryEnterTextureDispose(first),
+            "Texture.Dispose entry must reset after outer disposal exits.");
+        LazyTexturesPatch.ExitTextureDispose(first);
     }
 
     private static void Assert(bool condition, string message)

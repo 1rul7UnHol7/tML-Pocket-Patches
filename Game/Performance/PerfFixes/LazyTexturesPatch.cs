@@ -76,6 +76,8 @@ internal static class LazyTexturesPatch
     private static readonly ConditionalWeakTable<Texture, Texture2D> ResolvedStandIns = new();
     private static readonly Dictionary<AssetRepository, Mod> RepositoryOwner = new(ReferenceEqualityComparer.Instance);
     private static readonly object Gate = new();
+    [ThreadStatic]
+    private static HashSet<object>? _disposingTextures;
     private static int _unresolvedStandInCount;
 
     private static readonly FieldInfo? HandleField = typeof(Texture).GetField("texture", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -424,18 +426,48 @@ internal static class LazyTexturesPatch
             new DetourConfig("app.com.tmlpocket.perf.lazytex.dispose", priority: 925)));
     }
 
+    internal static bool TryEnterTextureDispose(object target)
+    {
+        HashSet<object> active = _disposingTextures ??= new HashSet<object>(ReferenceEqualityComparer.Instance);
+        return active.Add(target);
+    }
+
+    internal static void ExitTextureDispose(object target)
+    {
+        _disposingTextures?.Remove(target);
+    }
+
     private static void OnTextureDispose(TextureDisposeBoolOrig orig, Texture self, bool disposing)
     {
+        if (self is null)
+        {
+            orig(self!, disposing);
+            return;
+        }
+
         // Only our deferred stand-ins share _sentinelHandle; never let Dispose free it.
-        if (self is not null &&
-            _sentinelHandle != IntPtr.Zero &&
+        if (_sentinelHandle != IntPtr.Zero &&
             !ReferenceEquals(self, _sentinelTexture) &&
             TextureHandleRef(self) == _sentinelHandle)
         {
             return;
         }
 
-        orig(self!, disposing);
+        // Guard re-entrant Texture.Dispose(bool) from Disposing handlers (e.g. NoxusBoss)
+        // that would otherwise double-free the native handle in FNA3D_AddDisposeTexture.
+        if (!TryEnterTextureDispose(self))
+        {
+            return;
+        }
+
+        try
+        {
+            orig(self, disposing);
+        }
+        finally
+        {
+            ExitTextureDispose(self);
+        }
     }
 
     private static bool ShouldJitMethod(PreJITFilter? filter, MethodBase method)
