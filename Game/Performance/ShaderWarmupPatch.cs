@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -89,6 +90,112 @@ internal static class ShaderWarmupPatch
     private static bool _collected;
     private static string? _pendingStampPath;
     private static string? _pendingStampValue;
+    private const int MojoSymTypeVertexShader = 16;
+    private const int MojoUsagePosition = 0;
+    private const int MojoUsageTexCoord = 5;
+    private const int MojoUsageColor = 10;
+
+    internal enum VertexInputCompat
+    {
+        StandardWithTexCoord,
+        PositionColorOnly,
+        Incompatible,
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeMojoEffectShaderContext
+    {
+        public IntPtr compileShader;
+        public IntPtr shaderAddRef;
+        public IntPtr deleteShader;
+        public IntPtr getParseData;
+        public IntPtr bindShaders;
+        public IntPtr getBoundShaders;
+        public IntPtr mapUniformBufferMemory;
+        public IntPtr unmapUniformBufferMemory;
+        public IntPtr getError;
+        public IntPtr shaderContext;
+        public IntPtr m;
+        public IntPtr f;
+        public IntPtr malloc_data;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeMojoEffect
+    {
+        public int error_count;
+        public IntPtr errors;
+        public int param_count;
+        public IntPtr @params;
+        public int technique_count;
+        public IntPtr techniques;
+        public int object_count;
+        public IntPtr objects;
+        public IntPtr current_technique;
+        public int current_pass;
+        public int restore_shader_state;
+        public IntPtr state_changes;
+        public IntPtr current_vert_raw;
+        public IntPtr current_pixl_raw;
+        public IntPtr current_vert;
+        public IntPtr current_pixl;
+        public IntPtr prev_vertex_shader;
+        public IntPtr prev_pixel_shader;
+        public NativeMojoEffectShaderContext ctx;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeMojoEffectShader
+    {
+        public int type;
+        public uint technique;
+        public uint pass;
+        public uint is_preshader;
+        public uint preshader_param_count;
+        public IntPtr preshader_params;
+        public uint param_count;
+        public IntPtr @params;
+        public uint sampler_count;
+        public IntPtr samplers;
+        public IntPtr shader;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeMojoParseData
+    {
+        public int error_count;
+        public IntPtr errors;
+        public IntPtr profile;
+        public IntPtr output;
+        public int output_len;
+        public int instruction_count;
+        public uint shader_type;
+        public int major_ver;
+        public int minor_ver;
+        public IntPtr mainfn;
+        public int uniform_count;
+        public IntPtr uniforms;
+        public int constant_count;
+        public IntPtr constants;
+        public int sampler_count;
+        public IntPtr samplers;
+        public int attribute_count;
+        public IntPtr attributes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeMojoAttribute
+    {
+        public int usage;
+        public int index;
+        public IntPtr name;
+    }
+
+    private static readonly FieldInfo? EffectDataField =
+        typeof(Effect).GetField("effectData", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? SpriteEffectPassField =
+        typeof(SpriteBatch).GetField("spriteEffectPass", BindingFlags.Instance | BindingFlags.NonPublic);
+
     private static RenderTarget2D? _target;
     private static Texture2D? _pixel;
     private static int _totalQueued;
@@ -424,6 +531,9 @@ internal static class ShaderWarmupPatch
                 _pixel = new Texture2D(device, 1, 1, false, SurfaceFormat.Color);
                 _pixel.SetData(new[] { Color.White });
             }
+            EffectPass? spriteEffectPass = Main.spriteBatch is SpriteBatch sb
+                ? SpriteEffectPassField?.GetValue(sb) as EffectPass
+                : null;
 
             prevTargets = device.GetRenderTargets();
             device.SetRenderTarget(_target);
@@ -479,6 +589,22 @@ internal static class ShaderWarmupPatch
                     continue;
                 }
 
+                // On Vulkan (SDL_GPU), drawing a shader whose vertex inputs do not match our
+                // warmup vertex declaration fails vkCreateGraphicsPipelines and calls FNA3D_LogError,
+                // which aborts CoreCLR across the reverse-P/Invoke boundary (uncatchable SIGABRT).
+                VertexInputCompat inputCompat = isVulkan
+                    ? InspectEffectVertexInputs(effect)
+                    : VertexInputCompat.StandardWithTexCoord;
+                if (inputCompat == VertexInputCompat.Incompatible)
+                {
+                    int skipped = Math.Max(1, effect.CurrentTechnique?.Passes.Count ?? 1);
+                    _skippedPasses += skipped;
+                    Console.WriteLine($"[MobilePerfShaderWarmup] Skipped custom-vertex shader on Vulkan: {item.ModName}/{item.ShaderName}");
+                    ClearInProgressItem();
+                    _completedQueued++;
+                    continue;
+                }
+
                 bool budgetExceeded = false;
                 EffectTechniqueCollection? techniques = effect.Techniques;
                 if (techniques is not null && techniques.Count > 0)
@@ -488,8 +614,10 @@ internal static class ShaderWarmupPatch
                         bool techFinished = WarmTechnique(
                             device,
                             techniques[_inProgressTechIndex],
+                            spriteEffectPass,
                             item.Flags,
                             isVulkan,
+                            inputCompat,
                             sw,
                             frameBudgetMs,
                             ref _inProgressPassIndex,
@@ -509,8 +637,10 @@ internal static class ShaderWarmupPatch
                     bool techFinished = WarmTechnique(
                         device,
                         currentTech,
+                        spriteEffectPass,
                         item.Flags,
                         isVulkan,
+                        inputCompat,
                         sw,
                         frameBudgetMs,
                         ref _inProgressPassIndex,
@@ -568,6 +698,11 @@ internal static class ShaderWarmupPatch
                 device.BlendState = prevBlend;
                 device.DepthStencilState = prevDepth;
                 device.RasterizerState = prevRaster;
+                if (Main.spriteBatch is SpriteBatch restoreSb &&
+                    SpriteEffectPassField?.GetValue(restoreSb) is EffectPass restoreSpritePass)
+                {
+                    restoreSpritePass.Apply();
+                }
                 Main.pixelShader?.CurrentTechnique?.Passes[0]?.Apply();
             }
             catch
@@ -625,11 +760,105 @@ internal static class ShaderWarmupPatch
         _inProgressEffectWarmed = false;
     }
 
+    private static VertexInputCompat InspectEffectVertexInputs(Effect effect)
+    {
+        try
+        {
+            IntPtr effectData = EffectDataField?.GetValue(effect) is IntPtr ptr ? ptr : IntPtr.Zero;
+            return InspectMojoEffectPointer(effectData);
+        }
+        catch
+        {
+            return VertexInputCompat.Incompatible;
+        }
+    }
+
+    internal static unsafe VertexInputCompat InspectMojoEffectPointer(IntPtr effectData)
+    {
+        if (effectData == IntPtr.Zero)
+        {
+            return VertexInputCompat.Incompatible;
+        }
+
+        NativeMojoEffect* fx = (NativeMojoEffect*)effectData;
+        if (fx->object_count <= 0 || fx->objects == IntPtr.Zero)
+        {
+            return VertexInputCompat.StandardWithTexCoord;
+        }
+
+        int count = fx->object_count;
+        if (count > 4096)
+        {
+            return VertexInputCompat.Incompatible;
+        }
+
+        NativeMojoEffectShader* objs = (NativeMojoEffectShader*)fx->objects;
+        bool hasCustomVs = false;
+        bool needsTexCoord0 = false;
+
+        for (int i = 0; i < count; i++)
+        {
+            if (objs[i].type != MojoSymTypeVertexShader ||
+                objs[i].is_preshader != 0 ||
+                objs[i].shader == IntPtr.Zero)
+            {
+                continue;
+            }
+
+            hasCustomVs = true;
+            if (fx->ctx.getParseData == IntPtr.Zero)
+            {
+                return VertexInputCompat.Incompatible;
+            }
+
+            var getParseData = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr>)fx->ctx.getParseData;
+            NativeMojoParseData* pd = (NativeMojoParseData*)getParseData(objs[i].shader);
+            if (pd == null || pd->attribute_count < 0 || pd->attribute_count > 32)
+            {
+                return VertexInputCompat.Incompatible;
+            }
+
+            if (pd->attribute_count > 0 && pd->attributes == IntPtr.Zero)
+            {
+                return VertexInputCompat.Incompatible;
+            }
+
+            NativeMojoAttribute* attrs = (NativeMojoAttribute*)pd->attributes;
+            for (int a = 0; a < pd->attribute_count; a++)
+            {
+                int usage = attrs[a].usage;
+                int index = attrs[a].index;
+                if (usage == MojoUsagePosition && index == 0)
+                {
+                    continue;
+                }
+                if (usage == MojoUsageColor && index == 0)
+                {
+                    continue;
+                }
+                if (usage == MojoUsageTexCoord && index == 0)
+                {
+                    needsTexCoord0 = true;
+                    continue;
+                }
+
+                // Custom attribute (e.g. NORMAL0..5, COLOR1, TEXCOORD1+, instancing streams).
+                return VertexInputCompat.Incompatible;
+            }
+        }
+
+        return hasCustomVs && !needsTexCoord0
+            ? VertexInputCompat.PositionColorOnly
+            : VertexInputCompat.StandardWithTexCoord;
+    }
+
     private static bool WarmTechnique(
         GraphicsDevice device,
         EffectTechnique? technique,
+        EffectPass? spriteEffectPass,
         WarmupFlags flags,
         bool isVulkan,
+        VertexInputCompat inputCompat,
         Stopwatch sw,
         int frameBudgetMs,
         ref int passIndex,
@@ -661,6 +890,9 @@ internal static class ShaderWarmupPatch
             try
             {
                 device.BlendState = BlendState.AlphaBlend;
+                // Rebind SpriteBatch's own SpriteEffect VS before each pass so pixel-only shaders
+                // warm up against the exact VS hash used by SpriteBatch in gameplay (never a stale custom VS).
+                spriteEffectPass?.Apply();
                 pass.Apply();
                 device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
 
@@ -699,7 +931,10 @@ internal static class ShaderWarmupPatch
                             device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupTriangle, 0, 1);
                         }
 
-                        if (sw.ElapsedMilliseconds < frameBudgetMs)
+                        // Only warm VertexPositionColor (no TEXCOORD0) when the shader does not
+                        // require TEXCOORD0; otherwise Vulkan pipeline creation aborts CoreCLR.
+                        if (inputCompat == VertexInputCompat.PositionColorOnly &&
+                            sw.ElapsedMilliseconds < frameBudgetMs)
                         {
                             try
                             {

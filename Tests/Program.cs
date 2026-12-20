@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Xna.Framework;
@@ -499,6 +501,7 @@ internal static class Program
 
         // #54: Vulkan warm-cache threshold matches SDL3 256 KiB ceiling and scales down for small packs.
         Assert(ShaderWarmupPatch.ComputeMinWarmVulkanCacheBytes(0) == 16L * 1024L, "Vanilla floor must be 16 KiB.");
+        TestShaderWarmupVertexInputInspection();
         Assert(ShaderWarmupPatch.ComputeMinWarmVulkanCacheBytes(5) == 64L * 1024L, "Small pack floor must be 64 KiB.");
         Assert(ShaderWarmupPatch.ComputeMinWarmVulkanCacheBytes(40) == 256L * 1024L, "Large pack ceiling must match SDL3 256 KiB.");
 
@@ -523,6 +526,62 @@ internal static class Program
         {
             try { File.Delete(tmpPath); } catch { }
         }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static IntPtr IdentityParseData(IntPtr shader) => shader;
+
+    private static unsafe void TestShaderWarmupVertexInputInspection()
+    {
+        Assert(ShaderWarmupPatch.InspectMojoEffectPointer(IntPtr.Zero) == ShaderWarmupPatch.VertexInputCompat.Incompatible,
+            "Null effectData must be treated as incompatible on Vulkan.");
+
+        static ShaderWarmupPatch.VertexInputCompat InspectWithAttrs(int symType, (int Usage, int Index)[] attrs)
+        {
+            ShaderWarmupPatch.NativeMojoAttribute* nativeAttrs = stackalloc ShaderWarmupPatch.NativeMojoAttribute[Math.Max(1, attrs.Length)];
+            for (int i = 0; i < attrs.Length; i++)
+            {
+                nativeAttrs[i] = new ShaderWarmupPatch.NativeMojoAttribute { usage = attrs[i].Usage, index = attrs[i].Index };
+            }
+
+            var pd = new ShaderWarmupPatch.NativeMojoParseData
+            {
+                attribute_count = attrs.Length,
+                attributes = attrs.Length > 0 ? (IntPtr)nativeAttrs : IntPtr.Zero,
+            };
+            var obj = new ShaderWarmupPatch.NativeMojoEffectShader
+            {
+                type = symType,
+                is_preshader = 0,
+                shader = (IntPtr)(&pd),
+            };
+            var fx = new ShaderWarmupPatch.NativeMojoEffect
+            {
+                object_count = 1,
+                objects = (IntPtr)(&obj),
+                ctx = new ShaderWarmupPatch.NativeMojoEffectShaderContext
+                {
+                    getParseData = (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, IntPtr>)(&IdentityParseData),
+                },
+            };
+            return ShaderWarmupPatch.InspectMojoEffectPointer((IntPtr)(&fx));
+        }
+
+        // Pixel-only shader (like ParticleLibrary/Shape or SpriteBatch shaders): safe with default VS + WarmupTriangle.
+        Assert(InspectWithAttrs(15, new[] { (5, 0), (10, 0) }) == ShaderWarmupPatch.VertexInputCompat.StandardWithTexCoord,
+            "Pixel-only effect must classify as StandardWithTexCoord.");
+        // Standard custom VS (POSITION0, COLOR0, TEXCOORD0): safe with WarmupTriangle, not WarmupColorTriangle.
+        Assert(InspectWithAttrs(16, new[] { (0, 0), (10, 0), (5, 0) }) == ShaderWarmupPatch.VertexInputCompat.StandardWithTexCoord,
+            "Standard VS with TEXCOORD0 must classify as StandardWithTexCoord.");
+        // Position+Color-only trail VS: safe with both WarmupTriangle and WarmupColorTriangle.
+        Assert(InspectWithAttrs(16, new[] { (0, 0), (10, 0) }) == ShaderWarmupPatch.VertexInputCompat.PositionColorOnly,
+            "Position+Color VS must classify as PositionColorOnly.");
+        // ParticleLibrary InstancedParticle (NORMAL0, NORMAL1, COLOR0, POSITION0, TEXCOORD0): must skip on Vulkan!
+        Assert(InspectWithAttrs(16, new[] { (3, 0), (3, 1), (10, 0), (0, 0), (5, 0) }) == ShaderWarmupPatch.VertexInputCompat.Incompatible,
+            "InstancedParticle custom NORMAL attributes must classify as Incompatible.");
+        // ParticleLibrary Particle (COLOR1, NORMAL0..2): must skip on Vulkan!
+        Assert(InspectWithAttrs(16, new[] { (0, 0), (10, 0), (10, 1), (3, 0) }) == ShaderWarmupPatch.VertexInputCompat.Incompatible,
+            "Custom COLOR1/NORMAL attributes must classify as Incompatible.");
     }
 
     private static void TestBackgroundDimensionGuard()
