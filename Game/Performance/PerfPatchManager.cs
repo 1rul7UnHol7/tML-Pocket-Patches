@@ -435,6 +435,11 @@ public static class PerfPatchManager
             RegisterModHook(hook);
         }
 
+        foreach (IDisposable hook in DrawMurderAuroraScratchPatch.Install(config))
+        {
+            RegisterModHook(hook);
+        }
+
         foreach (IDisposable hook in LightingFastColorPatch.Install(config))
         {
             RegisterModHook(hook);

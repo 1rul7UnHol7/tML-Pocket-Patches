@@ -15,6 +15,8 @@ using MobileLauncher.Patches.Performance;
 using MobileLauncher.Patches.Performance.PerfFixes;
 using MobileLauncher.Patches.Rendering;
 using MobileLauncher.Patches.Touch;
+using Mono.Cecil.Cil;
+using MonoMod.Cil;
 using ReLogic.Content;
 using Terraria;
 using Terraria.ID;
@@ -44,6 +46,7 @@ internal static class Program
         TestDeferredCombatJitPacing();
         TestShaderWarmupBudgetAndVulkanCacheThreshold();
         TestBackgroundDimensionGuard();
+        TestDrawMurderAuroraScratch();
         TestRenderTargetPerPhaseDirtyAndMpCache();
         TestMpLiquidScanAndAdjTilesCache();
         TestZoomedItemCullBounds();
@@ -475,6 +478,60 @@ internal static class Program
         // Half-size background IDs (e.g. 219) follow vanilla /2 rule.
         WorldRenderFastPathPatch.ApplyLoadedBackgroundDimensions(219, 320, 192, widths, heights);
         Assert(widths[219] == 160 && heights[219] == 96, "Slot 219 dimensions must be halved.");
+    }
+
+    private static void TestDrawMurderAuroraScratch()
+    {
+        Assert(DrawMurderAuroraScratchPatch.Install(PerfConfig.CreateDefault()).Count == 0,
+            "Aurora must respect the disabled pooling flag.");
+
+        var method = typeof(Terraria.Main).GetMethod("DrawMurderAurora",
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, new[] { typeof(Projectile) }, null)!;
+
+        void CheckCopy(Action<ILContext>? change = null)
+        {
+            using var copy = new MonoMod.Utils.DynamicMethodDefinition(method);
+            using var context = new ILContext(copy.Definition);
+            context.Invoke(il =>
+            {
+                var ops = il.Instrs;
+                var locals = il.Body.Variables;
+                if (change is not null)
+                {
+                    change(il);
+                    var before = ops.Select(i => (i.OpCode, i.Operand)).ToArray();
+                    var types = locals.Select(v => v.VariableType).ToArray();
+                    Assert(!DrawMurderAuroraScratchPatch.TryApply(il), "Unexpected Aurora IL must be rejected.");
+                    Assert(before.SequenceEqual(ops.Select(i => (i.OpCode, i.Operand))) &&
+                        types.SequenceEqual(locals.Select(v => v.VariableType)), "Rejected IL must remain untouched.");
+                    return;
+                }
+
+                Assert(ops.Count(i => i.OpCode == OpCodes.Newarr) == 5, "Expected five Aurora scratch arrays.");
+                Assert(DrawMurderAuroraScratchPatch.TryApply(il), "Supported Aurora IL should match.");
+                Assert(!locals.Any(v => v.VariableType.FullName == "System.Single[]") &&
+                    !ops.Any(i => i.OpCode.Code is Code.Newarr or Code.Ldelem_R4 or Code.Stelem_R4 or Code.Ldelema),
+                    "Scratch arrays and their accesses should be gone.");
+                Assert(!ops.Any(i => i.MatchCall(typeof(Math), nameof(Math.Pow))) &&
+                    ops.Count(i => i.MatchCall(typeof(Math), nameof(Math.Sin))) == 2 &&
+                    ops.Count(i => i.MatchCall(typeof(Terraria.Main), "EntitySpriteDraw")) == 1,
+                    "Only the unused fade calculation should be removed.");
+            });
+        }
+
+        CheckCopy();
+        CheckCopy(il => il.Instrs.Last(i => i.OpCode == OpCodes.Newarr).Previous.Operand = (sbyte)14);
+        CheckCopy(il => il.Instrs.First(i => i.OpCode == OpCodes.Ldelem_R4).Previous.Operand = il.Body.Variables[9]);
+        CheckCopy(il => il.Instrs.Single(i => i.MatchLdcR8(2)).Operand = 3d);
+        CheckCopy(il => il.Instrs.Last(i => i.MatchLdcI4(15)).Operand = (sbyte)14);
+        CheckCopy(il =>
+        {
+            // An extra use could make the previously unused fade observable.
+            var fade = il.Instrs.Where(i => i.OpCode == OpCodes.Newarr).ElementAt(3).Next.Operand;
+            var cursor = new ILCursor(il) { Index = il.Instrs.Count - 1 };
+            cursor.Emit(OpCodes.Ldloc, (VariableDefinition)fade);
+            cursor.Emit(OpCodes.Pop);
+        });
     }
 
     private static void TestRenderTargetPerPhaseDirtyAndMpCache()
