@@ -23,6 +23,7 @@ using MonoMod.RuntimeDetour;
 using ReLogic.Content;
 using Terraria;
 using Terraria.ID;
+using Terraria.GameContent.Liquid;
 using Terraria.ModLoader;
 
 namespace MobileLauncher.Patches.Tests;
@@ -64,6 +65,11 @@ internal static class Program
         TestZoomOutRenderTargetAndDrawGuards();
         TestDoDrawBackBufferRestoreBeforeClear();
         TestCalamityParticleSnapshotConcurrentClear();
+        TestParticleAndDrawGuards();
+        TestPatchCallSites();
+        TestVisualStateAndReplay();
+        TestModEffectLifetimes();
+        TestSurfaceRecovery();
         Console.WriteLine($"[Patches.Tests] ALL {_passed} CHECKS PASSED.");
         return 0;
     }
@@ -123,6 +129,11 @@ internal static class Program
         Assert(!requestTokens.Contains(fxLoadToken), "LoadEffectProbe (Effect, not Texture2D) must be filtered out by MightBeTexture2DMethodSpec.");
         Assert(!requestTokens.Contains(plainToken), "PlainLoadProbe must not match RequestMethodTokens.");
         Assert(pixelTokens.Contains(pixelSwitchToken), "PixelAccessAfterSwitchProbe should be detected across InlineSwitch + 2-byte opcodes.");
+        Assert(pixelTokens.Contains(typeof(ScannerFixture).GetMethod(nameof(ScannerFixture.GenericRead))!.MetadataToken) &&
+            pixelTokens.Contains(typeof(GenericPixels<>).GetMethod("Write")!.MetadataToken),
+            "Scan pixel MethodSpecs in both generic methods and generic declaring types.");
+        Assert(pixelTokens.Contains(typeof(ScannerFixture).GetMethod(nameof(ScannerFixture.ReadDelegate))!.MetadataToken) &&
+            LazyTexturesPatch.RequiresRealPixelsForTest(image), "Indirect pixel access requires real textures.");
         Assert(!pixelTokens.Contains(texLoadToken), "LoadTextureProbe must not match PixelMethodTokens.");
     }
 
@@ -939,6 +950,17 @@ internal static class Program
             Assert(matchedSites == 1, $"Expected exactly 1 GraphicsDevice.Clear(Color.Black) restore site in Main.DoDraw, got {matchedSites}.");
         }
 
+        Assert(LightingBudgetPatch.NeedsBackBufferRestore(0) && !LightingBudgetPatch.NeedsBackBufferRestore(2),
+            "Only lighting without cadence must own a second-path backbuffer hook.");
+        using var copy = new MonoMod.Utils.DynamicMethodDefinition(doDraw!);
+        using var context = new ILContext(copy.Definition);
+        context.Invoke(il =>
+        {
+            Assert(RenderTargetCachePatch.TryPatchDoDrawBackBufferRestore(il) == 1 &&
+                RenderTargetCachePatch.BackBufferRestoreStatus == "on", "Restore match should be logged separately.");
+            Assert(RenderTargetCachePatch.TryPatchDoDrawBackBufferRestore(il) == 0 &&
+                RenderTargetCachePatch.BackBufferRestoreStatus == "off", "An unmatched restore must clear the previous diagnostic.");
+        });
         RenderTargetCachePatch.EnsureBackBufferBound(null);
     }
 
@@ -966,6 +988,13 @@ internal static class Program
         Assert(CalamityPerfPatch.TrySnapshotShaderLists(shaderDict, shaderSnapshot), "Nested shader dictionary must snapshot.");
         Assert(shaderSnapshot.Count == 1, $"Expected 1 non-empty shader blend entry, got {shaderSnapshot.Count}.");
 
+        var effect = shaderSnapshot[0].Effect;
+        var invalidInner = new System.Collections.Hashtable { [effect] = new InvalidatedBucket { [BlendState.Additive] = new object() } };
+        Assert(!CalamityPerfPatch.TrySnapshotShaderLists(invalidInner, shaderSnapshot) && shaderSnapshot.Count == 0,
+            "A nested dictionary invalidation must discard the partial shader snapshot.");
+        var inner = shaderDict[effect];
+        using var started = new ManualResetEventSlim();
+
         // Race TrySnapshotBlendLists against concurrent Clear/Add both synchronized and unsynchronized.
         using var cts = new CancellationTokenSource();
         Exception? readerError = null;
@@ -976,10 +1005,15 @@ internal static class Program
             int iter = 0;
             while (!cts.IsCancellationRequested)
             {
+                started.Set();
                 if ((iter++ & 1) == 0)
                 {
                     CalamityPerfPatch.RunWithParticleSyncLock(() =>
                     {
+                        shaderDict.Clear();
+                        inner.Clear();
+                        inner[BlendState.Additive] = listA;
+                        shaderDict[effect] = inner;
                         blendDict.Clear();
                         blendDict[BlendState.Additive] = listA;
                         blendDict[BlendState.AlphaBlend] = listB;
@@ -988,6 +1022,10 @@ internal static class Program
                 else
                 {
                     // Simulate an external unsynchronized Clear() as well to exercise InvalidOperationException fallback.
+                    inner.Clear();
+                    shaderDict.Clear();
+                    inner[BlendState.AlphaBlend] = listB;
+                    shaderDict[effect] = inner;
                     blendDict.Clear();
                     blendDict[BlendState.Additive] = listA;
                 }
@@ -996,8 +1034,10 @@ internal static class Program
 
         try
         {
+            started.Wait();
             for (int i = 0; i < 4000; i++)
             {
+                CalamityPerfPatch.TrySnapshotShaderLists(shaderDict, shaderSnapshot);
                 CalamityPerfPatch.TrySnapshotBlendLists(blendDict, snapshot);
             }
         }
@@ -1011,7 +1051,197 @@ internal static class Program
             writer.Wait();
         }
 
-        Assert(readerError is null, $"TrySnapshotBlendLists must not throw under concurrent Clear(): {readerError?.Message}");
+        Assert(readerError is null, $"Blend and nested shader snapshots must survive concurrent Clear(): {readerError?.Message}");
+    }
+
+    private static void TestParticleAndDrawGuards()
+    {
+        using var copy = new MonoMod.Utils.DynamicMethodDefinition(typeof(Dust).GetMethod(nameof(Dust.NewDust))!);
+        using var context = new ILContext(copy.Definition);
+        context.Invoke(il => Assert(ParticleBudgetPatch.TryPatchDustViewport(il), "Match the vanilla NewDust rectangle check."));
+        Assert(ParticleBudgetPatch.AcceptDustViewport(false, Vector2.Zero, 1) &&
+            !ParticleBudgetPatch.AcceptDustViewport(false, Vector2.One, 1), "Dummy dust must bypass both viewport checks.");
+        Assert(ParticleBudgetPatch.AcceptDustViewport(false, Vector2.One, DustID.Count) &&
+            ParticleBudgetPatch.GetDustCullMargin(DustID.Count) == ParticleBudgetPatch.SpecialDustCullMargin,
+            "Modded dust uses the extended viewport.");
+        var dusts = new Dust[6001];
+        dusts[5999] = new Dust { active = true };
+        dusts[6000] = new Dust { active = true };
+        foreach (int cap in new[] { 600, 2000, 3500 })
+        {
+            int observed = -1, spawned = 0;
+            bool counted = false;
+            Assert(!ParticleBudgetPatch.IsDustBudgetFull(dusts, cap, ref observed, ref spawned, ref counted) &&
+                observed == 1, "Count the last real dust slot and skip the dummy.");
+            spawned = cap - 1;
+            Assert(ParticleBudgetPatch.IsDustBudgetFull(dusts, cap, ref observed, ref spawned, ref counted),
+                $"Burst must stop at {cap} active particles.");
+            counted = false;
+            Assert(!ParticleBudgetPatch.IsDustBudgetFull(dusts, cap, ref observed, ref spawned, ref counted),
+                "Reclaim inactive slots on the next tick.");
+        }
+        Assert(ParallelAndLockPatch.ComputeEffectiveProjectileDrawMargin(1f, 0) == 480 &&
+            ParallelAndLockPatch.ComputeEffectiveProjectileDrawMargin(1.5f, 480) == 720 &&
+            ParallelAndLockPatch.ComputeEffectiveProjectileDrawMargin(1f, 900) == 900, "Respect fluff, floor and scale.");
+        Assert(!ParallelAndLockPatch.OverridesProjectileDraw(typeof(DummyProjectile)) &&
+            ParallelAndLockPatch.OverridesProjectileDraw(typeof(BeamProjectile)), "Only real PreDraw overrides bypass culling.");
+        Assert(!EntityReplayPatch.CanReplaySpriteCount(0) && EntityReplayPatch.CanReplaySpriteCount(2),
+            "Empty draws retry, ordinary sprite draws replay.");
+        Assert(EntityReplayPatch.HasTrail([Vector2.One]) && !EntityReplayPatch.HasTrail([Vector2.Zero]),
+            "Manually populated trails do not depend on a trailing mode.");
+        var particles = new System.Collections.ArrayList { new object(), new object() };
+        var snapshot = new System.Collections.ArrayList();
+        LuminancePerfPatch.CopyParticleBucket(particles, snapshot);
+        particles.Clear();
+        Assert(snapshot.Count == 2, "World unload cannot invalidate the copied particle entries.");
+        LuminancePerfPatch.CopyParticleBucket(particles, snapshot);
+        Assert(snapshot.Count == 0, "Reused particle buckets must discard the previous frame.");
+        Assert(ParallelAndLockPatch.ShouldDelegateLight(false, true, 1) &&
+            !ParallelAndLockPatch.ShouldDelegateLight(false, true, 0), "Liquid light depends only on liquid amount.");
+    }
+
+    private static void TestPatchCallSites()
+    {
+        // Inspect the compiled hooks without creating a GPU context on the test host.
+        static string[] Calls(Type owner, string name, Type? receiver = null)
+        {
+            var method = owner.GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+            using var body = new MonoMod.Utils.DynamicMethodDefinition(method);
+            return body.Definition.Body.Instructions.Select(i => i.Operand).OfType<Mono.Cecil.MethodReference>()
+                .Where(m => receiver is null || m.DeclaringType.FullName == receiver.FullName).Select(m => m.Name).ToArray();
+        }
+
+        var water = Calls(typeof(EngineFastPathPatch), "OnWaterShaderPreDraw", typeof(GraphicsDevice));
+        Assert(water.Count(n => n == "Clear") == 2 && water.Contains("GetRenderTargets") && water.Contains("SetRenderTargets"),
+            "A dry frame must clear both distortion targets and restore the previous bindings.");
+        var warmup = Calls(typeof(ShaderWarmupPatch), "StepWarmup");
+        Assert(warmup.Contains("get_VertexTextures") && warmup.Contains("get_VertexSamplerStates") &&
+            warmup.Contains("get_LastAppliedPass"), "Warmup must restore vertex state and the caller's pass.");
+        var raster = Calls(typeof(GpuBandwidthFastPathPatch), "TryFastSkipApplyState");
+        Assert(raster.Contains("get_ScissorRectangle") && raster.Contains("DeviceRenderTargetBindingsRef") &&
+            raster.Contains("get_Viewport"), "Raster reuse must check scissor, target identity and viewport.");
+        var pixel = Calls(typeof(LuminancePerfPatch), "DrawPixelLayerIfNonEmpty");
+        Assert(pixel.Contains("get_IsDisposed") && pixel.Contains("get_IsContentLost") && pixel.Contains("End"),
+            "Validate pixel targets and close the batch.");
+        var samplers = Calls(typeof(LazyTexturesPatch), "PreResolveSamplers");
+        Assert(samplers.Contains("get_VertexTextures") && samplers.Contains("ModifiedVertexSamplersRef") &&
+            samplers.Count(s => s == "Bind") == 2, "Resolve both vertex and pixel samplers before native binding.");
+        var publish = typeof(LazyTexturesPatch).GetMethod("TryDefer", BindingFlags.NonPublic | BindingFlags.Static,
+            null, [typeof(Mod), typeof(string)], null)!;
+        using var body = new MonoMod.Utils.DynamicMethodDefinition(publish);
+        var calls = body.Definition.Body.Instructions.Select(i => i.Operand).OfType<Mono.Cecil.MethodReference>()
+            .Select(m => m.Name).ToList();
+        Assert(calls.IndexOf("set_Item") >= 0 && calls.IndexOf("set_Item") < calls.IndexOf("SetAssetWaitFast") &&
+            calls.IndexOf("SetAssetWaitFast") < calls.IndexOf("SubmitLoadedContentFast"),
+            "Register a stand-in and its wait callback before publication.");
+        Assert(Calls(typeof(ParticleBudgetPatch), "IsGoreVisible").Contains("get_AABBRectangle"),
+            "Gore culling must use tML texture frame and scale bounds.");
+        Assert(Calls(typeof(EntityAndLightingFastPathPatch), "TryFastDrawProjectiles").Count(n => n == "DrawOneProjectile") == 1,
+            "Dyed and undyed projectiles share a single draw loop.");
+    }
+
+    private static void TestVisualStateAndReplay()
+    {
+        var a = (LiquidRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LiquidRenderer));
+        var b = (LiquidRenderer)RuntimeHelpers.GetUninitializedObject(typeof(LiquidRenderer));
+        EngineFastPathPatch.VisibilityFor(a).Normal = false;
+        EngineFastPathPatch.VisibilityFor(a).Shimmer = false;
+        Assert(!EngineFastPathPatch.VisibilityFor(a).Shimmer && EngineFastPathPatch.VisibilityFor(b).Normal &&
+            EngineFastPathPatch.VisibilityFor(b).Shimmer, "Dry skips must not leak across liquid renderers.");
+        Assert(WorldRenderFastPathPatch.BlocksLiquidBehind(false, true, SlopeType.Solid, false) &&
+            !WorldRenderFastPathPatch.BlocksLiquidBehind(false, true, SlopeType.Solid, true),
+            "Only a full water-blocking tile can hide liquid.");
+        var pass = (EffectPass)RuntimeHelpers.GetUninitializedObject(typeof(EffectPass));
+        GpuBandwidthFastPathPatch.RecordEffectPass(pass);
+        Assert(ReferenceEquals(pass, GpuBandwidthFastPathPatch.LastAppliedPass), "Track the actual FNA pass for warmup restore.");
+        GpuBandwidthFastPathPatch.OnWorldUnload();
+        Assert(GpuBandwidthFastPathPatch.LastAppliedPass is null, "Release shader references on world unload.");
+        Assert(ShaderWarmupPatch.PixelSlots == 16 && ShaderWarmupPatch.VertexSlots == 4, "Save every FNA sampler slot.");
+        Assert(EntityAndLightingFastPathPatch.OverridesWorldDraw(typeof(BeamItem)) &&
+            !EntityAndLightingFastPathPatch.OverridesWorldDraw(typeof(DummyItem)), "Only custom world draws protect loot beams.");
+        Rectangle areas = EntityAndLightingFastPathPatch.UnionLightAreas(
+            EntityAndLightingFastPathPatch.UnionLightAreas(new Rectangle(0, 0, 8, 8), new Rectangle(300, 300, 20, 20)),
+            new Rectangle(-400, -400, 60, 60));
+        Assert(areas.Contains(307, 303) && areas.Contains(-392, -359) && areas.Contains(0, 0) &&
+            EntityAndLightingFastPathPatch.ShouldRejectLight(1000, 1000, Vector3.One, areas),
+            "Active, working and live lights survive while distant lights are rejected.");
+        Assert(SimulationAndWorldFastPathPatch.CanSkipSurfaceSky(1000, 10, 0) &&
+            !SimulationAndWorldFastPathPatch.CanSkipSurfaceSky(1000, 10, 1), "An active sky must draw underground.");
+        var clip = new Rectangle(0, 0, 40, 40);
+        var scissor = new Rectangle(20, 0, 40, 40);
+        Assert(UiAndInventoryFastPathPatch.ClipChildren(clip, false, scissor) == clip &&
+            UiAndInventoryFastPathPatch.ClipChildren(clip, true, scissor).Width == 20, "Ignore a disabled stale scissor.");
+        Assert(EntityReplayPatch.DustViewMatches(Vector2.Zero, Vector2.One, Vector2.Zero, Vector2.One) &&
+            !EntityReplayPatch.DustViewMatches(Vector2.Zero, Vector2.One, Vector2.One, Vector2.One) &&
+            !EntityReplayPatch.DustViewMatches(Vector2.Zero, Vector2.One, Vector2.Zero, Vector2.One * 2),
+            "Camera pan or zoom must invalidate dust replay.");
+        var closed = new List<object>();
+        try
+        {
+            HighFpsFramePatch.CloseBegunInterpolators(["old", "broken", "begun", "unstarted"], [0, 1, 1, 1], 1, 3, item =>
+            {
+                closed.Add(item);
+                if (Equals(item, "broken")) throw new InvalidOperationException();
+            });
+        }
+        catch (InvalidOperationException) { }
+        Assert(closed.SequenceEqual(new object[] { "broken", "begun" }), "Close every begun interpolator once even when one throws.");
+    }
+
+    private static void TestModEffectLifetimes()
+    {
+        var particles = new System.Collections.ArrayList { "dead", "spawn", "tail" };
+        var nested = new System.Collections.ArrayList { "child" };
+        var steps = new List<object>();
+        LuminancePerfPatch.UpdateMetaballs("outer", particles, (owner, particle) =>
+        {
+            steps.Add(particle);
+            if (Equals(particle, "spawn"))
+            {
+                particles.Add("new");
+                LuminancePerfPatch.UpdateMetaballs("inner", nested, (m, _) => Equals(m, "inner"));
+            }
+            return Equals(owner, "outer") && Equals(particle, "dead");
+        });
+        Assert(nested.Count == 0 && steps.SequenceEqual(new object[] { "dead", "spawn", "tail" }) &&
+            particles.Cast<object>().SequenceEqual(new object[] { "spawn", "tail", "new" }),
+            "Preserve appended metaballs and owner identity across recursive updates.");
+        var leases = new System.Collections.ArrayList();
+        using var first = new MemoryStream();
+        try
+        {
+            ModPackFixesCalamity.TryRestoreLayers(leases, 2, i => i == 0 ? first : throw new InvalidOperationException());
+        }
+        catch (InvalidOperationException) { }
+        Assert(leases.Count == 0 && !first.CanWrite, "A partial target restore must roll back.");
+        Assert(ModPackFixesCalamity.TryRestoreLayers(leases, 2, _ => new object()) && leases.Count == 2,
+            "Retry a transient target failure without a mod reload.");
+        Assert(!ModPackFixesOtherMods.StarsDialogueAlreadyArchived(true, "NewDialogueCategory", 42),
+            "Unknown dialogue categories must reach the mod.");
+        const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
+        var filter = typeof(NoxusBossPerfPatch).GetField("_cachedCosmicWaterFilter", flags)!;
+        var lastRead = typeof(NoxusBossPerfPatch).GetField("_tileTargetLastReadTick", flags)!;
+        filter.SetValue(null, new object());
+        lastRead.SetValue(null, 999u);
+        NoxusBossPerfPatch.OnWorldUnload();
+        Assert(filter.GetValue(null) is null && (uint)lastRead.GetValue(null)! == 0,
+            "World unload must release the cosmic water filter and stale demand ticks.");
+    }
+
+    private static void TestSurfaceRecovery()
+    {
+        var bridge = DispatchProxy.Create<IAndroidBridge, DisplayBridge>();
+        FullscreenPresentPatch.ResetCachedSurfaceState();
+        static bool Lost(out int w, out int h) { w = h = 0; return false; }
+        static bool Present(out int w, out int h) { w = 1920; h = 1080; return true; }
+        Assert(FullscreenPresentPatch.TryResolveSurfaceSize(bridge, true, 0, Lost, out _, out _, out bool egl, out _) && !egl,
+            "A missing EGL surface can use Android bounds.");
+        Assert(FullscreenPresentPatch.TryResolveSurfaceSize(bridge, true, 17, Present, out int width, out _, out egl, out _) &&
+            egl && width == 1920, "Retry EGL after one transient surface loss.");
+        FullscreenPresentPatch.InvalidateSurface(null, EventArgs.Empty);
+        Assert(FullscreenPresentPatch.TryResolveSurfaceSize(bridge, true, 18, Lost, out width, out _, out egl, out _) &&
+            !egl && width == 1280, "A window or focus event must invalidate cached EGL bounds immediately.");
+        FullscreenPresentPatch.ResetCachedSurfaceState();
     }
 
     private static void Assert(bool condition, string message)
@@ -1025,8 +1255,20 @@ internal static class Program
     }
 }
 
+internal sealed class InvalidatedBucket : System.Collections.Hashtable
+{
+    public override System.Collections.IDictionaryEnumerator GetEnumerator() => throw new InvalidOperationException();
+}
+
+internal sealed class GenericPixels<T> where T : struct
+{
+    public void Write(Texture2D texture, T[] data) => texture.SetData(data);
+}
+
 internal static class ScannerFixture
 {
+    public static void GenericRead<T>(Texture2D texture, T[] data) where T : struct => texture.GetData(data);
+    public static Action<Color[]> ReadDelegate(Texture2D texture) => texture.GetData<Color>;
     public static Asset<Texture2D> LoadTextureProbe() =>
         ModContent.Request<Texture2D>("FakeMod/Item", AssetRequestMode.AsyncLoad);
 
@@ -1059,6 +1301,25 @@ internal static class ScannerFixture
 internal sealed class DummySystem : ModSystem { }
 internal sealed class DummyNpc : ModNPC { }
 internal sealed class DummyProjectile : ModProjectile { }
+internal sealed class BeamProjectile : ModProjectile
+{
+    public override bool PreDraw(ref Color lightColor) => false;
+}
 internal sealed class DummyItem : ModItem { }
+internal sealed class BeamItem : ModItem
+{
+    public override bool PreDrawInWorld(SpriteBatch batch, Color light, Color alpha, ref float rotation, ref float scale, int index) => false;
+}
+
+public class DisplayBridge : DispatchProxy
+{
+    protected override object? Invoke(MethodInfo? target, object?[]? args)
+    {
+        if (target?.Name != nameof(IAndroidBridge.TryGetDisplaySize)) throw new NotSupportedException();
+        args![0] = 1280;
+        args[1] = 720;
+        return true;
+    }
+}
 internal sealed class FakeParticleRenderer { }
 internal sealed class PlainColdHelper { }

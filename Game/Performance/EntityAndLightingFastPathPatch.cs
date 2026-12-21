@@ -32,8 +32,7 @@ namespace MobileLauncher.Patches.Performance;
 /// texture/lighting/mod draw callbacks.</item>
 /// <item><c>#42 LightingEngine.AddLight</c>: drops sub-visible (&lt;=0.0185f) and far-offscreen
 /// dynamic light emissions before appending to <c>_perFrameLights</c>.</item>
-/// <item><c>#64 Main.DrawProjectiles</c>: buckets dyed minions/pets/grapples by desired shader ID
-/// so interleaved dyed &amp; undyed projectiles stop thrashing <see cref="SpriteBatch"/> Begin/End.</item>
+/// <item><c>#64 Main.DrawProjectiles</c>: draws projectiles in index order.</item>
 /// </list>
 /// </summary>
 internal static class EntityAndLightingFastPathPatch
@@ -63,6 +62,7 @@ internal static class EntityAndLightingFastPathPatch
     private sealed class WaveGenBox
     {
         public long Generation;
+        public WaveGenBox? Owner;
     }
 
     private static readonly ConditionalWeakTable<Texture2D, WaveGenBox> WaveTextureGens = new();
@@ -71,8 +71,15 @@ internal static class EntityAndLightingFastPathPatch
     // ---- #32 & #64 Main delegates ----
     private static DrawItemDelegate? _drawItem;
     private static DrawProjDelegate? _drawProj;
-    private static readonly int[] ShadedProjIndices = new int[1000];
-    private static readonly int[] ShadedProjShaders = new int[1000];
+    private static readonly ConditionalWeakTable<Type, StrongBox<bool>> CustomItemDraw = new();
+
+    internal static bool OverridesWorldDraw(Type type) => CustomItemDraw.GetValue(type, static t =>
+    {
+        MethodInfo? draw = t.GetMethod(nameof(ModItem.PreDrawInWorld), [typeof(SpriteBatch), typeof(Color),
+            typeof(Color), typeof(float).MakeByRefType(), typeof(float).MakeByRefType(), typeof(int)]);
+        return new StrongBox<bool>(draw?.DeclaringType != typeof(ModItem) &&
+            draw?.GetBaseDefinition().DeclaringType == typeof(ModItem));
+    }).Value;
 
     // ---- #42 LightingEngine accessors ----
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_activeProcessedArea")]
@@ -93,7 +100,7 @@ internal static class EntityAndLightingFastPathPatch
         bool waveOk = TryInstallWaveMaskGate(created, order);
         bool itemsOk = TryInstallDrawItemsCull(created, order);
         bool lightOk = TryInstallAddLightCull(created, order);
-        bool projOk = TryInstallDrawProjectilesBucket(created, order);
+        bool projOk = TryInstallDrawProjectiles(created, order);
 
         if (created.Count > 0)
         {
@@ -104,7 +111,7 @@ internal static class EntityAndLightingFastPathPatch
                 $"waveMaskGate={(waveOk ? "on" : "off")}, " +
                 $"itemCull={(itemsOk ? "on" : "off")}, " +
                 $"addLightCull={(lightOk ? "on" : "off")}, " +
-                $"projShaderBucket={(projOk ? "on" : "off")}.");
+                $"projectileOrder={(projOk ? "on" : "off")}.");
         }
 
         return created;
@@ -347,14 +354,15 @@ internal static class EntityAndLightingFastPathPatch
 
     private static void OnSetWaveMaskData(SetWaveMaskDataOrig orig, LiquidRenderer self, ref Texture2D texture)
     {
-        long gen = WaveRendererGens.GetOrCreateValue(self).Generation;
+        WaveGenBox renderer = WaveRendererGens.GetOrCreateValue(self);
+        long gen = renderer.Generation;
         if (gen > 0 && texture is not null && !texture.IsDisposed)
         {
             Rectangle area = self.GetCachedDrawArea();
             if (texture.Width >= area.Height && texture.Height >= area.Width)
             {
                 WaveGenBox box = WaveTextureGens.GetOrCreateValue(texture);
-                if (box.Generation == gen)
+                if (box.Owner == renderer && box.Generation == gen)
                 {
                     return;
                 }
@@ -364,7 +372,9 @@ internal static class EntityAndLightingFastPathPatch
         orig(self, ref texture);
         if (texture is not null && !texture.IsDisposed)
         {
-            WaveTextureGens.GetOrCreateValue(texture).Generation = gen;
+            WaveGenBox box = WaveTextureGens.GetOrCreateValue(texture);
+            box.Owner = renderer;
+            box.Generation = gen;
         }
     }
 
@@ -493,7 +503,7 @@ internal static class EntityAndLightingFastPathPatch
             }
 
             bool customWorldDraw = item.ModItem is not null &&
-                item.ModItem.GetType().GetMethod("PreDrawInWorld", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.DeclaringType != typeof(ModItem);
+                OverridesWorldDraw(item.ModItem.GetType());
             float itemWidth = Math.Max(1f, item.width * Math.Max(1f, item.scale));
             float itemHeight = Math.Max(1f, item.height * Math.Max(1f, item.scale));
             if (!customWorldDraw && (item.position.X + itemWidth < minX ||
@@ -564,11 +574,12 @@ internal static class EntityAndLightingFastPathPatch
     {
         Rectangle active = LightingActiveAreaRef(self);
         Rectangle working = LightingWorkingAreaRef(self);
-        Rectangle live = new(
-            (int)(Main.screenPosition.X / 16f) - LightAreaPaddingTiles,
-            (int)(Main.screenPosition.Y / 16f) - LightAreaPaddingTiles,
-            Math.Max(1, Main.screenWidth / 16 + LightAreaPaddingTiles * 2),
-            Math.Max(1, Main.screenHeight / 16 + LightAreaPaddingTiles * 2));
+        Rectangle live = default;
+        if (ParticleBudgetPatch.TryGetViewport(out float left, out float top, out float width, out float height))
+        {
+            live = new Rectangle((int)MathF.Floor(left / 16f), (int)MathF.Floor(top / 16f),
+                (int)MathF.Ceiling(width / 16f) + 1, (int)MathF.Ceiling(height / 16f) + 1);
+        }
         Rectangle union = UnionLightAreas(UnionLightAreas(active, working), live);
         if (ShouldRejectLight(x, y, color, union))
         {
@@ -578,7 +589,7 @@ internal static class EntityAndLightingFastPathPatch
         orig(self, x, y, color);
     }
 
-    private static Rectangle UnionLightAreas(Rectangle a, Rectangle b)
+    internal static Rectangle UnionLightAreas(Rectangle a, Rectangle b)
     {
         if (a.Width <= 0 || a.Height <= 0) return b;
         if (b.Width <= 0 || b.Height <= 0) return a;
@@ -590,10 +601,10 @@ internal static class EntityAndLightingFastPathPatch
     }
 
     // =========================================================================
-    // #64: Main.DrawProjectiles shader bucketing for dyed minions/pets/grapples
+    // #64: Main.DrawProjectiles in vanilla index order
     // =========================================================================
 
-    private static bool TryInstallDrawProjectilesBucket(List<IDisposable> created, DetourConfig order)
+    private static bool TryInstallDrawProjectiles(List<IDisposable> created, DetourConfig order)
     {
         try
         {
@@ -620,7 +631,7 @@ internal static class EntityAndLightingFastPathPatch
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[MobilePerfEntityLight] projShaderBucket skipped: {ex.Message}");
+            Console.WriteLine($"[MobilePerfEntityLight] projectileOrder skipped: {ex.Message}");
             return false;
         }
     }

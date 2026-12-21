@@ -778,6 +778,12 @@ internal static class SimulationAndWorldFastPathPatch
         }
     }
 
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_activeSkies")]
+    private static extern ref LinkedList<CustomSky> ActiveSkies(SkyManager manager);
+
+    internal static bool CanSkipSurfaceSky(float topY, double worldSurface, int activeSkies) =>
+        activeSkies == 0 && topY > worldSurface * 16.0 + 400.0;
+
     private static bool TrySkipDrawSurfaceBG(Main self)
     {
         if (Main.gameMenu ||
@@ -796,14 +802,8 @@ internal static class SimulationAndWorldFastPathPatch
             topY = Main.Camera.ScaledPosition.Y;
         }
 
-        if (SkyManager.Instance is not null &&
-            typeof(SkyManager).GetField("_activeSkies", AnyFlags)?.GetValue(SkyManager.Instance) is System.Collections.ICollection activeSkies &&
-            activeSkies.Count > 0)
-        {
-            return false;
-        }
-
-        return (double)topY > Main.worldSurface * 16.0 + 400.0;
+        return CanSkipSurfaceSky(topY, Main.worldSurface,
+            SkyManager.Instance is { } manager ? ActiveSkies(manager).Count : 0);
     }
 
     // ---- Helpers & cleanup ------------------------------------------------------------------

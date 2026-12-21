@@ -11,6 +11,7 @@ using Terraria.GameContent;
 using Terraria.ID;
 using Terraria.ModLoader;
 using Terraria.UI;
+using MobileLauncher.Patches.Performance.PerfFixes;
 
 namespace MobileLauncher.Patches.Performance;
 
@@ -252,6 +253,9 @@ internal static class UiAndInventoryFastPathPatch
         }
     }
 
+    internal static Rectangle ClipChildren(Rectangle clip, bool scissorEnabled, Rectangle scissor) =>
+        scissorEnabled ? Rectangle.Intersect(clip, scissor) : clip;
+
     private static bool TryFastUiElementDraw(UIElement self, SpriteBatch spriteBatch)
     {
         if (_uiDrawSelf is null || _uiDrawChildren is null)
@@ -266,30 +270,25 @@ internal static class UiAndInventoryFastPathPatch
         GraphicsDevice gd = spriteBatch.GraphicsDevice;
         RasterizerState rasterizerState = gd.RasterizerState;
         Rectangle scissorRectangle = gd.ScissorRectangle;
-        SamplerState defaultSampler = SamplerState.LinearClamp;
+        bool changeBatch = useImmediateMode || self.OverrideSamplerState is not null;
+        var saved = changeBatch || overflowHidden ? EntityReplayPatch.CaptureBatchState(spriteBatch) : default;
         RasterizerState overflowRasterizer = UiOverflowRasterizerRef(null);
 
-        if (useImmediateMode || self.OverrideSamplerState is not null)
+        if (changeBatch)
         {
             spriteBatch.End();
-            spriteBatch.Begin(
-                useImmediateMode ? SpriteSortMode.Immediate : SpriteSortMode.Deferred,
-                BlendState.AlphaBlend,
-                self.OverrideSamplerState ?? defaultSampler,
-                DepthStencilState.None,
-                overflowHidden ? overflowRasterizer : rasterizerState,
-                null,
-                Main.UIScaleMatrix);
-            _uiDrawSelf(self, spriteBatch);
-            spriteBatch.End();
-            spriteBatch.Begin(
-                SpriteSortMode.Deferred,
-                BlendState.AlphaBlend,
-                defaultSampler,
-                DepthStencilState.None,
-                rasterizerState,
-                null,
-                Main.UIScaleMatrix);
+            spriteBatch.Begin(useImmediateMode ? SpriteSortMode.Immediate : saved.Sort,
+                saved.Blend, self.OverrideSamplerState ?? saved.Sampler, saved.Depth,
+                overflowHidden ? overflowRasterizer : saved.Raster, saved.Effect, saved.Matrix);
+            try
+            {
+                _uiDrawSelf(self, spriteBatch);
+            }
+            finally
+            {
+                spriteBatch.End();
+                spriteBatch.Begin(saved.Sort, saved.Blend, saved.Sampler, saved.Depth, saved.Raster, saved.Effect, saved.Matrix);
+            }
         }
         else
         {
@@ -311,11 +310,8 @@ internal static class UiAndInventoryFastPathPatch
             return true;
         }
 
-        Rectangle clipped = self.GetClippingRectangle(spriteBatch);
-        if (rasterizerState.ScissorTestEnable)
-        {
-            clipped = Rectangle.Intersect(clipped, scissorRectangle);
-        }
+        Rectangle clipped = ClipChildren(self.GetClippingRectangle(spriteBatch),
+            saved.Raster?.ScissorTestEnable == true, scissorRectangle);
         if (clipped.Width <= 0 || clipped.Height <= 0)
         {
             // Element is completely outside the active scissor rect — skip both End/Begin flushes and child draws.
@@ -325,28 +321,18 @@ internal static class UiAndInventoryFastPathPatch
         spriteBatch.End();
         gd.ScissorRectangle = clipped;
         gd.RasterizerState = overflowRasterizer;
-        spriteBatch.Begin(
-            SpriteSortMode.Deferred,
-            BlendState.AlphaBlend,
-            defaultSampler,
-            DepthStencilState.None,
-            overflowRasterizer,
-            null,
-            Main.UIScaleMatrix);
-
-        _uiDrawChildren(self, spriteBatch);
-
-        spriteBatch.End();
-        gd.ScissorRectangle = scissorRectangle;
-        gd.RasterizerState = rasterizerState;
-        spriteBatch.Begin(
-            SpriteSortMode.Deferred,
-            BlendState.AlphaBlend,
-            defaultSampler,
-            DepthStencilState.None,
-            rasterizerState,
-            null,
-            Main.UIScaleMatrix);
+        spriteBatch.Begin(saved.Sort, saved.Blend, saved.Sampler, saved.Depth, overflowRasterizer, saved.Effect, saved.Matrix);
+        try
+        {
+            _uiDrawChildren(self, spriteBatch);
+        }
+        finally
+        {
+            spriteBatch.End();
+            gd.ScissorRectangle = scissorRectangle;
+            gd.RasterizerState = rasterizerState;
+            spriteBatch.Begin(saved.Sort, saved.Blend, saved.Sampler, saved.Depth, saved.Raster, saved.Effect, saved.Matrix);
+        }
         return true;
     }
 

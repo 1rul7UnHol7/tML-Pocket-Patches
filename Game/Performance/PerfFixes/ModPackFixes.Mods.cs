@@ -893,7 +893,7 @@ internal static class ModPackFixesOtherMods
         return true;
     }
 
-    private static bool StarsDialogueAlreadyArchived(bool writeToArchive, string? category, int dialogue)
+    internal static bool StarsDialogueAlreadyArchived(bool writeToArchive, string? category, int dialogue)
     {
         if (!writeToArchive || _starsArchiveTemplate is null || _starsDialogueId is null) return false;
         Func<object, IList>? getter = category switch

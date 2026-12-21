@@ -98,6 +98,13 @@ internal static class GpuBandwidthFastPathPatch
     private static extern ref RenderTargetBinding[] DeviceRenderTargetBindingsRef(GraphicsDevice dev);
 
     private static GraphicsDevice? _lastRasterDevice;
+    internal static EffectPass? LastAppliedPass { get; private set; }
+
+    internal static void RecordEffectPass(EffectPass pass)
+    {
+        LastAppliedPass = pass;
+        _lastRasterDevice = null;
+    }
     private static RasterizerState? _lastRasterState;
     private static CullMode _lastCullMode;
     private static FillMode _lastFillMode;
@@ -515,10 +522,26 @@ internal static class GpuBandwidthFastPathPatch
                 gdType.GetField("nextDepthStencil", AnyFlags) is not null &&
                 gdType.GetField("modifiedSamplers", AnyFlags) is not null &&
                 gdType.GetField("modifiedVertexSamplers", AnyFlags) is not null &&
-                gdType.GetField("renderTargetCount", AnyFlags) is not null;
+                gdType.GetField("renderTargetCount", AnyFlags) is not null &&
+                gdType.GetField("renderTargetBindings", AnyFlags)?.FieldType == typeof(RenderTargetBinding[]);
 
             if (applyState is not null && fieldsOk)
             {
+                // FNA consumes native effect state changes inside EffectPass.Apply.
+                // Never carry the previous rasterizer shortcut across that boundary.
+                MethodInfo applyPass = typeof(EffectPass).GetMethod(nameof(EffectPass.Apply), Type.EmptyTypes)!;
+                created.Add(new ILHook(applyPass, il =>
+                {
+                    var c = new ILCursor(il);
+                    while (c.TryGotoNext(MoveType.Before, i => i.MatchRet()))
+                    {
+                        c.MoveAfterLabels();
+                        c.Emit(CecilOpCodes.Ldarg_0);
+                        c.Emit(CecilOpCodes.Call, il.Import(typeof(GpuBandwidthFastPathPatch).GetMethod(nameof(RecordEffectPass), AnyFlags)!));
+                        c.Index++;
+                    }
+                }, order));
+
                 // Patch GraphicsDevice.ApplyState itself so ALL 9 draw paths (including generic
                 // DrawUserPrimitives<T> / DrawUserIndexedPrimitives<T>) stay synchronized and accelerated.
                 GuardedHookResult applyRes = IlConflictGuard.TryInstallILHook(
@@ -978,6 +1001,7 @@ internal static class GpuBandwidthFastPathPatch
 
     internal static void OnWorldUnload()
     {
+        LastAppliedPass = null;
         _hasPendingMapBounds = false;
         _mapThrottleCounter = 0;
         _lastRasterDevice = null;
@@ -986,6 +1010,7 @@ internal static class GpuBandwidthFastPathPatch
 
     private static void ResetState()
     {
+        LastAppliedPass = null;
         _checkLuminanceScreenModifiers = false;
         _checkInfernumEndCapture = false;
         _checkNoxusBossEndCapture = false;

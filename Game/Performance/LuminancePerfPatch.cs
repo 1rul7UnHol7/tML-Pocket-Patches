@@ -100,7 +100,7 @@ internal static class LuminancePerfPatch
 
     internal static bool IsPixelationHookActive => _pixelationHookActive;
     private static IDictionary? _pixelCustomActions;
-    private static Queue<Action>?[] _pixelActionQueues = new Queue<Action>?[4];
+    private static readonly object?[] PixelLayerKeys = new object?[4];
 
     // ---- RenderTargetManager / ManagedRenderTarget state ----
     private delegate RenderTarget2D GetTargetHook(Func<object, RenderTarget2D> orig, object self);
@@ -169,6 +169,13 @@ internal static class LuminancePerfPatch
     private static IDictionary? _manualRenderers;
     private static readonly object ParticleSyncLock = new();
     private static readonly List<(object Key, IList List)> ParticleDrawSnapshot = new(8);
+    private static readonly List<ArrayList> ParticleBuffers = new(8);
+
+    internal static void CopyParticleBucket(IList source, ArrayList buffer)
+    {
+        buffer.Clear();
+        for (int i = 0; i < source.Count; i++) buffer.Add(source[i]);
+    }
     private static readonly List<object> ManualRendererSnapshot = new(8);
     private static Func<object, bool>? _stepAndCheckParticleDead;
     private static Func<object, bool>? _isParticleDead;
@@ -282,7 +289,7 @@ internal static class LuminancePerfPatch
     private static Func<object, IList?>? _getMetaballParticles;
     private static Func<object, Vector2>? _getMetaballInstCenter;
     private static Func<object, float>? _getMetaballInstSize;
-    private static Func<object, bool>? _stepAndCheckMetaballDead;
+    private static Func<object, object, bool>? _stepAndCheckMetaballDead;
     private static Action<object>? _metaballUpdate;
     private static Func<object, SpriteBatch, bool>? _metaballCustomBegin;
     private static Action<object>? _metaballDrawInstances;
@@ -556,7 +563,7 @@ internal static class LuminancePerfPatch
                     customDict[enumKey] = new Queue<Action>();
                 }
 
-                _pixelActionQueues[i] = customDict[enumKey] as Queue<Action>;
+                PixelLayerKeys[i] = enumKey;
             }
 
             _pixelRendererInterface = ifaceType;
@@ -645,52 +652,56 @@ internal static class LuminancePerfPatch
             }
         }
 
+        GraphicsDevice gd = Main.instance.GraphicsDevice;
+        RenderTargetBinding[]? saved = DeviceRenderTargetCountRef(gd) > 0 ? gd.GetRenderTargets() : null;
         bool swappedAny = false;
         _setPixelCurrentlyRendering!(true);
         try
         {
-            swappedAny |= DrawPixelLayerIfNonEmpty(0, _getPixelTargetBeforeNpcs!(), PixelLayerLists[0], _pixelActionQueues[0], renderPrim, getRt);
-            swappedAny |= DrawPixelLayerIfNonEmpty(1, _getPixelTargetAfterNpcs!(), PixelLayerLists[1], _pixelActionQueues[1], renderPrim, getRt);
-            swappedAny |= DrawPixelLayerIfNonEmpty(2, _getPixelTargetBeforeProjs!(), PixelLayerLists[2], _pixelActionQueues[2], renderPrim, getRt);
-            swappedAny |= DrawPixelLayerIfNonEmpty(3, _getPixelTargetAfterProjs!(), PixelLayerLists[3], _pixelActionQueues[3], renderPrim, getRt);
+            DrawPixelLayerIfNonEmpty(0, _getPixelTargetBeforeNpcs!(), PixelLayerLists[0], _pixelCustomActions?[PixelLayerKeys[0]!] as Queue<Action>, renderPrim, getRt, ref swappedAny);
+            DrawPixelLayerIfNonEmpty(1, _getPixelTargetAfterNpcs!(), PixelLayerLists[1], _pixelCustomActions?[PixelLayerKeys[1]!] as Queue<Action>, renderPrim, getRt, ref swappedAny);
+            DrawPixelLayerIfNonEmpty(2, _getPixelTargetBeforeProjs!(), PixelLayerLists[2], _pixelCustomActions?[PixelLayerKeys[2]!] as Queue<Action>, renderPrim, getRt, ref swappedAny);
+            DrawPixelLayerIfNonEmpty(3, _getPixelTargetAfterProjs!(), PixelLayerLists[3], _pixelCustomActions?[PixelLayerKeys[3]!] as Queue<Action>, renderPrim, getRt, ref swappedAny);
         }
         finally
         {
+            _setPixelCurrentlyRendering(false);
             if (swappedAny)
             {
-                Main.instance.GraphicsDevice.SetRenderTarget(null);
+                if (saved is null) gd.SetRenderTarget(null);
+                else gd.SetRenderTargets(saved);
             }
-
-            _setPixelCurrentlyRendering(false);
         }
 
         checkOrig();
     }
 
-    private static bool DrawPixelLayerIfNonEmpty(
+    private static void DrawPixelLayerIfNonEmpty(
         int layerIdx,
         object? managedRt,
         List<object> renderers,
         Queue<Action>? manualQueue,
         Action<object, SpriteBatch> renderPrim,
-        Func<object, RenderTarget2D> getRt)
+        Func<object, RenderTarget2D> getRt,
+        ref bool swappedAny)
     {
+        PixelLayerHasContent[layerIdx] = false;
         int rCount = renderers.Count;
         int qCount = manualQueue?.Count ?? 0;
         if (rCount == 0 && qCount == 0)
         {
-            PixelLayerHasContent[layerIdx] = false;
-            return false;
+            return;
         }
 
         if (managedRt is null)
         {
-            PixelLayerHasContent[layerIdx] = false;
-            return false;
+            return;
         }
 
-        RenderTarget2D rt = getRt(managedRt);
+        RenderTarget2D? rt = getRt(managedRt);
+        if (rt is null || rt.IsDisposed || rt.IsContentLost) return;
         GraphicsDevice gd = Main.graphics.GraphicsDevice;
+        swappedAny = true;
         gd.SetRenderTarget(rt);
         gd.Clear(Color.Transparent);
 
@@ -703,27 +714,23 @@ internal static class LuminancePerfPatch
             Main.Rasterizer,
             null);
 
-        for (int i = 0; i < rCount; i++)
+        try
         {
-            renderPrim(renderers[i], sb);
+            for (int i = 0; i < rCount; i++)
+                renderPrim(renderers[i], sb);
+            if (manualQueue is not null)
+                while (manualQueue.TryDequeue(out Action? act)) act();
         }
-
-        if (manualQueue is not null)
+        finally
         {
-            while (manualQueue.TryDequeue(out Action? act))
-            {
-                act();
-            }
+            sb.End();
         }
-
-        sb.End();
         PixelLayerHasContent[layerIdx] = true;
-        return true;
     }
 
     private static void OnPixelDrawTargetScaled(Action<object> orig, object target)
     {
-        if (target is null)
+        if (target is null || _getManagedRtTarget?.Invoke(target) is not { IsDisposed: false, IsContentLost: false })
         {
             return;
         }
@@ -1099,10 +1106,7 @@ internal static class LuminancePerfPatch
         // Replace [vbSetIdx .. drawIdx] with call to UploadAndDraw* (keeping original first instruction as jump target!).
         var cursor = new ILCursor(il);
         cursor.Index = vbSetIdx;
-        if (insertRasterBeforeApply)
-        {
-            cursor.Emit(CecilOpCodes.Call, il.Import(applyRaster));
-        }
+        cursor.Emit(CecilOpCodes.Call, il.Import(applyRaster));
 
         if (useQuadIndices)
         {
@@ -1195,7 +1199,7 @@ internal static class LuminancePerfPatch
         DynamicIndexBuffer? ib = _getPrimIb?.Invoke();
         Array? verts = _getPrimMainVerts?.Invoke();
         SetDynamicVbDataDelegate? setVb = _setDynamicVbData;
-        if (vb is null || ib is null || verts is null || setVb is null || vertCount <= 0 || idxCount < 3)
+        if (vb is null || vb.IsDisposed || ib is null || ib.IsDisposed || verts is null || setVb is null || vertCount <= 0 || idxCount < 3)
         {
             return;
         }
@@ -1254,7 +1258,7 @@ internal static class LuminancePerfPatch
         DynamicVertexBuffer? vb = _getPrimVb?.Invoke();
         Array? verts = _getPrimMainVerts?.Invoke();
         SetDynamicVbDataDelegate? setVb = _setDynamicVbData;
-        if (vb is null || verts is null || setVb is null || vertCount < 3)
+        if (vb is null || vb.IsDisposed || verts is null || setVb is null || vertCount < 3)
         {
             return;
         }
@@ -1662,7 +1666,10 @@ internal static class LuminancePerfPatch
                     {
                         if (entry.Key is not null && entry.Value is IList list && list.Count > 0)
                         {
-                            ParticleDrawSnapshot.Add((entry.Key, new ArrayList(list)));
+                            int slot = ParticleDrawSnapshot.Count;
+                            if (slot == ParticleBuffers.Count) ParticleBuffers.Add(new ArrayList(list.Count));
+                            CopyParticleBucket(list, ParticleBuffers[slot]);
+                            ParticleDrawSnapshot.Add((entry.Key, ParticleBuffers[slot]));
                         }
                     }
                 }
@@ -1712,7 +1719,8 @@ internal static class LuminancePerfPatch
             }
         }
 
-        if (ManualRendererSnapshot.Count > 0)
+        // Manual renderers read their own mutable Particles lists directly.
+        lock (ParticleSyncLock)
         {
             Action<object> renderManual = _manualRendererRender!;
             for (int i = 0; i < ManualRendererSnapshot.Count; i++)
@@ -1748,16 +1756,21 @@ internal static class LuminancePerfPatch
                     Main.Rasterizer,
                     null,
                     Main.GameViewMatrix.TransformationMatrix);
-                for (int i = 0; i < mCount; i++)
+                try
                 {
-                    object? m = metaballs[i];
-                    if (m is not null && _getMetaballShouldRender(m) && !_getMetaballDrawnManually(m))
+                    for (int i = 0; i < mCount; i++)
                     {
-                        _metaballRenderLayerWithShader(m);
+                        object? m = metaballs[i];
+                        if (m is not null && _getMetaballShouldRender(m) && !_getMetaballDrawnManually(m))
+                        {
+                            _metaballRenderLayerWithShader(m);
+                        }
                     }
                 }
-
-                sb.End();
+                finally
+                {
+                    sb.End();
+                }
             }
         }
     }
@@ -1790,6 +1803,14 @@ internal static class LuminancePerfPatch
     }
 
     private static object OnParticleSpawn(Func<object, object> orig, object self)
+    {
+        lock (ParticleSyncLock)
+        {
+            return OnParticleSpawnCore(orig, self);
+        }
+    }
+
+    private static object OnParticleSpawnCore(Func<object, object> orig, object self)
     {
         if (Main.dedServ)
         {
@@ -2431,63 +2452,65 @@ internal static class LuminancePerfPatch
         SpriteBatch sb = Main.spriteBatch;
         Func<object, RenderTarget2D> getRt = _getManagedRtTarget!;
 
-        int count = types.Count;
-        for (int i = 0; i < count; i++)
+        try
         {
-            object? item = types[i];
-            if (item is null || !_getMetaballShouldRender!(item))
+            int count = types.Count;
+            for (int i = 0; i < count; i++)
             {
-                continue;
-            }
-
-            if (!Main.gamePaused)
-            {
-                _metaballUpdate!(item);
-            }
-
-            IList? layers = _getMetaballLayerTargets!(item);
-            if (layers is null || layers.Count == 0)
-            {
-                continue;
-            }
-
-            int layerCount = layers.Count;
-            for (int l = 0; l < layerCount; l++)
-            {
-                object? layerRt = layers[l];
-                if (layerRt is null) continue;
-                RenderTarget2D target = getRt(layerRt);
-                if (target is null || target.IsDisposed || target.IsContentLost) continue;
-                gd.SetRenderTarget(target);
-                gd.Clear(Color.Transparent);
-                swappedAny = true;
-
-                if (!_metaballCustomBegin!(item, sb))
+                object? item = types[i];
+                if (item is null || !_getMetaballShouldRender!(item))
                 {
-                    sb.Begin(
-                        SpriteSortMode.Deferred,
-                        BlendState.AlphaBlend,
-                        Main.DefaultSamplerState,
-                        DepthStencilState.Default,
-                        RasterizerState.CullNone,
-                        null,
-                        Matrix.Identity);
+                    continue;
                 }
 
-                try
+                if (!Main.gamePaused)
                 {
-                    _metaballDrawInstances!(item);
+                    _metaballUpdate!(item);
                 }
-                finally
+
+                IList? layers = _getMetaballLayerTargets!(item);
+                if (layers is null || layers.Count == 0)
                 {
-                    sb.End();
+                    continue;
+                }
+
+                int layerCount = layers.Count;
+                for (int l = 0; l < layerCount; l++)
+                {
+                    object? layerRt = layers[l];
+                    if (layerRt is null) continue;
+                    RenderTarget2D target = getRt(layerRt);
+                    if (target is null || target.IsDisposed || target.IsContentLost) continue;
+                    swappedAny = true;
+                    gd.SetRenderTarget(target);
+                    gd.Clear(Color.Transparent);
+
+                    if (!_metaballCustomBegin!(item, sb))
+                    {
+                        sb.Begin(
+                            SpriteSortMode.Deferred,
+                            BlendState.AlphaBlend,
+                            Main.DefaultSamplerState,
+                            DepthStencilState.Default,
+                            RasterizerState.CullNone,
+                            null,
+                            Matrix.Identity);
+                    }
+
+                    try
+                    {
+                        _metaballDrawInstances!(item);
+                    }
+                    finally
+                    {
+                        sb.End();
+                    }
                 }
             }
         }
-
-        if (swappedAny)
+        finally
         {
-            Main.instance.GraphicsDevice.SetRenderTargets(savedTargets);
+            if (swappedAny) gd.SetRenderTargets(savedTargets);
         }
     }
 
@@ -2499,42 +2522,43 @@ internal static class LuminancePerfPatch
             return;
         }
 
-        Func<object, bool> stepAndKill = _stepAndCheckMetaballDead!;
-        var original = new List<object>(particles.Count);
-        for (int i = 0; i < particles.Count; i++)
-        {
-            if (particles[i] is object particle)
-            {
-                original.Add(particle);
-            }
-        }
+        UpdateMetaballs(self, particles, _stepAndCheckMetaballDead!);
+    }
 
-        var live = new List<object>(original.Count);
+    internal static void UpdateMetaballs(object owner, IList particles, Func<object, object, bool> stepAndKill)
+    {
+        int count = particles.Count;
+        // The prefix must remain intact while callbacks run. Newly appended
+        // particles survive untouched and start updating on the next tick.
+        object[] snapshot = System.Buffers.ArrayPool<object>.Shared.Rent(count);
+        bool[]? rented = null;
         try
         {
-            _currentMetaballOwner = self;
-            for (int i = 0; i < original.Count; i++)
+            particles.CopyTo(snapshot, 0);
+            Span<bool> dead = count <= 1024 ? stackalloc bool[count] : rented = System.Buffers.ArrayPool<bool>.Shared.Rent(count);
+            for (int i = 0; i < count; i++)
+                dead[i] = snapshot[i] is null || stepAndKill(owner, snapshot[i]);
+
+            if (particles.Count < count) return;
+            for (int i = 0; i < count; i++)
+                if (!ReferenceEquals(particles[i], snapshot[i])) return;
+
+            int write = 0;
+            for (int i = 0; i < particles.Count; i++)
             {
-                object particle = original[i];
-                if (!stepAndKill(particle))
-                {
-                    live.Add(particle);
-                }
+                if (i < count && dead[i]) continue;
+                if (write != i) particles[write] = particles[i];
+                write++;
             }
+            while (particles.Count > write) particles.RemoveAt(particles.Count - 1);
         }
         finally
         {
-            _currentMetaballOwner = null;
-        }
-
-        particles.Clear();
-        for (int i = 0; i < live.Count; i++)
-        {
-            particles.Add(live[i]);
+            if (rented is not null) System.Buffers.ArrayPool<bool>.Shared.Return(rented);
+            Array.Clear(snapshot, 0, count);
+            System.Buffers.ArrayPool<object>.Shared.Return(snapshot);
         }
     }
-
-    private static object? _currentMetaballOwner;
 
     private static bool CanMetaballUseTightBbox(object metaball)
     {
@@ -3264,28 +3288,27 @@ internal static class LuminancePerfPatch
         return dm.CreateDelegate<Func<int>>();
     }
 
-    private static Func<object, bool>? EmitStepAndCheckMetaballDead(Type mtType, Type miType)
+    private static Func<object, object, bool>? EmitStepAndCheckMetaballDead(Type mtType, Type miType)
     {
         MethodInfo? updateP = mtType.GetMethod("UpdateParticle", AnyFlags, null, new[] { miType }, null);
         MethodInfo? shouldKill = mtType.GetMethod("ShouldKillParticle", AnyFlags, null, new[] { miType }, null);
         FieldInfo? fCenter = miType.GetField("Center", AnyFlags);
         FieldInfo? fVel = miType.GetField("Velocity", AnyFlags);
-        FieldInfo? fOwner = typeof(LuminancePerfPatch).GetField(nameof(_currentMetaballOwner), AnyFlags);
         MethodInfo? vecAdd = typeof(Vector2).GetMethod("op_Addition", new[] { typeof(Vector2), typeof(Vector2) });
-        if (updateP is null || shouldKill is null || fCenter is null || fVel is null || fOwner is null || vecAdd is null)
+        if (updateP is null || shouldKill is null || fCenter is null || fVel is null || vecAdd is null)
         {
             return null;
         }
 
-        var dm = new DynamicMethod("Lum_StepMetaball", typeof(bool), new[] { typeof(object) }, typeof(LuminancePerfPatch), true);
+        var dm = new DynamicMethod("Lum_StepMetaball", typeof(bool), new[] { typeof(object), typeof(object) }, typeof(LuminancePerfPatch), true);
         ILGenerator il = dm.GetILGenerator();
         LocalBuilder mLocal = il.DeclareLocal(mtType);
         LocalBuilder pLocal = il.DeclareLocal(miType);
 
-        il.Emit(EmitOpCodes.Ldsfld, fOwner);
+        il.Emit(EmitOpCodes.Ldarg_0);
         il.Emit(EmitOpCodes.Castclass, mtType);
         il.Emit(EmitOpCodes.Stloc, mLocal);
-        il.Emit(EmitOpCodes.Ldarg_0);
+        il.Emit(EmitOpCodes.Ldarg_1);
         il.Emit(EmitOpCodes.Castclass, miType);
         il.Emit(EmitOpCodes.Stloc, pLocal);
 
@@ -3308,7 +3331,7 @@ internal static class LuminancePerfPatch
         il.Emit(EmitOpCodes.Ldloc, pLocal);
         il.Emit(EmitOpCodes.Callvirt, shouldKill);
         il.Emit(EmitOpCodes.Ret);
-        return dm.CreateDelegate<Func<object, bool>>();
+        return dm.CreateDelegate<Func<object, object, bool>>();
     }
 
     private static void ResetState()
@@ -3317,7 +3340,7 @@ internal static class LuminancePerfPatch
         {
             PixelLayerLists[i].Clear();
             PixelLayerHasContent[i] = false;
-            _pixelActionQueues[i] = null;
+            PixelLayerKeys[i] = null;
         }
 
         _pixelRendererInterface = null;
@@ -3370,6 +3393,9 @@ internal static class LuminancePerfPatch
         _drawParticle = null;
         _manualRendererRemove = null;
         _manualRendererRender = null;
+        ParticleBuffers.Clear();
+        ParticleDrawSnapshot.Clear();
+        ManualRendererSnapshot.Clear();
         _particleKill = null;
         _getMaxParticlesConfig = null;
         _particleEvictHint = 0;
@@ -3407,7 +3433,6 @@ internal static class LuminancePerfPatch
         _baseMetaballDrawInstances = null;
         _baseMetaballExtraDrawing = null;
         _baseMetaballCustomBegin = null;
-        _currentMetaballOwner = null;
         MetaballCanUseTightBbox.Clear();
 
         _cachedShakeNone = null;

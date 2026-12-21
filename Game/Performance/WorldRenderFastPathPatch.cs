@@ -451,6 +451,9 @@ internal static class WorldRenderFastPathPatch
         if (yEnd > maxBoundY) yEnd = maxBoundY;
     }
 
+    internal static bool BlocksLiquidBehind(bool solidTop, bool blocksWater, SlopeType slope, bool halfBlock) =>
+        solidTop || (blocksWater && slope == SlopeType.Solid && !halfBlock);
+
     private static void OnDrawLiquidBehindTiles(DrawLiquidBehindOrig orig, TileDrawing self, int waterStyleOverride)
     {
         if (!Main.drawToScreen && RenderTargetCachePatch.IsWaterCleanEmpty)
@@ -489,7 +492,7 @@ internal static class WorldRenderFastPathPatch
                 }
 
                 ushort type = tile.TileType;
-                if (solidTop[type] || (blocksWater[type] && tile.Slope == SlopeType.Solid && !tile.IsHalfBlock))
+                if (BlocksLiquidBehind(solidTop[type], blocksWater[type], tile.Slope, tile.IsHalfBlock))
                 {
                     continue;
                 }

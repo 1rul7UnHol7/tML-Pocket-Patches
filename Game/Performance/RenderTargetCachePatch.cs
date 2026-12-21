@@ -87,6 +87,7 @@ public static class RenderTargetCachePatch
     private static ViewportScan _cachedScan;
     private static int _forcedRenderNowCount;
     private static int _backbufferRestoreMatches;
+    internal static string BackBufferRestoreStatus => _backbufferRestoreMatches > 0 ? "on" : "off";
 
     private static readonly string[] CleanEmptyMaskLabels =
     {
@@ -202,7 +203,7 @@ public static class RenderTargetCachePatch
                 $"[MobilePerfRenderTarget] Active: cadence={_cadence}, " +
                 $"emptySkip=(water:{(_allowWaterEmptySkip ? "on" : "mod")},bg:{(_allowBgEmptySkip ? "on" : "mod")}," +
                 $"wall:{(_allowWallEmptySkip ? "on" : "mod")},black:{(_allowBlackEmptySkip ? "on" : "mod")}), " +
-                $"compositeSkip={compositeSkips}/2, backbufferRestore={(_backbufferRestoreMatches > 0 ? "on" : "off")}.");
+                $"compositeSkip={compositeSkips}/2, backbufferRestore={BackBufferRestoreStatus}.");
             return created;
         }
         catch
@@ -268,7 +269,6 @@ public static class RenderTargetCachePatch
     private static bool TryPatchDoDrawEmptyTargets(ILContext il)
     {
         int patched = 0;
-        _backbufferRestoreMatches = 0;
         patched += ReplaceTargetSpriteDraw(il, "backgroundTarget", nameof(DrawBackgroundTargetIfNotEmpty));
         patched += ReplaceTargetSpriteDraw(il, "waterTarget", nameof(DrawWaterTargetIfNotEmpty));
         patched += TryPatchDoDrawBackBufferRestore(il);
@@ -280,6 +280,7 @@ public static class RenderTargetCachePatch
     // round-robin Render*() calls to unbind them before Main.DoDraw clears the backbuffer.
     internal static int TryPatchDoDrawBackBufferRestore(ILContext il)
     {
+        _backbufferRestoreMatches = 0;
         MethodInfo? ensureMethod = typeof(RenderTargetCachePatch).GetMethod(
             nameof(EnsureBackBufferBound), BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
         if (ensureMethod is null)

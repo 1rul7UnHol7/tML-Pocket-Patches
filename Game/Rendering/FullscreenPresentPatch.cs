@@ -30,6 +30,34 @@ internal static class FullscreenPresentPatch
     private static SurfaceBackend _surfaceBackend;
     private static GraphicsDevice? _lastDevice;
     private static IntPtr _lastWindow;
+    private static Microsoft.Xna.Framework.Game? _observedGame;
+
+    internal static void InvalidateSurface(object? sender, EventArgs args)
+    {
+        _surfaceBackend = SurfaceBackend.Unknown;
+        _nextDisplayPollTickMs = 0;
+        _lastSyncedWindow = IntPtr.Zero;
+        _cachedDisplayWidth = _cachedDisplayHeight = 0;
+    }
+
+    private static void ObserveWindow(Microsoft.Xna.Framework.Game? game)
+    {
+        if (ReferenceEquals(game, _observedGame)) return;
+        if (_observedGame is { } old)
+        {
+            old.Activated -= InvalidateSurface;
+            old.Deactivated -= InvalidateSurface;
+            old.Window.ClientSizeChanged -= InvalidateSurface;
+            old.Window.OrientationChanged -= InvalidateSurface;
+        }
+        _observedGame = game;
+        if (game is null) return;
+        game.Activated += InvalidateSurface;
+        game.Deactivated += InvalidateSurface;
+        game.Window.ClientSizeChanged += InvalidateSurface;
+        game.Window.OrientationChanged += InvalidateSurface;
+    }
+
     private static int _cachedDisplayWidth;
     private static int _cachedDisplayHeight;
     private static long _nextDisplayPollTickMs;
@@ -41,6 +69,7 @@ internal static class FullscreenPresentPatch
 
     internal static void ResetCachedSurfaceState()
     {
+        ObserveWindow(null);
         _lastPresentSizes = null;
         _presentLogCount = 0;
         _presentLogCheckedFrames = 0;
@@ -122,33 +151,13 @@ internal static class FullscreenPresentPatch
     {
         polledFreshDisplaySize = false;
 
-        if (_surfaceBackend == SurfaceBackend.SdlGpu)
+        // A Vulkan fallback is a short-lived cache entry, never a permanent lock.
+        if (_surfaceBackend == SurfaceBackend.SdlGpu && nowTickMs < _nextDisplayPollTickMs)
         {
             isEgl = false;
-            if (_cachedDisplayWidth > 0 && _cachedDisplayHeight > 0 && nowTickMs < _nextDisplayPollTickMs)
-            {
-                width = _cachedDisplayWidth;
-                height = _cachedDisplayHeight;
-                return true;
-            }
-
-            polledFreshDisplaySize = true;
-            if (bridge.TryGetDisplaySize(out width, out height) && width > 0 && height > 0)
-            {
-                _cachedDisplayWidth = width;
-                _cachedDisplayHeight = height;
-                _nextDisplayPollTickMs = nowTickMs + DisplaySizePollIntervalMs;
-                return true;
-            }
-
-            if (_cachedDisplayWidth > 0 && _cachedDisplayHeight > 0)
-            {
-                width = _cachedDisplayWidth;
-                height = _cachedDisplayHeight;
-                return true;
-            }
-
-            return false;
+            width = _cachedDisplayWidth;
+            height = _cachedDisplayHeight;
+            return true;
         }
 
         if (_surfaceBackend == SurfaceBackend.Egl &&
@@ -162,7 +171,7 @@ internal static class FullscreenPresentPatch
             return true;
         }
 
-        if (probeEgl(out width, out height))
+        if (probeEgl(out width, out height) && width > 0 && height > 0)
         {
             _surfaceBackend = SurfaceBackend.Egl;
             _cachedDisplayWidth = width;
@@ -183,8 +192,9 @@ internal static class FullscreenPresentPatch
             _cachedDisplayHeight = height;
             // Keep probing EGL after a transient resume/rotation failure. A
             // single EGL_NO_SURFACE result must not permanently lock SDL_GPU.
-            _surfaceBackend = SurfaceBackend.Unknown;
-            _nextDisplayPollTickMs = nowTickMs + EglSizePollIntervalMs;
+            bool retrySoon = !allowLockSdlGpu || _surfaceBackend != SurfaceBackend.SdlGpu;
+            _surfaceBackend = allowLockSdlGpu ? SurfaceBackend.SdlGpu : SurfaceBackend.Unknown;
+            _nextDisplayPollTickMs = nowTickMs + (retrySoon ? 16 : DisplaySizePollIntervalMs);
 
             return true;
         }
@@ -293,6 +303,7 @@ internal static class FullscreenPresentPatch
                 return true;
             }
 
+            ObserveWindow(Main.instance);
             var parameters = device.PresentationParameters;
             IntPtr window = parameters.DeviceWindowHandle;
             if (!ReferenceEquals(device, _lastDevice) || window != _lastWindow)
@@ -323,12 +334,14 @@ internal static class FullscreenPresentPatch
 
             if (!skipDrawableSync && SynchronizeDrawableSize(window, width, height))
             {
-                // The initial device or a recreated Surface may precede a managed Reset.
-                // Rebuild with the corrected drawable size, then redraw on the next frame.
-                device.Reset(parameters);
                 _lastPresentSizes = null;
                 _presentLogCheckedFrames = 0;
-                return false;
+                // SDL_GPU scales at swap time. Reset only for a real backbuffer correction.
+                if (isEgl && NormalizePortraitBackBufferIfLandscape(parameters, width, height))
+                {
+                    device.Reset(parameters);
+                    return false;
+                }
             }
 
             if (_presentLogCount < 20 && _presentLogCheckedFrames < MaxPresentLogCheckFrames)

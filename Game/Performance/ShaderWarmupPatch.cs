@@ -81,7 +81,10 @@ internal static class ShaderWarmupPatch
     private static readonly Queue<WarmupItem> PendingEffects = new();
     private static readonly Queue<LazyShaderRequest> PendingLazyLoads = new();
     private static readonly HashSet<Effect> SeenEffects = new(ReferenceEqualityComparer.Instance);
-    private static readonly SamplerState?[] SavedSamplers = new SamplerState?[4];
+    internal const int PixelSlots = 16;
+    internal const int VertexSlots = 4;
+    private static readonly SamplerState?[] SavedSamplers = new SamplerState?[PixelSlots + VertexSlots];
+    private static readonly Texture?[] SavedTextures = new Texture?[PixelSlots + VertexSlots];
     private static WarmupItem? _inProgressItem;
     private static int _inProgressTechIndex;
     private static int _inProgressPassIndex;
@@ -517,21 +520,27 @@ internal static class ShaderWarmupPatch
             }
         }
 
-        RenderTargetBinding[]? prevTargets = null;
+        // Rebinding an active DiscardContents target would destroy the caller's work.
+        if (device.GetRenderTargets().Length != 0) return;
+        Rectangle prevScissor = device.ScissorRectangle;
         Viewport prevViewport = device.Viewport;
         BlendState prevBlend = device.BlendState;
         DepthStencilState prevDepth = device.DepthStencilState;
         RasterizerState prevRaster = device.RasterizerState;
-        Effect? prevPixelShader = Main.pixelShader;
+        EffectPass? prevPass = GpuBandwidthFastPathPatch.LastAppliedPass;
+        for (int i = 0; i < PixelSlots; i++)
+        {
+            SavedTextures[i] = device.Textures[i];
+            SavedSamplers[i] = device.SamplerStates[i];
+        }
+        for (int i = 0; i < VertexSlots; i++)
+        {
+            SavedTextures[PixelSlots + i] = device.VertexTextures[i];
+            SavedSamplers[PixelSlots + i] = device.VertexSamplerStates[i];
+        }
 
         try
         {
-            prevTargets = device.GetRenderTargets();
-            if (prevTargets.Length > 0)
-            {
-                return;
-            }
-
             _target ??= new RenderTarget2D(device, 4, 4, false, SurfaceFormat.Color, DepthFormat.None);
             if (_pixel == null)
             {
@@ -549,7 +558,6 @@ internal static class ShaderWarmupPatch
             device.RasterizerState = RasterizerState.CullNone;
             for (int s = 0; s < 4; s++)
             {
-                SavedSamplers[s] = device.SamplerStates[s];
                 device.Textures[s] = _pixel;
                 device.SamplerStates[s] = SamplerState.PointClamp;
             }
@@ -681,39 +689,42 @@ internal static class ShaderWarmupPatch
         {
             try
             {
-                for (int s = 0; s < 4; s++)
+                device.SetRenderTarget(null);
+                device.Viewport = prevViewport;
+                device.ScissorRectangle = prevScissor;
+                try
                 {
-                    device.Textures[s] = null;
-                    if (SavedSamplers[s] is SamplerState prevSampler)
+                    if (Main.spriteBatch is SpriteBatch restoreSb &&
+                        SpriteEffectPassField?.GetValue(restoreSb) is EffectPass restoreSpritePass)
+                        restoreSpritePass.Apply();
+                    prevPass?.Apply();
+                }
+                finally
+                {
+                    // Applying an effect can itself replace textures and render states.
+                    device.BlendState = prevBlend;
+                    device.DepthStencilState = prevDepth;
+                    device.RasterizerState = prevRaster;
+                    for (int i = 0; i < PixelSlots; i++)
                     {
-                        device.SamplerStates[s] = prevSampler;
-                        SavedSamplers[s] = null;
+                        device.Textures[i] = SavedTextures[i];
+                        device.SamplerStates[i] = SavedSamplers[i];
+                    }
+                    for (int i = 0; i < VertexSlots; i++)
+                    {
+                        device.VertexTextures[i] = SavedTextures[PixelSlots + i];
+                        device.VertexSamplerStates[i] = SavedSamplers[PixelSlots + i];
                     }
                 }
-
-                if (prevTargets != null && prevTargets.Length > 0)
-                {
-                    device.SetRenderTargets(prevTargets);
-                }
-                else
-                {
-                    device.SetRenderTarget(null);
-                }
-
-                device.Viewport = prevViewport;
-                device.BlendState = prevBlend;
-                device.DepthStencilState = prevDepth;
-                device.RasterizerState = prevRaster;
-                if (Main.spriteBatch is SpriteBatch restoreSb &&
-                    SpriteEffectPassField?.GetValue(restoreSb) is EffectPass restoreSpritePass)
-                {
-                    restoreSpritePass.Apply();
-                }
-                prevPixelShader?.CurrentTechnique?.Passes[0]?.Apply();
             }
             catch
             {
                 // Device may have been lost mid-frame; ignore restore failure.
+            }
+            finally
+            {
+                Array.Clear(SavedTextures);
+                Array.Clear(SavedSamplers);
             }
         }
 

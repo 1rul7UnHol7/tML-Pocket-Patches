@@ -40,6 +40,9 @@ public static class LightingBudgetPatch
     private static Vector2 _lastLightScreenPos;
     private static LightMode _lastLightMode;
 
+    // Lighting installs before RenderTargetCachePatch, so its live flag is still false here.
+    internal static bool NeedsBackBufferRestore(int renderTargetCadence) => renderTargetCadence <= 0;
+
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config, Func<AndroidThermalPressure> getThermalPressure)
     {
         ArgumentNullException.ThrowIfNull(config);
@@ -91,7 +94,7 @@ public static class LightingBudgetPatch
                 PerfPatchManager.Method(typeof(Main), "DoLightTiles"),
                 (DoLightTilesHook)OnDoLightTiles,
                 hookOrder));
-            if (!RenderTargetCachePatch.IsRoundRobinManaged)
+            if (NeedsBackBufferRestore(config.RenderTargetCadence))
             {
                 MethodInfo doDraw = PerfPatchManager.Method(typeof(Main), "DoDraw", typeof(GameTime));
                 created.Add(new ILHook(doDraw, il =>
@@ -103,7 +106,8 @@ public static class LightingBudgetPatch
 
             Console.WriteLine(
                 $"[MobilePerfLighting] Active: lightingBudget={config.LightingUpdateBudget}, " +
-                $"thermalStep={config.EffectiveThermalStepDownMode}.");
+                $"thermalStep={config.EffectiveThermalStepDownMode}, " +
+                $"backbufferRestore={(NeedsBackBufferRestore(config.RenderTargetCadence) ? RenderTargetCachePatch.BackBufferRestoreStatus : "cadence")}.");
             return created;
         }
         catch

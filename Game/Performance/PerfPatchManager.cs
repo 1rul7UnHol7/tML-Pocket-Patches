@@ -288,6 +288,7 @@ public static class PerfPatchManager
             PerfFixes.EntityReplayPatch.OnWorldUnload();
             PerfFixes.MultiplayerPerfPatch.OnWorldUnload();
             PerfFixes.ModPackFixesCoordinator.OnWorldUnload();
+            NoxusBossPerfPatch.OnWorldUnload();
             EngineFastPathPatch.OnWorldUnload();
             SimulationAndWorldFastPathPatch.OnWorldUnload();
             GpuBandwidthFastPathPatch.OnWorldUnload();

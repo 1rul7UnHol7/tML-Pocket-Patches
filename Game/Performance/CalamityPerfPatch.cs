@@ -418,14 +418,14 @@ internal static class CalamityPerfPatch
                 }
 
                 RenderTarget2D? rt = PixelTargetGetters[bit]?.Invoke();
-                if (rt is null || rt.IsDisposed)
+                if (rt is null || rt.IsDisposed || rt.IsContentLost)
                 {
                     continue;
                 }
 
+                swappedAny = true;
                 gd.SetRenderTarget(rt);
                 gd.Clear(Color.Transparent);
-                swappedAny = true;
 
                 int layerBit = 1 << bit;
                 Main.spriteBatch.Begin(

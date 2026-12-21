@@ -771,41 +771,51 @@ internal static class HighFpsFramePatch
         orig(self, gameTime);
     }
 
+    internal static void CloseBegunInterpolators(object[] items, int[] stages, int stage, int begun, Action<object> end)
+    {
+        Exception? firstError = null;
+        for (int i = 0; i < begun; i++)
+        {
+            if (stages[i] != stage) continue;
+            try { end(items[i]); }
+            catch (Exception ex) { firstError ??= ex; }
+        }
+        if (firstError is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstError).Throw();
+    }
+
     private static void RunSplitStage(Main self)
     {
         int stage = _tsNext;
         bool wasTicking = _tsGetTicking!();
         TickSplitResuming = true;
         TickSplitResumeAt = stage;
-        _tsSetTicking!(true);
         try
         {
-            ForEachInterpolator(_tsUpdateEverything!, stage, stage, _tsBegin!);
-            TickSplitPending = false;
-            if (!Main.gameMenu)
+            _tsSetTicking!(true);
+            (object[] items, int[] stages) = GetSortedInterpolators(_tsUpdateEverything!);
+            int begun = 0;
+            try
             {
-                _tsInWorld!(self, _tsWorldClock!(self));
+                for (; begun < items.Length; begun++)
+                    if (stages[begun] == stage) _tsBegin!(items[begun]);
+                TickSplitPending = false;
+                if (!Main.gameMenu)
+                    _tsInWorld!(self, _tsWorldClock!(self));
+                if (!TickSplitPending)
+                {
+                    _tsDoneStage = 3;
+                    TickSplitCompleted++;
+                }
             }
-
-            if (TickSplitPending)
+            finally
             {
-                ForEachInterpolator(_tsUpdateEverything!, 0, _tsDoneStage, _tsEnd!);
-                return;
+                // Previous stages have already closed their own keyframes.
+                CloseBegunInterpolators(items, stages, stage, begun, _tsEnd!);
             }
-
-            _tsDoneStage = 3;
-            TickSplitCompleted++;
-            ForEachInterpolator(_tsUpdateEverything!, 0, 3, _tsEnd!);
         }
         catch (Exception) when (Main.ignoreErrors)
         {
-            try
-            {
-                ForEachInterpolator(_tsUpdateEverything!, 0, Math.Max(0, _tsDoneStage), _tsEnd!);
-            }
-            catch
-            {
-            }
             _tsActive = false;
             TickSplitPending = false;
             _tsDoneStage = 3;

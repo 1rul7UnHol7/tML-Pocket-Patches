@@ -740,7 +740,8 @@ internal static class TextAndUiFastPathPatch
         // so MobileLauncher.Gameplay touch/HUD/external-UI capture ALWAYS runs every frame while
         // mod SystemLoader.ModifyInterfaceLayers work is still cached per simulation tick at >60 FPS.
         MethodInfo? modifyLayers = typeof(SystemLoader).GetMethod(nameof(SystemLoader.ModifyInterfaceLayers), AnyFlags);
-        if (modifyLayers is not null)
+        // InnoVault reads live input in ModifyInterfaceLayers even between simulation ticks.
+        if (modifyLayers is not null && !ModLoader.HasMod("InnoVault"))
         {
             created.Add(new Hook(
                 modifyLayers,
@@ -771,7 +772,7 @@ internal static class TextAndUiFastPathPatch
         if (Main.gameMenu || Main.gamePaused || Main.playerInventory || Main.inFancyUI ||
             Main.mapFullscreen || Main.ingameOptionsWindow || Main.editChest || Main.editSign ||
             !string.IsNullOrEmpty(Main.npcChatText) ||
-            (Main.player is not null && Main.myPlayer >= 0 && Main.myPlayer < Main.player.Length && Main.player[Main.myPlayer].chest >= 0))
+            (Main.player is not null && Main.myPlayer >= 0 && Main.myPlayer < Main.player.Length && Main.player[Main.myPlayer] is { chest: >= 0 }))
         {
             _cachedLayerTick = uint.MaxValue;
             orig(layers);
