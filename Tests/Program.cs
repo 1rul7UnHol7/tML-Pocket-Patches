@@ -62,6 +62,8 @@ internal static class Program
         TestPresentBackendLabel();
         TestLightweightHostingLootAndSpawnGuards();
         TestZoomOutRenderTargetAndDrawGuards();
+        TestDoDrawBackBufferRestoreBeforeClear();
+        TestCalamityParticleSnapshotConcurrentClear();
         Console.WriteLine($"[Patches.Tests] ALL {_passed} CHECKS PASSED.");
         return 0;
     }
@@ -683,8 +685,10 @@ internal static class Program
             "MP client epoch bump must invalidate scan cache immediately.");
         Assert(!RenderTargetCachePatch.CanReuseViewportTileScanCache(true, 0, 5, 5, netMode: 1, numLiquid: 0, 100u, 120u),
             "MP client scan cache must expire after TTL even when Liquid.numLiquid == 0.");
-        Assert(RenderTargetCachePatch.CanReuseViewportTileScanCache(true, 0, 5, 5, netMode: 0, numLiquid: 0, 100u, 500u),
-            "SP dry scan cache stays valid while epoch matches and Liquid.numLiquid == 0.");
+        Assert(RenderTargetCachePatch.CanReuseViewportTileScanCache(true, 0, 5, 5, netMode: 0, numLiquid: 0, 100u, 110u),
+            "SP dry scan cache stays valid inside the bounded TTL.");
+        Assert(!RenderTargetCachePatch.CanReuseViewportTileScanCache(true, 0, 5, 5, netMode: 0, numLiquid: 0, 100u, 120u),
+            "SP dry scan cache expires so direct tile edits become visible.");
         Assert(!RenderTargetCachePatch.CanReuseViewportTileScanCache(true, 0, 5, 5, netMode: 0, numLiquid: 3, 100u, 101u),
             "SP active liquids must invalidate dry scan cache.");
     }
@@ -918,6 +922,96 @@ internal static class Program
             "TrimCritical must run compacting Gen2+LOH collect even in active gameplay to avert LMKD OOM.");
         Assert(!GcTuningPatch.ShouldCompactOnAndroidMemoryTrim(GcTuningPatch.MemoryTrimAction.TrimNonCritical, safeToCompact: false),
             "Non-critical trim during gameplay must remain non-compacting.");
+    }
+
+    private static void TestDoDrawBackBufferRestoreBeforeClear()
+    {
+        MethodInfo? doDraw = typeof(Terraria.Main).GetMethod(
+            "DoDraw", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, [typeof(GameTime)], null);
+        Assert(doDraw is not null, "Terraria.Main.DoDraw(GameTime) must exist.");
+
+        int matchedSites = -1;
+        using (new ILHook(doDraw!, il =>
+        {
+            matchedSites = RenderTargetCachePatch.TryPatchDoDrawBackBufferRestore(il);
+        }))
+        {
+            Assert(matchedSites == 1, $"Expected exactly 1 GraphicsDevice.Clear(Color.Black) restore site in Main.DoDraw, got {matchedSites}.");
+        }
+
+        RenderTargetCachePatch.EnsureBackBufferBound(null);
+    }
+
+    private static void TestCalamityParticleSnapshotConcurrentClear()
+    {
+        var blendDict = new Dictionary<BlendState, List<object>>
+        {
+            [BlendState.Additive] = new() { new object(), new object() },
+            [BlendState.AlphaBlend] = new() { new object() },
+            [BlendState.NonPremultiplied] = new()
+        };
+        var snapshot = new List<(BlendState Blend, System.Collections.IList List)>(4);
+        Assert(CalamityPerfPatch.TrySnapshotBlendLists(blendDict, snapshot), "Non-empty blend dictionary must snapshot.");
+        Assert(snapshot.Count == 2, $"Expected 2 non-empty blend entries in snapshot, got {snapshot.Count}.");
+
+        var shaderDict = new Dictionary<Effect, Dictionary<BlendState, List<object>>>
+        {
+            [(Effect)RuntimeHelpers.GetUninitializedObject(typeof(Effect))] = new()
+            {
+                [BlendState.Additive] = new() { new object() },
+                [BlendState.AlphaBlend] = new()
+            }
+        };
+        var shaderSnapshot = new List<(Effect Effect, BlendState Blend, System.Collections.IList List)>(4);
+        Assert(CalamityPerfPatch.TrySnapshotShaderLists(shaderDict, shaderSnapshot), "Nested shader dictionary must snapshot.");
+        Assert(shaderSnapshot.Count == 1, $"Expected 1 non-empty shader blend entry, got {shaderSnapshot.Count}.");
+
+        // Race TrySnapshotBlendLists against concurrent Clear/Add both synchronized and unsynchronized.
+        using var cts = new CancellationTokenSource();
+        Exception? readerError = null;
+        Task writer = Task.Run(() =>
+        {
+            var listA = new List<object> { new object() };
+            var listB = new List<object> { new object() };
+            int iter = 0;
+            while (!cts.IsCancellationRequested)
+            {
+                if ((iter++ & 1) == 0)
+                {
+                    CalamityPerfPatch.RunWithParticleSyncLock(() =>
+                    {
+                        blendDict.Clear();
+                        blendDict[BlendState.Additive] = listA;
+                        blendDict[BlendState.AlphaBlend] = listB;
+                    });
+                }
+                else
+                {
+                    // Simulate an external unsynchronized Clear() as well to exercise InvalidOperationException fallback.
+                    blendDict.Clear();
+                    blendDict[BlendState.Additive] = listA;
+                }
+            }
+        });
+
+        try
+        {
+            for (int i = 0; i < 4000; i++)
+            {
+                CalamityPerfPatch.TrySnapshotBlendLists(blendDict, snapshot);
+            }
+        }
+        catch (Exception ex)
+        {
+            readerError = ex;
+        }
+        finally
+        {
+            cts.Cancel();
+            writer.Wait();
+        }
+
+        Assert(readerError is null, $"TrySnapshotBlendLists must not throw under concurrent Clear(): {readerError?.Message}");
     }
 
     private static void Assert(bool condition, string message)

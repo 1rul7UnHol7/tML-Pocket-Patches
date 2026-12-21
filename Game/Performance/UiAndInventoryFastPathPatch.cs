@@ -277,7 +277,7 @@ internal static class UiAndInventoryFastPathPatch
                 BlendState.AlphaBlend,
                 self.OverrideSamplerState ?? defaultSampler,
                 DepthStencilState.None,
-                overflowRasterizer,
+                overflowHidden ? overflowRasterizer : rasterizerState,
                 null,
                 Main.UIScaleMatrix);
             _uiDrawSelf(self, spriteBatch);
@@ -311,7 +311,11 @@ internal static class UiAndInventoryFastPathPatch
             return true;
         }
 
-        Rectangle clipped = Rectangle.Intersect(self.GetClippingRectangle(spriteBatch), scissorRectangle);
+        Rectangle clipped = self.GetClippingRectangle(spriteBatch);
+        if (rasterizerState.ScissorTestEnable)
+        {
+            clipped = Rectangle.Intersect(clipped, scissorRectangle);
+        }
         if (clipped.Width <= 0 || clipped.Height <= 0)
         {
             // Element is completely outside the active scissor rect — skip both End/Begin flushes and child draws.

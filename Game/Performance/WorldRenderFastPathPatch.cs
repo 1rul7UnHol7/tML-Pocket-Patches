@@ -489,7 +489,7 @@ internal static class WorldRenderFastPathPatch
                 }
 
                 ushort type = tile.TileType;
-                if (solidTop[type] || (blocksWater[type] && tile.Slope == SlopeType.Solid))
+                if (solidTop[type] || (blocksWater[type] && tile.Slope == SlopeType.Solid && !tile.IsHalfBlock))
                 {
                     continue;
                 }

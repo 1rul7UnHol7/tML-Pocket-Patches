@@ -1099,6 +1099,16 @@ public static class ParallelAndLockPatch
             return true;
         }
 
+        if (proj.type >= ProjectileID.Count && proj.ModProjectile is not null)
+        {
+            MethodInfo? preDraw = proj.ModProjectile.GetType().GetMethod(
+                "PreDraw", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            if (preDraw?.DeclaringType != typeof(ModProjectile))
+            {
+                return true;
+            }
+        }
+
         // Protect grapples, harpoons, flails, spears, drills, bobbers, held projectiles, prism beams, and yoyos.
         if (proj.aiStyle is 7 or 13 or 15 or 19 or 20 or 61 or 75 or 84 or 99)
         {
@@ -1125,7 +1135,8 @@ public static class ParallelAndLockPatch
             return Math.Max(vanillaFluff, DefaultVanillaProjFluff);
         }
 
-        return Math.Min(Math.Max(vanillaFluff, 0), OffscreenVisualDrawMargin);
+        int scaledFluff = (int)MathF.Ceiling(Math.Max(1f, proj.scale) * Math.Max(vanillaFluff, DefaultVanillaProjFluff));
+        return Math.Max(scaledFluff, DefaultVanillaProjFluff);
     }
 
     private static void OnMainDoDrawViewportCache(DoDrawOrig orig, Main main, GameTime gameTime)
@@ -1281,8 +1292,8 @@ public static class ParallelAndLockPatch
         return ParticleBudgetPatch.IsRectWithinPaddedBounds(
             gore.position.X,
             gore.position.Y,
-            128,
-            128,
+            Math.Max(1, (int)(128f * Math.Max(1f, gore.scale))),
+            Math.Max(1, (int)(128f * Math.Max(1f, gore.scale))),
             vLeft,
             vTop,
             vWidth,
@@ -1311,13 +1322,14 @@ public static class ParallelAndLockPatch
             }
 
             if (particle is ABasicParticle basic &&
+                basic.GetType() == typeof(ABasicParticle) &&
                 !ParticleBudgetPatch.IsPointWithinPaddedBounds(
                     basic.LocalPosition + self.Settings.AnchorPosition,
                     vLeft,
                     vTop,
                     vWidth,
                     vHeight,
-                    OffscreenVisualDrawMargin))
+                    OffscreenVisualDrawMargin * Math.Max(1f, Math.Max(Math.Abs(basic.Scale.X), Math.Abs(basic.Scale.Y)))))
             {
                 continue;
             }
@@ -2067,7 +2079,7 @@ public static class ParallelAndLockPatch
                     Unsafe.Add(ref masksRef, idx) = getTileMask(scanner, tile);
                 }
 
-                if (useDelegateAll || (useDelegateLiquids && !hasTile && liquidAmount > 0))
+                if (useDelegateAll || (useDelegateLiquids && liquidAmount > 0))
                 {
                     getTileLight!(scanner, i, j, out Vector3 hookedColor);
                     Unsafe.Add(ref colorsRef, idx) = hookedColor;

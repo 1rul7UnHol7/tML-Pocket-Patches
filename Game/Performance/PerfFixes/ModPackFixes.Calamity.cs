@@ -591,9 +591,9 @@ internal static class ModPackFixesCalamity
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
-            _metaballs = null;
+            Console.WriteLine($"[MobilePerfCalamity] metaball target maintenance deferred: {ex.Message}");
         }
     }
 

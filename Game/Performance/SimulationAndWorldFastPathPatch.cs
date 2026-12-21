@@ -13,6 +13,7 @@ using Terraria.Audio;
 using Terraria.DataStructures;
 using Terraria.GameContent;
 using Terraria.Graphics.Shaders;
+using Terraria.Graphics.Effects;
 using Terraria.ID;
 
 namespace MobileLauncher.Patches.Performance;
@@ -793,6 +794,13 @@ internal static class SimulationAndWorldFastPathPatch
         if (Main.Camera is not null && Main.Camera.ScaledSize.Y > 0f && Main.Camera.ScaledPosition.Y < topY)
         {
             topY = Main.Camera.ScaledPosition.Y;
+        }
+
+        if (SkyManager.Instance is not null &&
+            typeof(SkyManager).GetField("_activeSkies", AnyFlags)?.GetValue(SkyManager.Instance) is System.Collections.ICollection activeSkies &&
+            activeSkies.Count > 0)
+        {
+            return false;
         }
 
         return (double)topY > Main.worldSurface * 16.0 + 400.0;

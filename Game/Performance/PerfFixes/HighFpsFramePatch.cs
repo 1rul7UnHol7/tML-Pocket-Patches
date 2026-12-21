@@ -799,6 +799,13 @@ internal static class HighFpsFramePatch
         }
         catch (Exception) when (Main.ignoreErrors)
         {
+            try
+            {
+                ForEachInterpolator(_tsUpdateEverything!, 0, Math.Max(0, _tsDoneStage), _tsEnd!);
+            }
+            catch
+            {
+            }
             _tsActive = false;
             TickSplitPending = false;
             _tsDoneStage = 3;

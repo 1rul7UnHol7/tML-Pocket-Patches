@@ -10,6 +10,7 @@ using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.DataStructures;
+using Terraria.ID;
 using Terraria.Graphics.Renderers;
 
 namespace MobileLauncher.Patches.Performance;
@@ -245,7 +246,9 @@ public static class ParticleBudgetPatch
         dustType == 226 ||
         dustType == 278
             ? SpecialDustCullMargin
-            : (_lowEndMargins ? LowEndDustCullMargin : DefaultDustCullMargin);
+            : (dustType >= DustID.Count
+                ? SpecialDustCullMargin
+                : (_lowEndMargins ? LowEndDustCullMargin : DefaultDustCullMargin));
 
     internal static bool ShouldRunPreUpdateDustCull(int prevActiveDust, int limit, uint gameUpdateCount)
     {
@@ -389,13 +392,10 @@ public static class ParticleBudgetPatch
                     _savedVanillaMaxDustToDraw = Main.maxDustToDraw;
                 }
 
-                int target = Math.Min(_savedVanillaMaxDustToDraw, effective);
-                if (Main.maxDustToDraw != target)
-                {
-                    Main.maxDustToDraw = target;
-                }
-
-                _lastAppliedDustCap = target;
+                // Keep tML's 6000 allocation ceiling intact. Enforce the active
+                // budget at spawn time so newer slots are never frozen by a
+                // smaller draw limit.
+                _lastAppliedDustCap = effective;
             }
             else if (_savedVanillaMaxDustToDraw > 0 && Main.maxDustToDraw == _lastAppliedDustCap)
             {
@@ -426,7 +426,8 @@ public static class ParticleBudgetPatch
         Color newColor,
         float scale)
     {
-        if (!Main.gameMenu &&
+        bool dummySpawn = position == Vector2.Zero;
+        if (!dummySpawn && !Main.gameMenu &&
             !Main.gamePaused &&
             !WorldGen.gen &&
             !Main.dedServ &&
@@ -436,6 +437,21 @@ public static class ParticleBudgetPatch
             if (!IsRectWithinPaddedBounds(position.X, position.Y, width, height, vLeft, vTop, vWidth, vHeight, margin))
             {
                 return Main.maxDust;
+            }
+        }
+
+        int effectiveBudget = ComputeEffectiveDustBudget(_configuredDustBudget, _thermalStepDownMode,
+            _getThermalPressure?.Invoke() ?? AndroidThermalPressure.Normal);
+        if (effectiveBudget > 0 && Main.dust is not null)
+        {
+            int active = 0;
+            int limit = Math.Min(Main.dust.Length, Main.maxDust);
+            for (int i = 0; i < limit; i++)
+            {
+                if (Main.dust[i]?.active == true && ++active >= effectiveBudget)
+                {
+                    return Main.maxDust;
+                }
             }
         }
 
@@ -511,7 +527,9 @@ public static class ParticleBudgetPatch
             }
 
             if (particle is ABasicParticle basic &&
-                !IsPointWithinPaddedBounds(basic.LocalPosition + self.Settings.AnchorPosition, vLeft, vTop, vWidth, vHeight, _lowEndMargins ? LowEndDustCullMargin : DefaultDustCullMargin))
+                basic.GetType() == typeof(ABasicParticle) &&
+                !IsPointWithinPaddedBounds(basic.LocalPosition + self.Settings.AnchorPosition, vLeft, vTop, vWidth, vHeight,
+                    (_lowEndMargins ? LowEndDustCullMargin : DefaultDustCullMargin) * Math.Max(1f, Math.Max(Math.Abs(basic.Scale.X), Math.Abs(basic.Scale.Y)))))
             {
                 continue;
             }
@@ -636,8 +654,8 @@ public static class ParticleBudgetPatch
         return IsRectWithinPaddedBounds(
             gore.position.X,
             gore.position.Y,
-            128,
-            128,
+            Math.Max(1, (int)(128f * Math.Max(1f, gore.scale))),
+            Math.Max(1, (int)(128f * Math.Max(1f, gore.scale))),
             vLeft,
             vTop,
             vWidth,

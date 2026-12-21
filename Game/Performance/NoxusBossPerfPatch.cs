@@ -343,10 +343,13 @@ internal static class NoxusBossPerfPatch
             return false;
         }
 
+        Vector2 zoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
+        float zx = zoom.X > 0.05f ? zoom.X : 1f;
+        float zy = zoom.Y > 0.05f ? zoom.Y : 1f;
         int screenTileX = (int)(Main.screenPosition.X / 16f) - 4;
         int screenTileY = (int)(Main.screenPosition.Y / 16f) - 4;
-        int screenTileW = Main.screenWidth / 16 + 8;
-        int screenTileH = Main.screenHeight / 16 + 8;
+        int screenTileW = (int)(Main.screenWidth / zx / 16f) + 8;
+        int screenTileH = (int)(Main.screenHeight / zy / 16f) + 8;
         return keep.Intersects(new Rectangle(screenTileX, screenTileY, screenTileW, screenTileH));
     }
 
@@ -389,7 +392,7 @@ internal static class NoxusBossPerfPatch
         }
 
         bool recentRead = _tileTargetEverRead && unchecked(Main.GameUpdateCount - _tileTargetLastReadTick) <= DemandGraceFrames;
-        if (!recentRead && !IsPermafrostKeepOnScreen())
+        if (!recentRead && !IsPermafrostKeepOnScreen() && _tileTargetEverRead)
         {
             return;
         }
@@ -413,7 +416,7 @@ internal static class NoxusBossPerfPatch
         }
 
         bool recentRead = _liquidTargetEverRead && unchecked(Main.GameUpdateCount - _liquidTargetLastReadTick) <= DemandGraceFrames;
-        if (!recentRead && !IsCosmicWaterShaderActive())
+        if (!recentRead && !IsCosmicWaterShaderActive() && _liquidTargetEverRead)
         {
             return;
         }

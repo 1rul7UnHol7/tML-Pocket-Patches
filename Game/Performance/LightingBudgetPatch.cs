@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Reflection;
 using Microsoft.Xna.Framework;
 using MobileLauncher.Bootstrap.Platform;
+using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.Graphics.Light;
@@ -89,6 +91,14 @@ public static class LightingBudgetPatch
                 PerfPatchManager.Method(typeof(Main), "DoLightTiles"),
                 (DoLightTilesHook)OnDoLightTiles,
                 hookOrder));
+            if (!RenderTargetCachePatch.IsRoundRobinManaged)
+            {
+                MethodInfo doDraw = PerfPatchManager.Method(typeof(Main), "DoDraw", typeof(GameTime));
+                created.Add(new ILHook(doDraw, il =>
+                {
+                    RenderTargetCachePatch.TryPatchDoDrawBackBufferRestore(il);
+                }, drawOrder));
+            }
             created.Insert(0, new StateResetDisposable());
 
             Console.WriteLine(

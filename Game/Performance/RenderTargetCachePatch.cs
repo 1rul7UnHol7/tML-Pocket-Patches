@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
@@ -85,12 +86,19 @@ public static class RenderTargetCachePatch
     private static bool _cachedShimmerActive;
     private static ViewportScan _cachedScan;
     private static int _forcedRenderNowCount;
+    private static int _backbufferRestoreMatches;
 
     private static readonly string[] CleanEmptyMaskLabels =
     {
         "0", "w", "b", "wb", "l", "wl", "bl", "wbl",
         "k", "wk", "bk", "wbk", "lk", "wlk", "blk", "wblk"
     };
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "renderTargetCount")]
+    private static extern ref int DeviceRenderTargetCountRef(GraphicsDevice device);
+
+    private static readonly bool HasRenderTargetCountField =
+        typeof(GraphicsDevice).GetField("renderTargetCount", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public) is not null;
 
     internal static bool IsWaterCleanEmpty => _waterCleanEmpty;
     internal static bool IsBackgroundCleanEmpty => _bgCleanEmpty;
@@ -194,7 +202,7 @@ public static class RenderTargetCachePatch
                 $"[MobilePerfRenderTarget] Active: cadence={_cadence}, " +
                 $"emptySkip=(water:{(_allowWaterEmptySkip ? "on" : "mod")},bg:{(_allowBgEmptySkip ? "on" : "mod")}," +
                 $"wall:{(_allowWallEmptySkip ? "on" : "mod")},black:{(_allowBlackEmptySkip ? "on" : "mod")}), " +
-                $"compositeSkip={compositeSkips}/2.");
+                $"compositeSkip={compositeSkips}/2, backbufferRestore={(_backbufferRestoreMatches > 0 ? "on" : "off")}.");
             return created;
         }
         catch
@@ -260,9 +268,74 @@ public static class RenderTargetCachePatch
     private static bool TryPatchDoDrawEmptyTargets(ILContext il)
     {
         int patched = 0;
+        _backbufferRestoreMatches = 0;
         patched += ReplaceTargetSpriteDraw(il, "backgroundTarget", nameof(DrawBackgroundTargetIfNotEmpty));
         patched += ReplaceTargetSpriteDraw(il, "waterTarget", nameof(DrawWaterTargetIfNotEmpty));
+        patched += TryPatchDoDrawBackBufferRestore(il);
         return patched > 0;
+    }
+
+    // Mods such as Fargo's Souls (EridanusDeathrayRenderer, BlackHoleRenderer, etc.) bind offscreen
+    // targets in Main.OnPreDraw without calling SetRenderTarget(null), relying on vanilla's per-frame
+    // round-robin Render*() calls to unbind them before Main.DoDraw clears the backbuffer.
+    internal static int TryPatchDoDrawBackBufferRestore(ILContext il)
+    {
+        MethodInfo? ensureMethod = typeof(RenderTargetCachePatch).GetMethod(
+            nameof(EnsureBackBufferBound), BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        if (ensureMethod is null)
+        {
+            return 0;
+        }
+
+        int patched = 0;
+        for (int i = 0; i + 2 < il.Instrs.Count; i++)
+        {
+            Mono.Cecil.Cil.Instruction getGd = il.Instrs[i];
+            Mono.Cecil.Cil.Instruction getBlack = il.Instrs[i + 1];
+            Mono.Cecil.Cil.Instruction clear = il.Instrs[i + 2];
+
+            if ((getGd.OpCode == CecilOpCodes.Call || getGd.OpCode == CecilOpCodes.Callvirt) &&
+                getGd.Operand is MethodReference gdMr &&
+                gdMr.Name == "get_GraphicsDevice" &&
+                getBlack.OpCode == CecilOpCodes.Call &&
+                getBlack.Operand is MethodReference blackMr &&
+                blackMr.Name == "get_Black" &&
+                blackMr.DeclaringType.FullName == "Microsoft.Xna.Framework.Color" &&
+                clear.OpCode == CecilOpCodes.Callvirt &&
+                clear.Operand is MethodReference clearMr &&
+                clearMr.Name == "Clear" &&
+                clearMr.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.GraphicsDevice" &&
+                clearMr.Parameters.Count == 1)
+            {
+                il.Instrs.Insert(i + 1, Mono.Cecil.Cil.Instruction.Create(CecilOpCodes.Dup));
+                il.Instrs.Insert(i + 2, Mono.Cecil.Cil.Instruction.Create(CecilOpCodes.Call, il.Import(ensureMethod)));
+                patched++;
+                _backbufferRestoreMatches++;
+                i += 4;
+            }
+        }
+
+        return patched;
+    }
+
+    internal static void EnsureBackBufferBound(GraphicsDevice? gd)
+    {
+        if (gd is null || gd.IsDisposed)
+        {
+            return;
+        }
+
+        if (HasRenderTargetCountField)
+        {
+            if (DeviceRenderTargetCountRef(gd) > 0)
+            {
+                gd.SetRenderTarget(null);
+            }
+        }
+        else if (gd.GetRenderTargets().Length > 0)
+        {
+            gd.SetRenderTarget(null);
+        }
     }
 
     private static bool TryPatchWallsAndBlacksEmptyTargets(ILContext il)
@@ -466,14 +539,9 @@ public static class RenderTargetCachePatch
             return false;
         }
 
-        if (netMode == 1)
-        {
-            // MP clients keep Liquid.numLiquid == 0 because the server simulates liquids;
-            // rely on mutation epoch + short bounded TTL instead of Liquid.numLiquid.
-            return unchecked(currentTick - cachedTick) < 15u;
-        }
-
-        return numLiquid == 0;
+        // Direct Main.tile edits in single-player do not always bump the mutation
+        // epoch. A short TTL keeps the cache useful while guaranteeing visibility.
+        return unchecked(currentTick - cachedTick) < 15u && (netMode == 1 || numLiquid == 0);
     }
 
     internal static bool HasZoomOrRangeChanged(
@@ -1137,6 +1205,7 @@ public static class RenderTargetCachePatch
         _calamityOnDrawLayerField = null;
         _calamityOnDrawLayerLateField = null;
         Interlocked.Exchange(ref _forcedRenderNowCount, 0);
+        _backbufferRestoreMatches = 0;
         ResetTransientState();
     }
 

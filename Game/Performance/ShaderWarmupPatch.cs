@@ -522,9 +522,16 @@ internal static class ShaderWarmupPatch
         BlendState prevBlend = device.BlendState;
         DepthStencilState prevDepth = device.DepthStencilState;
         RasterizerState prevRaster = device.RasterizerState;
+        Effect? prevPixelShader = Main.pixelShader;
 
         try
         {
+            prevTargets = device.GetRenderTargets();
+            if (prevTargets.Length > 0)
+            {
+                return;
+            }
+
             _target ??= new RenderTarget2D(device, 4, 4, false, SurfaceFormat.Color, DepthFormat.None);
             if (_pixel == null)
             {
@@ -535,7 +542,6 @@ internal static class ShaderWarmupPatch
                 ? SpriteEffectPassField?.GetValue(sb) as EffectPass
                 : null;
 
-            prevTargets = device.GetRenderTargets();
             device.SetRenderTarget(_target);
             device.Viewport = new Viewport(0, 0, 4, 4);
             device.BlendState = BlendState.AlphaBlend;
@@ -703,7 +709,7 @@ internal static class ShaderWarmupPatch
                 {
                     restoreSpritePass.Apply();
                 }
-                Main.pixelShader?.CurrentTechnique?.Passes[0]?.Apply();
+                prevPixelShader?.CurrentTechnique?.Passes[0]?.Apply();
             }
             catch
             {

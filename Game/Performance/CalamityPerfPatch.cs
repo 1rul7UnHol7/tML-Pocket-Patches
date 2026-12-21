@@ -86,6 +86,7 @@ internal static class CalamityPerfPatch
     internal static bool IsPixelationHookActive => _pixelationHookActive;
 
     // ---- GeneralParticleHandler state ----
+    private static readonly object ParticleSyncLock = new();
     private static Func<IList?>? _getActiveParticles;
     private static Func<IList?>? _getParticlesToKill;
     private static Func<IDictionary?>? _getSpawnNextFrame;
@@ -105,6 +106,10 @@ internal static class CalamityPerfPatch
     private static readonly HashSet<object> DeadParticlesSet = new(ReferenceEqualityComparer.Instance);
     private static readonly HashSet<object> KillParticlesSet = new(ReferenceEqualityComparer.Instance);
     private static readonly List<object> DeadCollectionCleanupScratch = new(16);
+    private static readonly List<(BlendState Blend, IList List)> DrawBlendScratch = new(4);
+    private static bool _drawBlendScratchInUse;
+    private static readonly List<(Effect Effect, BlendState Blend, IList List)> DrawShaderScratch = new(8);
+    private static bool _drawShaderScratchInUse;
 
     // ---- MetaballManager state ----
     private static IList? _metaballsList;
@@ -430,12 +435,17 @@ internal static class CalamityPerfPatch
                     DepthStencilState.None,
                     Main.Rasterizer,
                     null);
-                for (int i = 0; i < list.Count; i++)
+                try
                 {
-                    renderPrim(list[i], Main.spriteBatch, layerBit);
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        renderPrim(list[i], Main.spriteBatch, layerBit);
+                    }
                 }
-
-                Main.spriteBatch.End();
+                finally
+                {
+                    Main.spriteBatch.End();
+                }
                 PixelLayerHasContent[bit] = true;
             }
         }
@@ -607,6 +617,14 @@ internal static class CalamityPerfPatch
                 created.Add(new Hook(updateM, (VoidStaticHook)OnParticleHandlerUpdate, order));
                 count++;
             }
+
+            // 2d. Synchronize OnWorldUnload (runs on a TP worker during Save & Exit) with main-thread particle draws/updates.
+            MethodInfo? worldUnloadM = handlerType.GetMethod("OnWorldUnload", AnyFlags, null, Type.EmptyTypes, null);
+            if (worldUnloadM is not null)
+            {
+                created.Add(new Hook(worldUnloadM, (VoidInstanceHook)OnParticleHandlerWorldUnload, order));
+                count++;
+            }
         }
         catch (Exception ex)
         {
@@ -616,9 +634,97 @@ internal static class CalamityPerfPatch
         return count;
     }
 
+    private static void OnParticleHandlerWorldUnload(Action<object> orig, object self)
+    {
+        lock (ParticleSyncLock)
+        {
+            orig(self);
+        }
+    }
+
+    internal static void RunWithParticleSyncLock(Action action)
+    {
+        lock (ParticleSyncLock)
+        {
+            action();
+        }
+    }
+
+    internal static bool TrySnapshotBlendLists(IDictionary drawCollection, List<(BlendState Blend, IList List)> dst)
+    {
+        dst.Clear();
+        lock (ParticleSyncLock)
+        {
+            if (drawCollection.Count == 0)
+            {
+                return false;
+            }
+
+            try
+            {
+                IDictionaryEnumerator enumerator = drawCollection.GetEnumerator();
+                while (enumerator.MoveNext())
+                {
+                    if (enumerator.Key is BlendState blend && enumerator.Value is IList list && list.Count > 0)
+                    {
+                        dst.Add((blend, list));
+                    }
+                }
+            }
+            catch (InvalidOperationException)
+            {
+                // Concurrent Clear() on a background thread (e.g. world unload) invalidated the enumerator.
+                dst.Clear();
+                return false;
+            }
+        }
+
+        return dst.Count > 0;
+    }
+
+    internal static bool TrySnapshotShaderLists(IDictionary shaderMap, List<(Effect Effect, BlendState Blend, IList List)> dst)
+    {
+        dst.Clear();
+        lock (ParticleSyncLock)
+        {
+            if (shaderMap.Count == 0)
+            {
+                return false;
+            }
+
+            try
+            {
+                IDictionaryEnumerator shaderEnum = shaderMap.GetEnumerator();
+                while (shaderEnum.MoveNext())
+                {
+                    if (shaderEnum.Key is not Effect effect || shaderEnum.Value is not IDictionary blendMap || blendMap.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    IDictionaryEnumerator blendEnum = blendMap.GetEnumerator();
+                    while (blendEnum.MoveNext())
+                    {
+                        if (blendEnum.Key is BlendState blend && blendEnum.Value is IList list && list.Count > 0)
+                        {
+                            dst.Add((effect, blend, list));
+                        }
+                    }
+                }
+            }
+            catch (InvalidOperationException)
+            {
+                dst.Clear();
+                return false;
+            }
+        }
+
+        return dst.Count > 0;
+    }
+
     private static void DrawParticleCollectionFast(IDictionary? drawCollection, int drawLayer, bool pixelated)
     {
-        if (drawCollection is null || drawCollection.Count == 0)
+        if (drawCollection is null)
         {
             return;
         }
@@ -630,93 +736,116 @@ internal static class CalamityPerfPatch
             return;
         }
 
-        bool scissorPrepared = false;
-        RasterizerState? isolatedRaster = null;
-
-        IDictionaryEnumerator enumerator = drawCollection.GetEnumerator();
-        while (enumerator.MoveNext())
+        bool usingSharedScratch = !_drawBlendScratchInUse;
+        List<(BlendState Blend, IList List)> snapshot = usingSharedScratch ? DrawBlendScratch : new List<(BlendState, IList)>(4);
+        if (usingSharedScratch)
         {
-            if (enumerator.Key is not BlendState blend || enumerator.Value is not IList list || list.Count == 0)
+            _drawBlendScratchInUse = true;
+        }
+
+        try
+        {
+            if (!TrySnapshotBlendLists(drawCollection, snapshot))
             {
-                continue;
+                return;
             }
 
-            int listCount = list.Count;
-            bool hasAnyAtLayer = false;
-            for (int i = 0; i < listCount; i++)
+            bool scissorPrepared = false;
+            RasterizerState? isolatedRaster = null;
+
+            for (int entryIdx = 0; entryIdx < snapshot.Count; entryIdx++)
             {
-                object? p = list[i];
-                if (p is not null && getLayer(p) == drawLayer)
+                (BlendState blend, IList list) = snapshot[entryIdx];
+                int listCount = list.Count;
+                bool hasAnyAtLayer = false;
+                for (int i = 0; i < listCount && i < list.Count; i++)
                 {
-                    hasAnyAtLayer = true;
-                    break;
+                    object? p = list[i];
+                    if (p is not null && getLayer(p) == drawLayer)
+                    {
+                        hasAnyAtLayer = true;
+                        break;
+                    }
                 }
-            }
 
-            if (!hasAnyAtLayer)
-            {
-                continue;
-            }
-
-            if (pixelated)
-            {
-                Action<Action<Matrix>, int, BlendState?>? addDrawer = _addPixelatedDrawer;
-                if (addDrawer is null)
+                if (!hasAnyAtLayer)
                 {
                     continue;
                 }
 
-                IList capturedList = list;
-                int capturedLayer = drawLayer;
-                addDrawer(_ =>
+                if (pixelated)
                 {
-                    int n = capturedList.Count;
-                    for (int i = 0; i < n; i++)
+                    Action<Action<Matrix>, int, BlendState?>? addDrawer = _addPixelatedDrawer;
+                    if (addDrawer is null)
                     {
-                        object? p = capturedList[i];
-                        if (p is not null && getLayer(p) == capturedLayer)
+                        continue;
+                    }
+
+                    IList capturedList = list;
+                    int capturedLayer = drawLayer;
+                    addDrawer(_ =>
+                    {
+                        int n = capturedList.Count;
+                        for (int i = 0; i < n && i < capturedList.Count; i++)
+                        {
+                            object? p = capturedList[i];
+                            if (p is not null && getLayer(p) == capturedLayer)
+                            {
+                                drawInst(p);
+                            }
+                        }
+                    }, drawLayer, blend);
+                    continue;
+                }
+
+                if (!scissorPrepared)
+                {
+                    scissorPrepared = true;
+                    isolatedRaster = Main.Rasterizer.CullMode == CullMode.CullClockwiseFace
+                        ? IsolatedCullClockwiseScreen
+                        : IsolatedCullCounterClockwiseScreen;
+                    Main.graphics.GraphicsDevice.ScissorRectangle = Main.graphics.GraphicsDevice.Viewport.Bounds;
+                }
+
+                Main.spriteBatch.Begin(
+                    SpriteSortMode.Deferred,
+                    blend,
+                    SamplerState.LinearClamp,
+                    DepthStencilState.None,
+                    isolatedRaster,
+                    null,
+                    Main.GameViewMatrix.TransformationMatrix);
+                try
+                {
+                    for (int i = 0; i < listCount && i < list.Count; i++)
+                    {
+                        object? p = list[i];
+                        if (p is not null && getLayer(p) == drawLayer)
                         {
                             drawInst(p);
                         }
                     }
-                }, drawLayer, blend);
-                continue;
-            }
-
-            if (!scissorPrepared)
-            {
-                scissorPrepared = true;
-                isolatedRaster = Main.Rasterizer.CullMode == CullMode.CullClockwiseFace
-                    ? IsolatedCullClockwiseScreen
-                    : IsolatedCullCounterClockwiseScreen;
-                Main.graphics.GraphicsDevice.ScissorRectangle = Main.graphics.GraphicsDevice.Viewport.Bounds;
-            }
-
-            Main.spriteBatch.Begin(
-                SpriteSortMode.Deferred,
-                blend,
-                SamplerState.LinearClamp,
-                DepthStencilState.None,
-                isolatedRaster,
-                null,
-                Main.GameViewMatrix.TransformationMatrix);
-            for (int i = 0; i < listCount; i++)
-            {
-                object? p = list[i];
-                if (p is not null && getLayer(p) == drawLayer)
+                }
+                finally
                 {
-                    drawInst(p);
+                    Main.spriteBatch.End();
                 }
             }
-
-            Main.spriteBatch.End();
+        }
+        finally
+        {
+            snapshot.Clear();
+            if (usingSharedScratch)
+            {
+                _drawBlendScratchInUse = false;
+            }
         }
     }
 
     private static void DrawParticlesWithShadersFast(int drawLayer)
     {
         IDictionary? shaderMap = _getParticlesToDrawCustomShader?.Invoke();
-        if (shaderMap is null || shaderMap.Count == 0)
+        if (shaderMap is null)
         {
             return;
         }
@@ -729,26 +858,26 @@ internal static class CalamityPerfPatch
             return;
         }
 
-        IDictionaryEnumerator shaderEnum = shaderMap.GetEnumerator();
-        while (shaderEnum.MoveNext())
+        bool usingSharedScratch = !_drawShaderScratchInUse;
+        List<(Effect Effect, BlendState Blend, IList List)> snapshot = usingSharedScratch ? DrawShaderScratch : new List<(Effect, BlendState, IList)>(8);
+        if (usingSharedScratch)
         {
-            if (shaderEnum.Key is not Effect effect || shaderEnum.Value is not IDictionary blendMap || blendMap.Count == 0)
+            _drawShaderScratchInUse = true;
+        }
+
+        try
+        {
+            if (!TrySnapshotShaderLists(shaderMap, snapshot))
             {
-                continue;
+                return;
             }
 
-            IDictionaryEnumerator blendEnum = blendMap.GetEnumerator();
-            while (blendEnum.MoveNext())
+            for (int entryIdx = 0; entryIdx < snapshot.Count; entryIdx++)
             {
-                if (blendEnum.Key is not BlendState blend || blendEnum.Value is not IList list || list.Count == 0)
-                {
-                    // Vanilla Calamity mistakenly had `return;` here, dropping all subsequent custom-shader particles!
-                    continue;
-                }
-
+                (Effect effect, BlendState blend, IList list) = snapshot[entryIdx];
                 int listCount = list.Count;
                 int firstMatch = -1;
-                for (int i = 0; i < listCount; i++)
+                for (int i = 0; i < listCount && i < list.Count; i++)
                 {
                     object? p = list[i];
                     if (p is not null && getLayer(p) == drawLayer)
@@ -771,17 +900,30 @@ internal static class CalamityPerfPatch
                     RasterizerState.CullNone,
                     effect,
                     Main.GameViewMatrix.TransformationMatrix);
-                for (int i = firstMatch; i < listCount; i++)
+                try
                 {
-                    object? p = list[i];
-                    if (p is not null && getLayer(p) == drawLayer)
+                    for (int i = firstMatch; i < listCount && i < list.Count; i++)
                     {
-                        prepShader(p, effect);
-                        drawInst(p);
+                        object? p = list[i];
+                        if (p is not null && getLayer(p) == drawLayer)
+                        {
+                            prepShader(p, effect);
+                            drawInst(p);
+                        }
                     }
                 }
-
-                Main.spriteBatch.End();
+                finally
+                {
+                    Main.spriteBatch.End();
+                }
+            }
+        }
+        finally
+        {
+            snapshot.Clear();
+            if (usingSharedScratch)
+            {
+                _drawShaderScratchInUse = false;
             }
         }
     }
@@ -793,113 +935,116 @@ internal static class CalamityPerfPatch
             return;
         }
 
-        IList? active = _getActiveParticles?.Invoke();
-        IList? toKill = _getParticlesToKill?.Invoke();
-        Action<object, bool, int>? spawn = _spawnParticle;
-        Func<object, bool>? stepDead = _stepAndCheckParticleDead;
-        if (active is null || toKill is null || spawn is null || stepDead is null)
+        lock (ParticleSyncLock)
         {
-            orig();
-            return;
-        }
-
-        DrainSpawnQueue(_getSpawnNextFrame?.Invoke(), pixelated: false, spawn);
-        DrainSpawnQueue(_getSpawnNextFramePixelated?.Invoke(), pixelated: true, spawn);
-
-        int count = active.Count;
-        if (count == 0)
-        {
-            if (toKill.Count > 0)
+            IList? active = _getActiveParticles?.Invoke();
+            IList? toKill = _getParticlesToKill?.Invoke();
+            Action<object, bool, int>? spawn = _spawnParticle;
+            Func<object, bool>? stepDead = _stepAndCheckParticleDead;
+            if (active is null || toKill is null || spawn is null || stepDead is null)
             {
-                toKill.Clear();
+                orig();
+                return;
             }
 
-            return;
-        }
+            DrainSpawnQueue(_getSpawnNextFrame?.Invoke(), pixelated: false, spawn);
+            DrainSpawnQueue(_getSpawnNextFramePixelated?.Invoke(), pixelated: true, spawn);
 
-        // Note: particle.Update() may enqueue into particlesToKill, so collect kill set after update loop.
-        bool anyDeadByLifetime = false;
-        DeadParticlesSet.Clear();
-        for (int i = 0; i < count; i++)
-        {
-            object? p = active[i];
-            if (p is null)
+            int count = active.Count;
+            if (count == 0)
             {
-                anyDeadByLifetime = true;
-                continue;
-            }
-
-            if (stepDead(p))
-            {
-                DeadParticlesSet.Add(p);
-                anyDeadByLifetime = true;
-            }
-        }
-
-        int killCount = toKill.Count;
-        bool hasKills = killCount > 0;
-        if (hasKills)
-        {
-            KillParticlesSet.Clear();
-            for (int i = 0; i < killCount; i++)
-            {
-                object? kp = toKill[i];
-                if (kp is not null)
+                if (toKill.Count > 0)
                 {
-                    KillParticlesSet.Add(kp);
-                    DeadParticlesSet.Add(kp);
+                    toKill.Clear();
                 }
-            }
-        }
 
-        if (anyDeadByLifetime || hasKills)
-        {
-            // O(N) compaction of activeParticles (may have grown if Update spawned particles).
-            int totalNow = active.Count;
-            int write = 0;
-            for (int i = 0; i < totalNow; i++)
+                return;
+            }
+
+            // Note: particle.Update() may enqueue into particlesToKill, so collect kill set after update loop.
+            bool anyDeadByLifetime = false;
+            DeadParticlesSet.Clear();
+            for (int i = 0; i < count && i < active.Count; i++)
             {
                 object? p = active[i];
-                if (p is null || DeadParticlesSet.Contains(p))
+                if (p is null)
                 {
+                    anyDeadByLifetime = true;
                     continue;
                 }
 
-                if (write != i)
+                if (stepDead(p))
                 {
-                    active[write] = p;
+                    DeadParticlesSet.Add(p);
+                    anyDeadByLifetime = true;
                 }
-
-                write++;
             }
 
-            for (int i = totalNow - 1; i >= write; i--)
+            int killCount = toKill.Count;
+            bool hasKills = killCount > 0;
+            if (hasKills)
             {
-                active.RemoveAt(i);
-            }
-
-            if (DeadParticlesSet.Count > 0)
-            {
-                CompactBlendDict(_getParticlesToDraw?.Invoke(), DeadParticlesSet);
-                CompactBlendDict(_getParticlesToDrawPixelated?.Invoke(), DeadParticlesSet);
-                IDictionary? shaderDict = _getParticlesToDrawCustomShader?.Invoke();
-                if (shaderDict is not null && shaderDict.Count > 0)
+                KillParticlesSet.Clear();
+                for (int i = 0; i < killCount && i < toKill.Count; i++)
                 {
-                    IDictionaryEnumerator e = shaderDict.GetEnumerator();
-                    while (e.MoveNext())
+                    object? kp = toKill[i];
+                    if (kp is not null)
                     {
-                        CompactBlendDict(e.Value as IDictionary, DeadParticlesSet);
+                        KillParticlesSet.Add(kp);
+                        DeadParticlesSet.Add(kp);
                     }
                 }
             }
 
-            DeadParticlesSet.Clear();
-            KillParticlesSet.Clear();
-        }
+            if (anyDeadByLifetime || hasKills)
+            {
+                // O(N) compaction of activeParticles (may have grown if Update spawned particles).
+                int totalNow = active.Count;
+                int write = 0;
+                for (int i = 0; i < totalNow; i++)
+                {
+                    object? p = active[i];
+                    if (p is null || DeadParticlesSet.Contains(p))
+                    {
+                        continue;
+                    }
 
-        if (toKill.Count > 0)
-        {
-            toKill.Clear();
+                    if (write != i)
+                    {
+                        active[write] = p;
+                    }
+
+                    write++;
+                }
+
+                for (int i = totalNow - 1; i >= write; i--)
+                {
+                    active.RemoveAt(i);
+                }
+
+                if (DeadParticlesSet.Count > 0)
+                {
+                    CompactBlendDict(_getParticlesToDraw?.Invoke(), DeadParticlesSet);
+                    CompactBlendDict(_getParticlesToDrawPixelated?.Invoke(), DeadParticlesSet);
+                    IDictionary? shaderDict = _getParticlesToDrawCustomShader?.Invoke();
+                    if (shaderDict is not null && shaderDict.Count > 0)
+                    {
+                        IDictionaryEnumerator e = shaderDict.GetEnumerator();
+                        while (e.MoveNext())
+                        {
+                            CompactBlendDict(e.Value as IDictionary, DeadParticlesSet);
+                        }
+                    }
+                }
+
+                DeadParticlesSet.Clear();
+                KillParticlesSet.Clear();
+            }
+
+            if (toKill.Count > 0)
+            {
+                toKill.Clear();
+            }
         }
     }
 
@@ -1823,6 +1968,10 @@ internal static class CalamityPerfPatch
         DeadParticlesSet.Clear();
         KillParticlesSet.Clear();
         DeadCollectionCleanupScratch.Clear();
+        DrawBlendScratch.Clear();
+        _drawBlendScratchInUse = false;
+        DrawShaderScratch.Clear();
+        _drawShaderScratchInUse = false;
 
         _metaballsList = null;
         _getMetaballAnythingToDraw = null;

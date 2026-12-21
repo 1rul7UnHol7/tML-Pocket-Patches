@@ -89,6 +89,8 @@ internal static class LazyTexturesPatch
     private static readonly MethodInfo? TextureDisposeMethod = typeof(Texture).GetMethod("Dispose", BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(bool) }, null);
     private static readonly bool HasModifiedSamplersField =
         typeof(GraphicsDevice).GetField("modifiedSamplers", BindingFlags.Instance | BindingFlags.NonPublic)?.FieldType == typeof(bool[]);
+    private static readonly FieldInfo? ModifiedVertexSamplersField =
+        typeof(GraphicsDevice).GetField("modifiedVertexSamplers", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly MethodInfo? SubmitMethod = typeof(Asset<Texture2D>).GetMethod("SubmitLoadedContent", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly MethodInfo? SetStateMethod = typeof(Asset<Texture2D>).GetMethod("set_State", AnyFlags);
     private static readonly MethodInfo? SetWaitMethod = typeof(Asset<Texture2D>).GetMethod("set_Wait", AnyFlags);
@@ -507,6 +509,8 @@ internal static class LazyTexturesPatch
         bool resolvedAny = false;
         TextureCollection textures = gd.Textures;
         bool[]? modified = HasModifiedSamplersField ? ModifiedSamplersRef(gd) : null;
+        TextureCollection vertexTextures = gd.VertexTextures;
+        bool[]? modifiedVertex = ModifiedVertexSamplersField?.GetValue(gd) as bool[];
         int limit = modified is not null ? modified.Length : 16;
 
         for (int i = 0; i < limit; i++)
@@ -530,7 +534,25 @@ internal static class LazyTexturesPatch
             }
         }
 
-        if (resolvedAny && modified is not null && modified.Length > 0)
+        bool resolvedVertex = false;
+        if (modifiedVertex is not null)
+        {
+            int vertexLimit = Math.Min(modifiedVertex.Length, 4);
+            for (int i = 0; i < vertexLimit; i++)
+            {
+                if (!modifiedVertex[i]) continue;
+                Texture? tex = vertexTextures[i];
+                if (tex is null || TextureHandleRef(tex) != _sentinelHandle) continue;
+                Texture resolved = Bind(tex);
+                if (!ReferenceEquals(resolved, tex))
+                {
+                    vertexTextures[i] = resolved;
+                    resolvedVertex = true;
+                }
+            }
+        }
+
+        if ((resolvedAny || resolvedVertex) && modified is not null && modified.Length > 0)
         {
             // OPENGL_CreateTexture2D binds newly created textures to GL_TEXTURE0; ensure slot 0 is re-bound.
             modified[0] = true;
@@ -713,13 +735,12 @@ internal static class LazyTexturesPatch
             Repository = mod.Assets,
         };
 
-        SubmitLoadedContentFast(asset, standIn, mod.RootContentSource);
-        SetAssetWaitFast(asset, () => Resolve(entry));
-
         lock (Gate)
         {
             StandIns[standIn] = entry;
             Volatile.Write(ref _unresolvedStandInCount, StandIns.Count);
+            SetAssetWaitFast(asset, () => Resolve(entry));
+            SubmitLoadedContentFast(asset, standIn, mod.RootContentSource);
         }
 
         return asset;
@@ -1197,7 +1218,7 @@ internal static class LazyTexturesPatch
                 try
                 {
                     MethodBase? method = module.ResolveMethod(tokens[i]);
-                    if (method is not null && !method.ContainsGenericParameters)
+                    if (method is not null)
                     {
                         found.Add(method);
                     }
@@ -1337,15 +1358,10 @@ internal static class LazyTexturesPatch
 
             foreach (TypeDefinitionHandle th in md.TypeDefinitions)
             {
-                if (IsGeneric(md, th))
-                {
-                    continue;
-                }
-
                 foreach (MethodDefinitionHandle mh in md.GetTypeDefinition(th).GetMethods())
                 {
                     System.Reflection.Metadata.MethodDefinition def = md.GetMethodDefinition(mh);
-                    if (def.RelativeVirtualAddress == 0 || def.GetGenericParameters().Count > 0)
+                    if (def.RelativeVirtualAddress == 0)
                     {
                         continue;
                     }

@@ -94,6 +94,8 @@ internal static class GpuBandwidthFastPathPatch
     private static extern ref bool[] DeviceModifiedVertexSamplersRef(GraphicsDevice dev);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "renderTargetCount")]
     private static extern ref int DeviceRenderTargetCountRef(GraphicsDevice dev);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "renderTargetBindings")]
+    private static extern ref RenderTargetBinding[] DeviceRenderTargetBindingsRef(GraphicsDevice dev);
 
     private static GraphicsDevice? _lastRasterDevice;
     private static RasterizerState? _lastRasterState;
@@ -102,6 +104,9 @@ internal static class GpuBandwidthFastPathPatch
     private static bool _lastScissor;
     private static bool _lastMsaa;
     private static bool _lastRtBound;
+    private static object? _lastRenderTarget;
+    private static int _lastViewportHeight;
+    private static Rectangle _lastScissorRectangle;
 
     // ---- #25 TileBatch identity index cache ----
     private sealed class TileBatchSortState
@@ -634,6 +639,10 @@ internal static class GpuBandwidthFastPathPatch
                 rs is not null &&
                 ReferenceEquals(rs, _lastRasterState) &&
                 rtBound == _lastRtBound &&
+                _lastViewportHeight == dev.Viewport.Height &&
+                _lastScissorRectangle == dev.ScissorRectangle &&
+                ReferenceEquals(_lastRenderTarget, rtBound && DeviceRenderTargetCountRef(dev) > 0
+                    ? DeviceRenderTargetBindingsRef(dev)[0].RenderTarget : null) &&
                 rs.CullMode == _lastCullMode &&
                 rs.FillMode == _lastFillMode &&
                 rs.ScissorTestEnable == _lastScissor &&
@@ -672,6 +681,10 @@ internal static class GpuBandwidthFastPathPatch
             _lastRasterDevice = dev;
             _lastRasterState = applied;
             _lastRtBound = DeviceRenderTargetCountRef(dev) > 0;
+            _lastViewportHeight = dev.Viewport.Height;
+            _lastScissorRectangle = dev.ScissorRectangle;
+            _lastRenderTarget = _lastRtBound && DeviceRenderTargetBindingsRef(dev).Length > 0
+                ? DeviceRenderTargetBindingsRef(dev)[0].RenderTarget : null;
             _lastCullMode = applied.CullMode;
             _lastFillMode = applied.FillMode;
             _lastScissor = applied.ScissorTestEnable;

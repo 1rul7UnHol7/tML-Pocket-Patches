@@ -181,11 +181,10 @@ internal static class FullscreenPresentPatch
             isEgl = false;
             _cachedDisplayWidth = width;
             _cachedDisplayHeight = height;
-            if (allowLockSdlGpu && _surfaceBackend == SurfaceBackend.Unknown)
-            {
-                _surfaceBackend = SurfaceBackend.SdlGpu;
-                _nextDisplayPollTickMs = nowTickMs + DisplaySizePollIntervalMs;
-            }
+            // Keep probing EGL after a transient resume/rotation failure. A
+            // single EGL_NO_SURFACE result must not permanently lock SDL_GPU.
+            _surfaceBackend = SurfaceBackend.Unknown;
+            _nextDisplayPollTickMs = nowTickMs + EglSizePollIntervalMs;
 
             return true;
         }

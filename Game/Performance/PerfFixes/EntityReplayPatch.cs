@@ -48,6 +48,12 @@ internal static class EntityReplayPatch
         public Vector2 Anchor;
         public float Rotation;
         public float OffY;
+        public float ProjectileScale;
+        public int ProjectileAlpha;
+        public int ProjectileFrame;
+        public int ProjectileDirection;
+        public int ProjectileSpriteDirection;
+        public Vector2 ProjectileZoom;
         public float Limit;
         public VertexPositionColorTexture[] Vertices = new VertexPositionColorTexture[16];
         public Texture2D[] Textures = new Texture2D[4];
@@ -75,7 +81,8 @@ internal static class EntityReplayPatch
     private readonly record struct PlayerLook(
         int Direction, float GravDir, int Body, int Leg, int Head,
         bool Immune, int ImmuneAlpha, int ItemAnimation, float ItemRotation, float FullRotation,
-        int Mount, int HeldProj, int HeldItem, int WingFrame, bool Dead,
+        int Mount, int HeldProj, int HeldItem, int WingFrame, int HeadArmor, int BodyArmor, int LegArmor,
+        int HeadDye, int BodyDye, int LegDye, bool Dead,
         float Stealth, float OffY, float Rotation, Vector2 RotationOrigin,
         float Shadow, float Alpha, float Scale, bool HeadOnly);
 
@@ -545,12 +552,19 @@ internal static class EntityReplayPatch
         _projFrames[i] = _frame;
 
         Vector2 anchor = proj.position - Main.screenPosition;
-        Projectile? trail = ProjectileID.Sets.TrailingMode[proj.type] >= 0 ? proj : null;
+        Projectile? trail = proj.oldPos is { Length: > 0 } && proj.oldPos[0] != Vector2.Zero ? proj : null;
         float rotation = proj.rotation;
-        if (TryReplayEntity(shot, proj.type, anchor, rotation, 0f, trail))
+        if (TryReplayEntity(shot, proj.type, anchor, rotation, 0f, trail, proj))
         {
             return;
         }
+
+        shot.ProjectileScale = proj.scale;
+        shot.ProjectileAlpha = proj.alpha;
+        shot.ProjectileFrame = proj.frame;
+        shot.ProjectileDirection = proj.direction;
+        shot.ProjectileSpriteDirection = proj.spriteDirection;
+        shot.ProjectileZoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
 
         Vector2 center = proj.Center - Main.screenPosition;
         int type = proj.type;
@@ -614,10 +628,18 @@ internal static class EntityReplayPatch
         return true;
     }
 
-    private static bool TryReplayEntity(EntityShot shot, int type, Vector2 anchor, float rotation, float offY, Projectile? trail)
+    private static bool TryReplayEntity(EntityShot shot, int type, Vector2 anchor, float rotation, float offY, Projectile? trail, Projectile? key = null)
     {
         if (!shot.Valid || shot.Tick != Main.GameUpdateCount || shot.Split != HighFpsFramePatch.TickSplitCompleted ||
             shot.Type != type || shot.Frame == _frame || Main.gamePaused)
+        {
+            return false;
+        }
+
+        if (key is not null &&
+            (key.scale != shot.ProjectileScale || key.alpha != shot.ProjectileAlpha || key.frame != shot.ProjectileFrame ||
+             key.direction != shot.ProjectileDirection || key.spriteDirection != shot.ProjectileSpriteDirection ||
+             (Main.GameViewMatrix?.Zoom ?? Vector2.One) != shot.ProjectileZoom))
         {
             return false;
         }
@@ -706,6 +728,12 @@ internal static class EntityReplayPatch
         }
 
         int k = NumSprites(batch) - r.Start;
+        // A culled or procedural draw has no SpriteBatch vertices. Retry it after
+        // camera movement instead of making an empty replay valid.
+        if (k <= 0)
+        {
+            return;
+        }
         if (shot.Vertices.Length < k * 4)
         {
             shot.Vertices = new VertexPositionColorTexture[Math.Max(k * 4, shot.Vertices.Length * 2)];
@@ -788,7 +816,9 @@ internal static class EntityReplayPatch
         new(player.direction, player.gravDir, player.bodyFrame.Y, player.legFrame.Y, player.headFrame.Y,
             player.immune, player.immuneAlpha, player.itemAnimation, player.itemRotation, player.fullRotation,
             player.mount.Active ? player.mount.Type : -1, player.heldProj, player.HeldItem?.type ?? 0,
-            player.wingFrame, player.dead, player.stealth, player.gfxOffY, rotation, rotationOrigin, shadow, alpha, scale, headOnly);
+            player.wingFrame, player.armor[0]?.type ?? 0, player.armor[1]?.type ?? 0, player.armor[2]?.type ?? 0,
+            player.dye[0]?.type ?? 0, player.dye[1]?.type ?? 0, player.dye[2]?.type ?? 0, player.dead, player.stealth,
+            player.gfxOffY, rotation, rotationOrigin, shadow, alpha, scale, headOnly);
 
     private static bool TryReplayPlayer(Player player, Vector2 position, float rotation, Vector2 rotationOrigin, float shadow, float alpha, float scale, bool headOnly)
     {
@@ -872,8 +902,8 @@ internal static class EntityReplayPatch
         {
             shot.Info = info;
             // Avoid aliasing LegacyPlayerRenderer's mutable shared DustCache/GoreCache across players.
-            shot.Info.DustCache = EmptyIntCache;
-            shot.Info.GoreCache = EmptyIntCache;
+            shot.Info.DustCache = new List<int>();
+            shot.Info.GoreCache = new List<int>();
             shot.Data.Clear();
             shot.Data.AddRange(info.DrawDataCache);
             shot.Look = _pendingLook;
@@ -911,8 +941,8 @@ internal static class EntityReplayPatch
         PlayerDrawSet info = shot.Info;
         Vector2 world = position - shot.Position;
         info.DrawDataCache = ReplayedPlayerData;
-        info.DustCache = EmptyIntCache;
-        info.GoreCache = EmptyIntCache;
+        info.DustCache = new List<int>();
+        info.GoreCache = new List<int>();
         info.Position += world;
         info.ItemLocation += world;
 

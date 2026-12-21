@@ -768,7 +768,10 @@ internal static class TextAndUiFastPathPatch
 
     private static void OnCachedModifyInterfaceLayers(ModifyLayersOrig orig, List<GameInterfaceLayer> layers)
     {
-        if (Main.gameMenu || Main.gamePaused || Main.playerInventory || Main.inFancyUI)
+        if (Main.gameMenu || Main.gamePaused || Main.playerInventory || Main.inFancyUI ||
+            Main.mapFullscreen || Main.ingameOptionsWindow || Main.editChest || Main.editSign ||
+            !string.IsNullOrEmpty(Main.npcChatText) ||
+            (Main.player is not null && Main.myPlayer >= 0 && Main.myPlayer < Main.player.Length && Main.player[Main.myPlayer].chest >= 0))
         {
             _cachedLayerTick = uint.MaxValue;
             orig(layers);

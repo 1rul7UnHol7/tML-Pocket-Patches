@@ -404,6 +404,8 @@ internal static class EntityHookDispatchPatch
             !((uint)npc.type < (uint)Terraria.ID.NPCID.Sets.ShouldBeCountedAsBoss.Length &&
               Terraria.ID.NPCID.Sets.ShouldBeCountedAsBoss[npc.type]) &&
             npc.realLife < 0 &&
+            npc.ai[0] == 0f && npc.ai[1] == 0f &&
+            npc.ModNPC is null &&
             !npc.townNPC &&
             IsOutsideViewport(npc.position, npc.width, npc.height, _drawEffectsMargin))
         {

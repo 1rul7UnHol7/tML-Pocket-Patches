@@ -903,7 +903,7 @@ internal static class ModPackFixesOtherMods
             "WeaponDialogue" => _starsWeapon,
             _ => null,
         };
-        if (getter is null) return true;
+        if (getter is null) return false;
 
         IList archive = getter(Main.LocalPlayer.GetModPlayer(_starsArchiveTemplate));
         for (int i = 0; i < archive.Count; i++)
