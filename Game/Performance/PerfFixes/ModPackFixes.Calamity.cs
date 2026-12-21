@@ -111,11 +111,10 @@ internal static class ModPackFixesCalamity
     private static Func<Color[], Color>? _entropyCountBossbarColor;
     private static readonly HashSet<int> EntropyBossbarTried = new();
 
-    // ---- CalamityOverhaul: StrokeRotation & EmptyAmmoItem ----
+    // ---- CalamityOverhaul: StrokeRotation ----
     private static int _strokeLastBits = int.MinValue;
     private static float _strokeLastCos = 1f;
     private static float _strokeLastSin;
-    private static Item? _sharedEmptyAmmo;
 
     internal static int Install(List<IDisposable> created, DetourConfig order)
     {
@@ -134,7 +133,7 @@ internal static class ModPackFixesCalamity
         count += ModPackFixesCoordinator.Try("Entropy.OverlayPaths", () => ApplyOverlayPaths(created, order));
         count += ModPackFixesCoordinator.Try("Entropy.BossbarColors", () => ApplyEntropyBossbarColors(created, order));
         count += ModPackFixesCoordinator.Try("Overhaul.StrokeRotation", () => ApplyOverhaulStrokeRotation(created, order));
-        count += ModPackFixesCoordinator.Try("Overhaul.EmptyAmmoItem", () => ApplyOverhaulEmptyAmmoItem(created, order));
+        // Keep Overhaul's new Item() per TargetLockAmmo field. The item escapes to the mod.
         return count;
     }
 
@@ -186,7 +185,6 @@ internal static class ModPackFixesCalamity
         EntropyBossbarTried.Clear();
 
         _strokeLastBits = int.MinValue;
-        _sharedEmptyAmmo = null;
     }
 
     // ---- 1. PolarityPulses ----
@@ -1134,40 +1132,4 @@ internal static class ModPackFixesCalamity
             center.X + spun.X * _strokeLastCos - spun.Y * _strokeLastSin,
             center.Y + spun.X * _strokeLastSin + spun.Y * _strokeLastCos);
     }
-
-    // ---- 15. CalamityOverhaul EmptyAmmoItem ----
-    private static bool ApplyOverhaulEmptyAmmoItem(List<IDisposable> created, DetourConfig order)
-    {
-        MethodInfo? target = ModPackFixesCoordinator.FindMethod("CalamityOverhaul", "CalamityOverhaul.Content.CWRItem", "PreSetDefaults", new[] { typeof(Item) });
-        if (target is null || !target.IsStatic) return false;
-
-        GuardedHookResult res = IlConflictGuard.TryInstallILHook(
-            "PerfFixes.Overhaul.EmptyAmmoItem",
-            target,
-            il =>
-            {
-                var c = new ILCursor(il);
-                int replaced = 0;
-                FieldReference? fld = null;
-                while (c.TryGotoNext(MoveType.Before,
-                    i => i.MatchNewobj<Item>(),
-                    i => i.MatchStfld(out fld) && fld.Name == "TargetLockAmmo"))
-                {
-                    c.Next!.OpCode = CecilOpCodes.Call;
-                    c.Next.Operand = il.Import(typeof(ModPackFixesCalamity).GetMethod(nameof(GetSharedEmptyAmmo), AnyFlags)!);
-                    replaced++;
-                }
-                return replaced == 1;
-            },
-            config: order);
-
-        if (res.Hook is not null)
-        {
-            created.Add(res.Hook);
-            return true;
-        }
-        return false;
-    }
-
-    private static Item GetSharedEmptyAmmo() => _sharedEmptyAmmo ??= new Item();
 }

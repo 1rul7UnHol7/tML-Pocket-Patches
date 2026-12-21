@@ -58,12 +58,14 @@ internal static class HighFpsFramePatch
     private static Func<LightingEngine, int>? _blurGetState;
     private static Action<LightingEngine>? _blurDecay;
     private static Action<LightingEngine>? _blurPerFrameLights;
-    private static EngineOrig? _blurPresent;
     private static volatile bool _blurInFlight;
     private static readonly ManualResetEventSlim BlurDone = new(initialState: true);
     private static Exception? _blurFault;
     private static LightingEngine? _blurOwner;
     private static volatile bool _blurActive;
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "Present")]
+    private static extern void PresentSettledBlur(LightingEngine engine);
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_workingLightMap")]
     private static extern ref LightMap? BlurWorkingLightMapRef(LightingEngine engine);
@@ -386,7 +388,6 @@ internal static class HighFpsFramePatch
 
     private static void OnHoldPresent(EngineOrig orig, LightingEngine self)
     {
-        _blurPresent ??= orig;
         if (!_blurInFlight || !ReferenceEquals(_blurOwner, self))
         {
             orig(self);
@@ -415,6 +416,7 @@ internal static class HighFpsFramePatch
             BlurDone.Wait();
         }
 
+        LightingEngine owner = _blurOwner ?? self;
         _blurInFlight = false;
         _blurOwner = null;
         if (_blurFault is not null)
@@ -423,7 +425,9 @@ internal static class HighFpsFramePatch
             _blurFault = null;
         }
 
-        _blurPresent?.Invoke(self);
+        // A second ProcessBlur can settle the first before OnHoldPresent has
+        // ever run. The latch is now open, so call the engine directly.
+        PresentSettledBlur(owner);
     }
 
     private static void OnDropBlur(EngineOrig orig, LightingEngine self)
@@ -836,7 +840,6 @@ internal static class HighFpsFramePatch
 
         WaitBlurDone();
         _blurActive = false;
-        _blurPresent = null;
         _blurDecay = null;
         _blurPerFrameLights = null;
         _blurGetState = null;

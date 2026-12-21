@@ -88,7 +88,7 @@ internal static partial class EngineFastPathPatch
     private delegate void MessageBufferGetDataOrig(MessageBuffer self, int start, int length, out int messageType);
     private delegate void MessageBufferGetDataHook(MessageBufferGetDataOrig orig, MessageBuffer self, int start, int length, out int messageType);
 
-    private readonly struct MapHeadCacheKey : IEquatable<MapHeadCacheKey>
+    internal readonly struct MapHeadCacheKey : IEquatable<MapHeadCacheKey>
     {
         public readonly int Head;
         public readonly int Hair;
@@ -103,6 +103,10 @@ internal static partial class EngineFastPathPatch
         public readonly float Stealth;
         public readonly uint BorderColor;
         public readonly int Face;
+        public readonly int Beard;
+        public readonly int FaceFlower;
+        public readonly int CBeard;
+        public readonly int CFaceFlower;
         public readonly int FaceHead;
         public readonly int CFace;
         public readonly int CFaceHead;
@@ -127,6 +131,10 @@ internal static partial class EngineFastPathPatch
             Stealth = p.stealth;
             BorderColor = borderColor.PackedValue;
             Face = p.face;
+            Beard = p.beard;
+            FaceFlower = p.faceFlower;
+            CBeard = p.cBeard;
+            CFaceFlower = p.cFaceFlower;
             FaceHead = p.faceHead;
             CFace = p.cFace;
             CFaceHead = p.cFaceHead;
@@ -151,6 +159,10 @@ internal static partial class EngineFastPathPatch
             Stealth == other.Stealth &&
             BorderColor == other.BorderColor &&
             Face == other.Face &&
+            Beard == other.Beard &&
+            FaceFlower == other.FaceFlower &&
+            CBeard == other.CBeard &&
+            CFaceFlower == other.CFaceFlower &&
             FaceHead == other.FaceHead &&
             CFace == other.CFace &&
             CFaceHead == other.CFaceHead &&
@@ -173,6 +185,10 @@ internal static partial class EngineFastPathPatch
             hc.Add(CHead);
             hc.Add(BorderColor);
             hc.Add(Face);
+            hc.Add(Beard);
+            hc.Add(FaceFlower);
+            hc.Add(CBeard);
+            hc.Add(CFaceFlower);
             hc.Add(FaceHead);
             hc.Add(ImmuneAlpha);
             return hc.ToHashCode();
@@ -296,6 +312,7 @@ internal static partial class EngineFastPathPatch
 
     internal static void OnWorldUnload()
     {
+        ResetNpcState();
         Array.Clear(MapHeadKeyValid, 0, MapHeadKeyValid.Length);
         Array.Clear(MapHeadLastRefreshTick, 0, MapHeadLastRefreshTick.Length);
         _lastMapHeadRenderer = null;

@@ -1065,24 +1065,28 @@ internal static class CalamityPerfPatch
 
             int layerVal = Convert.ToInt32(e.Key);
             // Queue<Particle> does not implement non-generic Dequeue; copy to scratch then Clear.
-            DeadCollectionCleanupScratch.Clear();
-            foreach (object? item in col)
+            try
             {
-                if (item is not null)
+                foreach (object? item in col)
                 {
-                    DeadCollectionCleanupScratch.Add(item);
+                    if (item is not null)
+                    {
+                        DeadCollectionCleanupScratch.Add(item);
+                    }
+                }
+
+                Action<object>? clearQueue = GetOrCompileQueueClear(col.GetType());
+                clearQueue?.Invoke(col);
+
+                for (int i = 0; i < DeadCollectionCleanupScratch.Count; i++)
+                {
+                    spawn(DeadCollectionCleanupScratch[i], pixelated, layerVal);
                 }
             }
-
-            Action<object>? clearQueue = GetOrCompileQueueClear(col.GetType());
-            clearQueue?.Invoke(col);
-
-            for (int i = 0; i < DeadCollectionCleanupScratch.Count; i++)
+            finally
             {
-                spawn(DeadCollectionCleanupScratch[i], pixelated, layerVal);
+                DeadCollectionCleanupScratch.Clear();
             }
-
-            DeadCollectionCleanupScratch.Clear();
         }
     }
 

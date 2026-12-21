@@ -377,7 +377,8 @@ internal static class UiAndInventoryFastPathPatch
             return false;
         }
 
-        if (item.damage <= 0 ||
+        // Modded tools can implement placement or targeting entirely in hooks.
+        if (item.damage <= 0 || item.ModItem is not null || item.type >= ItemID.Count ||
             item.pick > 0 ||
             item.axe > 0 ||
             item.hammer > 0 ||

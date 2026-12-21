@@ -198,7 +198,7 @@ internal static class LuminancePerfPatch
         RenderTarget2D b,
         Color clearColor);
 
-    private sealed class EffectParamSlotCache
+    internal sealed class EffectParamSlotCache
     {
         public readonly Effect Effect;
         public readonly Dictionary<string, EffectParameter?> Params = new(StringComparer.Ordinal);
@@ -208,6 +208,7 @@ internal static class LuminancePerfPatch
         public readonly EffectParameter? FocusPosition;
         public readonly EffectParameter? ScreenPosition;
         public readonly EffectParameter? ScreenSize;
+        public readonly EffectTechnique? Technique;
         public readonly EffectPass? DefaultPass;
         public readonly Dictionary<string, EffectPass?> Passes = new(StringComparer.Ordinal);
 
@@ -235,7 +236,8 @@ internal static class LuminancePerfPatch
             Params.TryGetValue("screenPosition", out ScreenPosition);
             Params.TryGetValue("screenSize", out ScreenSize);
 
-            EffectPassCollection? passes = effect.CurrentTechnique?.Passes;
+            Technique = effect.CurrentTechnique;
+            EffectPassCollection? passes = Technique?.Passes;
             if (passes is not null)
             {
                 for (int i = 0; i < passes.Count; i++)
@@ -249,6 +251,16 @@ internal static class LuminancePerfPatch
 
                 Passes.TryGetValue("AutoloadPass", out DefaultPass);
             }
+        }
+
+        internal EffectPass? GetPass(string? name)
+        {
+            // Parameters belong to the effect. Passes belong to one technique only.
+            EffectTechnique current = Effect.CurrentTechnique;
+            if (!ReferenceEquals(current, Technique))
+                return current.Passes[name ?? "AutoloadPass"];
+
+            return name is null or "AutoloadPass" ? DefaultPass : Passes.GetValueOrDefault(name);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -2155,9 +2167,7 @@ internal static class LuminancePerfPatch
             }
         }
 
-        EffectPass? pass = (passName is null || passName == "AutoloadPass")
-            ? slots.DefaultPass
-            : (slots.Passes.TryGetValue(passName, out EffectPass? found) ? found : null);
+        EffectPass? pass = slots.GetPass(passName);
         if (pass is not null)
         {
             pass.Apply();
@@ -2345,7 +2355,8 @@ internal static class LuminancePerfPatch
         if (output is not null)
         {
             gd.SetRenderTarget(screenTarget1);
-            sb.Begin(SpriteSortMode.Deferred, BlendState.AlphaBlend);
+            // Replace every pixel, including transparent pixels from the filter.
+            sb.Begin(SpriteSortMode.Deferred, BlendState.Opaque);
             sb.Draw(output, Vector2.Zero, Color.White);
             sb.End();
         }

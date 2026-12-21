@@ -23,6 +23,9 @@ using MonoMod.RuntimeDetour;
 using ReLogic.Content;
 using Terraria;
 using Terraria.ID;
+using Terraria.Graphics.Effects;
+using Terraria.Graphics.Light;
+using Terraria.Localization;
 using Terraria.GameContent.Liquid;
 using Terraria.ModLoader;
 
@@ -70,6 +73,12 @@ internal static class Program
         TestVisualStateAndReplay();
         TestModEffectLifetimes();
         TestSurfaceRecovery();
+        TestWorldCaptureSafety();
+        TestTechniqueSwitch();
+        TestMultiplayerGuards();
+        TestModCacheIsolation();
+        TestOverrideDispatch();
+        TestFrameState();
         Console.WriteLine($"[Patches.Tests] ALL {_passed} CHECKS PASSED.");
         return 0;
     }
@@ -1111,6 +1120,31 @@ internal static class Program
                 .Where(m => receiver is null || m.DeclaringType.FullName == receiver.FullName).Select(m => m.Name).ToArray();
         }
 
+        var capture = typeof(DecoupledWorldScalePatch);
+        var end = Calls(capture, "OnEndCapture");
+        Assert(Calls(capture, "OnBeginCapture").Contains("IsSceneCapture") &&
+            Array.IndexOf(end, "ResolveWorld") >= 0 && Array.IndexOf(end, "ResolveWorld") < Array.LastIndexOf(end, "Invoke"),
+            "Always populate the scene target before downstream EndCapture hooks.");
+        var promote = Calls(capture, "PromoteForMrt");
+        Assert(promote.Contains("get_VertexTextures") && promote.Contains("get_VertexSamplerStates") &&
+            promote.Contains("SetVertexBuffers") && promote.Contains("set_Indices"), "Restore the MRT caller's vertex and texture bindings.");
+        Assert(Calls(capture, "OnSetRenderTargets").Contains("PromoteForMrt") &&
+            promote.Contains("ResolveWorld") &&
+            Calls(capture, "OnApplyPass").Count(s => s == "SetValue") == 2,
+            "Promote a mixed MRT to native and restore the original screen-size uniform after upload.");
+        using var filters = new MonoMod.Utils.DynamicMethodDefinition(typeof(LuminancePerfPatch).GetMethod("OnApplyScreenFilters", PrivateStatic)!);
+        Assert(filters.Definition.Body.Instructions.Select(i => i.Operand).OfType<Mono.Cecil.FieldReference>()
+                .Last(f => f.DeclaringType.FullName == typeof(BlendState).FullName).Name == "Opaque",
+            "Luminance must replace, not double-blend, the final filter output.");
+        Assert(Calls(typeof(AssetMemoryPatch), "EnsureHookClone").Contains("WriteLine"),
+            "IL clone reconstruction failures must be diagnosable.");
+        Assert(Calls(typeof(MultiplayerPerfPatch), "OnWeakPcProjectile").Contains("IsOrdinaryRemoteAttack") &&
+            Calls(typeof(MultiplayerPerfPatch), "OnHideOtherProjDraw").Contains("IsOrdinaryRemoteAttack") &&
+            !Calls(typeof(MultiplayerPerfPatch), "InstallWeakPcMode").Contains("OnWeakPcPlayer"),
+            "Weak PC and hide share projectile exclusions and never skip a remote player update.");
+        Assert(Calls(typeof(TextAndUiFastPathPatch), "GetUiTextSnippets").Contains("get_ActiveCulture") &&
+            Calls(typeof(TextAndUiFastPathPatch), "OnGetStringSize").Contains("get_ActiveCulture"),
+            "The outer text caches must also invalidate item snippets after a language change.");
         var water = Calls(typeof(EngineFastPathPatch), "OnWaterShaderPreDraw", typeof(GraphicsDevice));
         Assert(water.Count(n => n == "Clear") == 2 && water.Contains("GetRenderTargets") && water.Contains("SetRenderTargets"),
             "A dry frame must clear both distortion targets and restore the previous bindings.");
@@ -1242,6 +1276,272 @@ internal static class Program
         Assert(FullscreenPresentPatch.TryResolveSurfaceSize(bridge, true, 18, Lost, out width, out _, out egl, out _) &&
             !egl && width == 1280, "A window or focus event must invalidate cached EGL bounds immediately.");
         FullscreenPresentPatch.ResetCachedSurfaceState();
+    }
+
+    private const BindingFlags PrivateStatic = BindingFlags.Static | BindingFlags.NonPublic;
+
+    private static T Fixture<T>() where T : class
+    {
+        var obj = (T)RuntimeHelpers.GetUninitializedObject(typeof(T));
+        GC.SuppressFinalize(obj);
+        return obj;
+    }
+
+    private static void TestWorldCaptureSafety()
+    {
+        var scene = Fixture<FilterManager>();
+        var screen = Fixture<RenderTarget2D>();
+        var other = Fixture<RenderTarget2D>();
+        Assert(DecoupledWorldScalePatch.IsSceneCapture(scene, scene, screen, screen) &&
+            !DecoupledWorldScalePatch.IsSceneCapture(scene, scene, other, screen) &&
+            !DecoupledWorldScalePatch.IsSceneCapture(Fixture<FilterManager>(), scene, screen, screen) &&
+            !DecoupledWorldScalePatch.IsSceneCapture(scene, scene, null, null), "Only the actual scene and target qualify.");
+        RenderTargetBinding[] bindings = [new(other), new(screen)];
+        Assert(DecoupledWorldScalePatch.IncludesScreen(bindings, screen) &&
+            DecoupledWorldScalePatch.IncludesScreen(bindings, other) &&
+            !DecoupledWorldScalePatch.IncludesScreen([new(other)], screen) &&
+            bindings[0].RenderTarget == other && bindings[1].RenderTarget == screen,
+            "MRT detection must inspect secondary slots without mutating the caller.");
+        var world = Fixture<RenderTarget2D>();
+        typeof(Texture2D).GetProperty("Width")!.SetValue(world, 960);
+        typeof(Texture2D).GetProperty("Height")!.SetValue(world, 540);
+        RenderTargetBinding[] saved = [new(other), new(world)];
+        var native = DecoupledWorldScalePatch.MatchMrtSize(saved, screen, world);
+        Assert(native[1].RenderTarget == screen && saved[1].RenderTarget == world,
+            "A saved world binding must return to native size alongside native attachments.");
+        typeof(Texture2D).GetProperty("Width")!.SetValue(other, 960);
+        typeof(Texture2D).GetProperty("Height")!.SetValue(other, 540);
+        var scaled = DecoupledWorldScalePatch.MatchMrtSize(bindings, screen, world);
+        Assert(scaled[1].RenderTarget == world && bindings[1].RenderTarget == screen &&
+            DecoupledWorldScalePatch.MatchMrtSize(scaled, screen, world) == scaled,
+            "Already matching MRT sets require no new array.");
+        Assert(DecoupledWorldScalePatch.UsesNativeScreenSize(new(1920, 1080), 1920, 1080) &&
+            !DecoupledWorldScalePatch.UsesNativeScreenSize(new(960, 540), 1920, 1080) &&
+            !DecoupledWorldScalePatch.UsesNativeScreenSize(new(1920, 720), 1920, 1080),
+            "Do not rescale a zoomed or custom shader size.");
+    }
+
+    private static void TestTechniqueSwitch()
+    {
+        // FNA's public CurrentTechnique setter calls the native renderer. Populate
+        // the same managed fields without requiring a graphics context.
+        const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+        var effect = Fixture<Effect>();
+        var parameters = Fixture<EffectParameterCollection>();
+        typeof(EffectParameterCollection).GetField("elements", fields)!.SetValue(parameters, new List<EffectParameter>());
+        typeof(Effect).GetProperty("Parameters")!.SetValue(effect, parameters);
+        var technique = typeof(Effect).GetField("INTERNAL_currentTechnique", fields)!;
+
+        EffectPass Switch(string name)
+        {
+            var pass = Fixture<EffectPass>();
+            typeof(EffectPass).GetProperty("Name")!.SetValue(pass, name);
+            var passes = Fixture<EffectPassCollection>();
+            typeof(EffectPassCollection).GetField("singleItem", fields)!.SetValue(passes, pass);
+            var current = Fixture<EffectTechnique>();
+            typeof(EffectTechnique).GetProperty("Passes")!.SetValue(current, passes);
+            technique.SetValue(effect, current);
+            return pass;
+        }
+
+        var first = Switch("AutoloadPass");
+        var slots = new LuminancePerfPatch.EffectParamSlotCache(effect);
+        Assert(slots.GetPass(null) == first, "Resolve the initial default pass.");
+        var second = Switch("AutoloadPass");
+        Assert(slots.GetPass(null) == second && slots.GetPass("AutoloadPass") == second,
+            "A same-named pass from the old technique cannot be reused.");
+        var named = Switch("Other");
+        Assert(slots.GetPass(null) is null && slots.GetPass("Other") == named,
+            "Named passes follow the current technique and preserve default fallback.");
+    }
+
+    private static void TestMultiplayerGuards()
+    {
+        int ticks = 0;
+        for (int i = 0; i < 30; i++)
+            Assert(MultiplayerPerfPatch.TryHoldForTiles(true, ref ticks), "Briefly wait for tile delivery.");
+        for (int i = 0; i < 2000; i++)
+            if (MultiplayerPerfPatch.TryHoldForTiles(true, ref ticks)) throw new Exception("Tile hold rearmed during one gap.");
+        Assert(ticks == 30 && !MultiplayerPerfPatch.TryHoldForTiles(false, ref ticks) && ticks == 0 &&
+            MultiplayerPerfPatch.TryHoldForTiles(true, ref ticks), "Only a fresh gap gets a new hold budget.");
+
+        Player[] players = [Fixture<Player>(), Fixture<Player>()];
+        players[0].active = players[1].active = true;
+        var p = Fixture<Projectile>();
+        p.active = p.friendly = true;
+        p.owner = 0;
+        p.whoAmI = 5;
+        p.damage = 10;
+        p.type = ProjectileID.WoodenArrowFriendly;
+        p.aiStyle = 1;
+        bool Ordinary() => MultiplayerPerfPatch.IsOrdinaryRemoteAttack(p, 1, players);
+        Assert(Ordinary(), "An ordinary remote arrow remains eligible for optimization.");
+        foreach (int ai in new[] { -1, 0, 7, 13, 15, 19, 20, 61, 75, 84, 99, 165 })
+        {
+            p.aiStyle = ai;
+            Assert(!Ordinary(), $"Keep custom, held and tethered projectile AI {ai}.");
+        }
+        p.aiStyle = 1;
+        foreach (string flag in new[] { "npcProj", "trap", "minion", "sentry", "bobber", "hostile" })
+        {
+            var field = typeof(Projectile).GetField(flag)!;
+            field.SetValue(p, true);
+            Assert(!Ordinary(), $"Preserve projectile flagged {flag} even when owner is zero.");
+            field.SetValue(p, false);
+        }
+        p.extraUpdates = 10;
+        Assert(!Ordinary(), "Do not throttle rapidly traversing beams with basic AI.");
+        p.extraUpdates = 0;
+        players[0].heldProj = 5;
+        Assert(!Ordinary(), "The remote held weapon stays visible.");
+        players[0].heldProj = -1;
+        players[0].hostile = players[1].hostile = true;
+        Assert(!Ordinary(), "PvP remains authoritative.");
+        players[0].hostile = false;
+        p.type = ProjectileID.Count;
+        Assert(!Ordinary(), "A mod projectile may draw well beyond its hitbox.");
+        p.type = ProjectileID.WoodenArrowFriendly;
+        p.owner = 1;
+        Assert(!Ordinary(), "The local player's attacks are never skipped.");
+    }
+
+    private static void TestModCacheIsolation()
+    {
+        Assert(typeof(ModPackFixesCalamity).GetMethod("ApplyOverhaulEmptyAmmoItem", PrivateStatic) is null &&
+            typeof(ModPackFixesOtherMods).GetMethod("ApplyThrowerAllowedMods", PrivateStatic) is null,
+            "Keep the original per-instance ammo and allowed-mod constructors.");
+        Assert(typeof(ModPackFixesOtherMods).GetMethod("ApplyOmniSwingCache", PrivateStatic) is null,
+            "Do not replace per-item and live config evaluation with a type-only OmniSwing hook.");
+        int[] ids = [2, 7];
+        ((int[])ModPackFixesOtherMods.CopyConstantIds(ids))[1] = 0;
+        var list = new List<int>(ids);
+        ((List<int>)ModPackFixesOtherMods.CopyConstantIds(list)).Clear();
+        Assert(ids[1] == 7 && list.Count == 2, "Mutating one constant getter result must not alter its template.");
+        var slots = new List<int>();
+        ModPackFixesOtherMods.ListSetOrAppend(slots, 3, 9);
+        ModPackFixesOtherMods.ListSetOrAppend(slots, 1, 4);
+        ModPackFixesOtherMods.ListSetOrAppend(slots, 4, 11);
+        Assert(slots.SequenceEqual(new[] { 0, 4, 0, 9, 11 }), "Out-of-order sync must preserve sparse indices.");
+        var sky = typeof(ModPackFixesOtherMods).GetField("_skyCloudLastTs", PrivateStatic)!;
+        sky.SetValue(null, 123L);
+        ModPackFixesOtherMods.OnWorldUnload();
+        Assert((long)sky.GetValue(null)! == 0, "World unload resets the cloud clock.");
+
+        var tags = new TextAndUiFastPathPatch.ItemTagTemplates();
+        var culture = Fixture<GameCulture>();
+        var original = new Item { type = 2, stack = 3 };
+        Assert(tags.Get("2", "s3", culture) is null, "An unseen item tag must parse normally.");
+        tags.Remember("2", "s3", original);
+        original.stack = 5;
+        var first = tags.Get("2", "s3", culture)!;
+        Assert(first.stack == 3 && first != original, "The first snippet cannot alter the stored template.");
+        first.stack = 10;
+        Assert(tags.Get("2", "s3", culture)!.stack == 3 &&
+            tags.Get("2", "s3", Fixture<GameCulture>()) is null, "Each tag owns its item and culture changes invalidate templates.");
+
+        var queue = new Queue<object>();
+        queue.Enqueue(new object());
+        var drain = typeof(CalamityPerfPatch).GetMethod("DrainSpawnQueue", PrivateStatic)!;
+        bool threw = false;
+        try
+        {
+            Action<object, bool, int> fail = (_, _, _) => throw new InvalidOperationException("spawn");
+            drain.Invoke(null, [new Dictionary<int, Queue<object>> { [1] = queue }, false, fail]);
+        }
+        catch (TargetInvocationException e) when (e.InnerException?.Message == "spawn") { threw = true; }
+        var scratch = (List<object>)typeof(CalamityPerfPatch).GetField("DeadCollectionCleanupScratch", PrivateStatic)!.GetValue(null)!;
+        Assert(threw && queue.Count == 0 && scratch.Count == 0, "A throwing particle spawn cannot retain scratch references.");
+    }
+
+    private sealed class VaultOverride
+    {
+        public static bool LoadenContent => true;
+        public static List<VaultOverride> UniversalInstances { get; } = new();
+        public static Dictionary<int, Dictionary<Type, VaultOverride>> ByID { get; } = new();
+        public bool CanOverride() => true;
+        public bool CanLoadLocalization => false;
+        public LocalizedText DisplayName => null!;
+        public void ModifyName(Item item, ref string name) => name = "name";
+        public void ModifyAffixName(Item item, ref string name) => name = "affix";
+    }
+
+    private static void TestOverrideDispatch()
+    {
+        var overrides = new ModPackFixesInnoVault.OverrideTypes(() => VaultOverride.ByID, () => 8,
+            () => VaultOverride.UniversalInstances);
+        Assert(!overrides.Has(2), "An empty override registry may reject an unknown ID.");
+        VaultOverride.UniversalInstances.Add(new());
+        try
+        {
+            Assert(overrides.Has(2) && overrides.Has(2, 0, typeof(VaultOverride).GetMethod("ModifyName")!),
+                "Both fast rejects must honor universal overrides even after a negative lookup.");
+            Assert(ModPackFixesInnoVault.NameWalker<VaultOverride>.Bind(typeof(VaultOverride), typeof(VaultOverride)),
+                "Bind the InnoVault fixture.");
+            ModPackFixesInnoVault.NameWalker<VaultOverride>.BindOrig(typeof(Func<Item, string>), true);
+            var item = new Item { type = 2 };
+            item.SetNameOverride("previous");
+            Func<Item, string> read = i => i.Name;
+            Assert(ModPackFixesInnoVault.NameWalker<VaultOverride>.AffixName(read, item) == "affix" &&
+                item.Name == "previous", "Use universal ModifyAffixName and restore the previous name.");
+            Func<Item, string> fail = _ => throw new InvalidOperationException("format");
+            bool threw = false;
+            try { ModPackFixesInnoVault.NameWalker<VaultOverride>.AffixName(fail, item); }
+            catch (InvalidOperationException e) when (e.Message == "format") { threw = true; }
+            Assert(threw && item.Name == "previous", "Throwing affix formatters cannot leak the temporary name.");
+        }
+        finally
+        {
+            VaultOverride.UniversalInstances.Clear();
+            ModPackFixesInnoVault.NameWalker<VaultOverride>.Clear();
+        }
+    }
+
+    private static void TestFrameState()
+    {
+        var item = new Item { type = ItemID.Count, stack = 1, damage = 10, createTile = -1, tileWand = -1 };
+        Assert(!UiAndInventoryFastPathPatch.IsPureCombatWeaponForSmartCursor(item), "Modded tools keep smart targeting.");
+        var player = Fixture<Player>();
+        var head = new EngineFastPathPatch.MapHeadCacheKey(player, Color.White);
+        foreach (string field in new[] { "beard", "faceFlower", "cBeard", "cFaceFlower" })
+        {
+            var slot = typeof(Player).GetField(field)!;
+            slot.SetValue(player, 1);
+            Assert(!head.Equals(new EngineFastPathPatch.MapHeadCacheKey(player, Color.White)), $"Map head must refresh {field}.");
+            slot.SetValue(player, 0);
+        }
+
+        NPC[] npcs = new NPC[4];
+        int hint = 0;
+        Assert(!EngineFastPathPatch.HasActiveNpc(npcs, 5, ref hint), "Do not fabricate an NPC on a miss.");
+        var npc = Fixture<NPC>();
+        npc.active = true;
+        npc.type = 5;
+        npcs[3] = npc;
+        Assert(EngineFastPathPatch.HasActiveNpc(npcs, 5, ref hint) && hint == 3, "Direct NPC insertion invalidates a miss.");
+        npcs[0] = npc;
+        npcs[3] = null!;
+        Assert(EngineFastPathPatch.HasActiveNpc(npcs, 5, ref hint) && hint == 0, "Recover an earlier NPC after direct replacement.");
+        npc.type++;
+        Assert(!EngineFastPathPatch.HasActiveNpc(npcs, 5, ref hint), "A transformed NPC cannot satisfy the old hint.");
+
+        var chest = Fixture<Chest>();
+        Chest[] chests = [chest];
+        SimulationAndWorldFastPathPatch.UpdateChestFrames(chests, [0u]);
+        chest.frame = 2;
+        chest.frameCounter = 6;
+        SimulationAndWorldFastPathPatch.UpdateChestFrames(chests, [0u]);
+        Assert(chest.frameCounter == 5 && chest.frame == 1, "Direct edits on a previously idle chest animate immediately.");
+        chests[0] = Fixture<Chest>();
+        SimulationAndWorldFastPathPatch.UpdateChestFrames(chests, [1u]);
+        Assert(chests[0].frameCounter == 1 && chests[0].frame == 1, "A replacement chest respects its open bit.");
+
+        var engine = Fixture<LightingEngine>();
+        var area = typeof(LightingEngine).GetField("_workingProcessedArea", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var active = typeof(LightingEngine).GetField("_activeProcessedArea", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var box = new Rectangle(1, 2, 3, 4);
+        area.SetValue(engine, box);
+        typeof(HighFpsFramePatch).GetMethod("SettleBlur", PrivateStatic)!.Invoke(null, [engine, true]);
+        Assert((Rectangle)active.GetValue(engine)! == box, "Early blur settlement must present before any OnHoldPresent call.");
     }
 
     private static void Assert(bool condition, string message)

@@ -6,6 +6,7 @@ using System.Linq;
 using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using Microsoft.Xna.Framework;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
@@ -17,6 +18,7 @@ using Terraria;
 using Terraria.GameContent;
 using Terraria.GameContent.UI.Chat;
 using Terraria.GameContent.UI.Elements;
+using Terraria.Localization;
 using Terraria.ModLoader;
 using Terraria.UI;
 using Terraria.UI.Chat;
@@ -46,6 +48,7 @@ internal static class TextAndUiFastPathPatch
     private sealed class ParsedUiText
     {
         public string? Text;
+        public GameCulture? Culture;
         public Color Color;
         public TextSnippet[]? Snippets;
     }
@@ -69,8 +72,30 @@ internal static class TextAndUiFastPathPatch
     private delegate TextSnippet ItemParseOrig(ItemTagHandler self, string text, Color baseColor, string options);
     private delegate TextSnippet ItemParseHook(ItemParseOrig orig, ItemTagHandler self, string text, Color baseColor, string options);
 
-    private const int ItemTagLimit = 4096;
-    private static readonly Dictionary<(string, string?), Item> ItemTagCache = new(new ItemKeyComparer());
+    internal sealed class ItemTagTemplates
+    {
+        private readonly Dictionary<(string, string?), Item> _items = new(new ItemKeyComparer());
+        private GameCulture? _culture;
+
+        internal Item? Get(string text, string? options, GameCulture culture)
+        {
+            if (!ReferenceEquals(culture, _culture))
+            {
+                _items.Clear();
+                _culture = culture;
+            }
+
+            return _items.TryGetValue((text, options), out Item? template) ? template.Clone() : null;
+        }
+
+        internal void Remember(string text, string? options, Item fresh)
+        {
+            if (_items.Count >= 4096) _items.Clear();
+            _items[(text, options)] = fresh.Clone();
+        }
+    }
+
+    private static ItemTagTemplates _itemTags = new();
     private static Type? _itemSnippetType;
     private static FieldInfo? _itemSnippetField;
     private static Func<Item, TextSnippet>? _makeItemSnippet;
@@ -84,6 +109,7 @@ internal static class TextAndUiFastPathPatch
     private delegate Vector2 GetStringSizeHook(GetStringSizeOrig orig, DynamicSpriteFont font, string text, Vector2 baseScale, float maxWidth);
 
     private const int ParseSizeLimit = 2048;
+    private static GameCulture? _whiteSnippetCulture;
     private static readonly Dictionary<string, TextSnippet[]> WhiteSnippetCache = new(StringComparer.Ordinal);
 
     // ---- MenuLoader & ModType.FullName ----
@@ -287,7 +313,9 @@ internal static class TextAndUiFastPathPatch
         }
 
         ParsedUiText p = UiTextCache.GetOrCreateValue(owner);
-        if (p.Snippets is not null && ReferenceEquals(p.Text, text) && p.Color == color)
+        GameCulture culture = Language.ActiveCulture;
+        if (p.Snippets is not null && ReferenceEquals(p.Text, text) && p.Color == color &&
+            ReferenceEquals(p.Culture, culture))
         {
             return p.Snippets;
         }
@@ -295,6 +323,7 @@ internal static class TextAndUiFastPathPatch
         TextSnippet[] snippets = ChatManager.ParseMessage(text, color).ToArray();
         bool keep = IsCacheableSnippets(snippets);
         p.Text = text;
+        p.Culture = culture;
         p.Color = color;
         p.Snippets = keep ? snippets : null;
         return snippets;
@@ -349,6 +378,10 @@ internal static class TextAndUiFastPathPatch
         }
     }
 
+    // Save & Exit can run on a worker. Retire the main-thread cache without
+    // mutating the dictionary underneath an in-progress parse.
+    internal static void OnWorldUnload() => Interlocked.Exchange(ref _itemTags, new ItemTagTemplates());
+
     private static TextSnippet OnItemTagParse(ItemParseOrig orig, ItemTagHandler self, string text, Color baseColor, string options)
     {
         if (text is null || !Program.IsMainThread || _makeItemSnippet is null || _itemSnippetField is null)
@@ -356,7 +389,8 @@ internal static class TextAndUiFastPathPatch
             return orig(self, text!, baseColor, options);
         }
 
-        if (ItemTagCache.TryGetValue((text, options), out Item? item))
+        ItemTagTemplates templates = Volatile.Read(ref _itemTags);
+        if (templates.Get(text, options, Language.ActiveCulture) is { } item)
         {
             string stack = item.stack > 1 ? $" ({item.stack})" : string.Empty;
             TextSnippet snippet = _makeItemSnippet(item);
@@ -369,11 +403,7 @@ internal static class TextAndUiFastPathPatch
         TextSnippet made = orig(self, text, baseColor, options);
         if (made is not null && made.GetType() == _itemSnippetType && _itemSnippetField.GetValue(made) is Item fresh)
         {
-            if (ItemTagCache.Count >= ItemTagLimit)
-            {
-                ItemTagCache.Clear();
-            }
-            ItemTagCache[(text, options)] = fresh;
+            templates.Remember(text, options, fresh);
         }
 
         return made!;
@@ -529,6 +559,11 @@ internal static class TextAndUiFastPathPatch
             return font.MeasureString(text) * baseScale;
         }
 
+        if (!ReferenceEquals(_whiteSnippetCulture, Language.ActiveCulture))
+        {
+            WhiteSnippetCache.Clear();
+            _whiteSnippetCulture = Language.ActiveCulture;
+        }
         if (!WhiteSnippetCache.TryGetValue(text, out TextSnippet[]? snippets))
         {
             snippets = ChatManager.ParseMessage(text, Color.White).ToArray();
@@ -820,12 +855,13 @@ internal static class TextAndUiFastPathPatch
     {
         UiTextCache.Clear();
         StaticSnippetTypes.Clear();
-        ItemTagCache.Clear();
+        OnWorldUnload();
         _itemSnippetType = null;
         _itemSnippetField = null;
         _makeItemSnippet = null;
         CleanPathCache.Clear();
         WhiteSnippetCache.Clear();
+        _whiteSnippetCulture = null;
         ModTypeFullNames.Clear();
         _knownMenuString = null;
         _knownFrom = null;

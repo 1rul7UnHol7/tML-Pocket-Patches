@@ -285,6 +285,7 @@ public static class PerfPatchManager
             PerfFixes.TextureAheadPatch.OnWorldUnload();
             PerfFixes.SectionsAheadPatch.OnWorldUnload();
             PerfFixes.HighFpsFramePatch.OnWorldUnload();
+            PerfFixes.TextAndUiFastPathPatch.OnWorldUnload();
             PerfFixes.EntityReplayPatch.OnWorldUnload();
             PerfFixes.MultiplayerPerfPatch.OnWorldUnload();
             PerfFixes.ModPackFixesCoordinator.OnWorldUnload();

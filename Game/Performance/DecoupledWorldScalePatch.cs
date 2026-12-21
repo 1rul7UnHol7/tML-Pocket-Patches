@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using Microsoft.Xna.Framework;
@@ -19,7 +20,7 @@ namespace MobileLauncher.Patches.Performance;
 /// Phase 6 Decoupled World Render Scale + Phase 4D Optional Dynamic Resolution Scaling (DRS):
 /// Keeps the GPU BackBuffer, <c>Main.screenWidth</c>/<c>screenHeight</c>, UI, text, minimap,
 /// mod interfaces, and touch input at crisp native resolution while rendering Stage 1 (the world
-/// and screen filters) into a scaled <c>(worldW x worldH)</c> render target pair and upscaling
+/// without screen filters) into a scaled <c>(worldW x worldH)</c> render target and upscaling
 /// onto the native BackBuffer with user-selectable Smooth (<c>LinearClamp</c>) or Crisp Pixel
 /// (<c>PointClamp</c>) filtering.
 /// </summary>
@@ -39,8 +40,8 @@ internal static class DecoupledWorldScalePatch
     private delegate void BeginCaptureHook(BeginCaptureOrig orig, FilterManager self, RenderTarget2D screenTarget1, Color clearColor);
     private delegate void EndCaptureOrig(FilterManager self, RenderTarget2D finalTexture, RenderTarget2D screenTarget1, RenderTarget2D screenTarget2, Color clearColor);
     private delegate void EndCaptureHook(EndCaptureOrig orig, FilterManager self, RenderTarget2D finalTexture, RenderTarget2D screenTarget1, RenderTarget2D screenTarget2, Color clearColor);
-    private delegate void SetRenderTargetOrig(GraphicsDevice self, RenderTarget2D? renderTarget);
-    private delegate void SetRenderTargetHook(SetRenderTargetOrig orig, GraphicsDevice self, RenderTarget2D? renderTarget);
+    private delegate void ApplyPassOrig(EffectPass pass);
+    private delegate void ApplyPassHook(ApplyPassOrig orig, EffectPass pass);
     private delegate void SetRenderTargetsOrig(GraphicsDevice self, RenderTargetBinding[]? renderTargets);
     private delegate void SetRenderTargetsHook(SetRenderTargetsOrig orig, GraphicsDevice self, RenderTargetBinding[]? renderTargets);
     private delegate void ReleaseTargetsOrig(Main self);
@@ -68,17 +69,22 @@ internal static class DecoupledWorldScalePatch
     private static bool _loggedExplicitTarget;
     private static int _nativeW;
     private static int _nativeH;
-    private static bool _capturingScaledWorld;
+    private static RenderTarget2D? _nativeTarget;
     private static bool _boundToWorldTarget;
-    private static bool _inInternalEndCapture;
+    private static EffectPass? _lastCapturePass;
     private static bool _lockedGameViewportOverride;
     private static bool _lockedBackgroundViewportOverride;
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_overrideSystemViewport")]
     private static extern ref bool ViewMatrixOverrideSystemViewportRef(SpriteViewMatrix self);
 
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "parentEffect")]
+    private static extern ref Effect ParentEffect(EffectPass pass);
+
+    private static MethodInfo? _beginCaptureMethod;
     private static MethodInfo? _endCaptureMethod;
-    private static FieldInfo? _filterCaptureThisFrameField;
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_captureThisFrame")]
+    private static extern ref bool CaptureThisFrame(FilterManager manager);
     private static FieldInfo? _filterOnPostDrawField;
     private static bool _endCaptureHooksInspected;
     private static bool _checkLuminanceModifiers;
@@ -159,7 +165,6 @@ internal static class DecoupledWorldScalePatch
         var created = new List<IDisposable>();
         try
         {
-            _filterCaptureThisFrameField = typeof(FilterManager).GetField("_captureThisFrame", AnyFlags);
             _filterOnPostDrawField = typeof(FilterManager).GetField("OnPostDraw", AnyFlags);
 
             // Priority 950 runs strictly outer to GpuBandwidthFastPathPatch.FilterBypass (902)
@@ -170,9 +175,13 @@ internal static class DecoupledWorldScalePatch
             MethodInfo canCapture = typeof(FilterManager).GetMethod(nameof(FilterManager.CanCapture), AnyFlags, null, Type.EmptyTypes, null)!;
             MethodInfo beginCapture = typeof(FilterManager).GetMethod(nameof(FilterManager.BeginCapture), AnyFlags, null, new[] { typeof(RenderTarget2D), typeof(Color) }, null)!;
             MethodInfo endCapture = typeof(FilterManager).GetMethod(nameof(FilterManager.EndCapture), AnyFlags, null, new[] { typeof(RenderTarget2D), typeof(RenderTarget2D), typeof(RenderTarget2D), typeof(Color) }, null)!;
+            if (typeof(FilterManager).GetField("_captureThisFrame", AnyFlags)?.FieldType != typeof(bool) || _filterOnPostDrawField is null ||
+                typeof(EffectPass).GetField("parentEffect", AnyFlags)?.FieldType != typeof(Effect))
+                throw new MissingFieldException("Unsupported capture or effect layout");
+            _beginCaptureMethod = beginCapture;
             _endCaptureMethod = endCapture;
             _endCaptureHooksInspected = false;
-            MethodInfo setRt1 = typeof(GraphicsDevice).GetMethod(nameof(GraphicsDevice.SetRenderTarget), AnyFlags, null, new[] { typeof(RenderTarget2D) }, null)!;
+            MethodInfo apply = typeof(EffectPass).GetMethod(nameof(EffectPass.Apply), Type.EmptyTypes)!;
             MethodInfo setRtN = typeof(GraphicsDevice).GetMethod(nameof(GraphicsDevice.SetRenderTargets), AnyFlags, null, new[] { typeof(RenderTargetBinding[]) }, null)!;
             MethodInfo releaseTargets = typeof(Main).GetMethod("ReleaseTargets", AnyFlags, null, Type.EmptyTypes, null)!;
             MethodInfo prepRenderState = typeof(SpriteBatch).GetMethod("PrepRenderState", AnyFlags, null, Type.EmptyTypes, null)!;
@@ -180,7 +189,8 @@ internal static class DecoupledWorldScalePatch
             created.Add(new Hook(canCapture, (CanCaptureHook)OnCanCapture, order));
             created.Add(new Hook(beginCapture, (BeginCaptureHook)OnBeginCapture, order));
             created.Add(new Hook(endCapture, (EndCaptureHook)OnEndCapture, order));
-            created.Add(new Hook(setRt1, (SetRenderTargetHook)OnSetRenderTarget, order));
+            created.Add(new Hook(apply, (ApplyPassHook)OnApplyPass, order));
+            // FNA forwards both single-target overloads to SetRenderTargets.
             created.Add(new Hook(setRtN, (SetRenderTargetsHook)OnSetRenderTargets, order));
             created.Add(new Hook(releaseTargets, (ReleaseTargetsHook)OnReleaseTargets, order));
 
@@ -227,8 +237,6 @@ internal static class DecoupledWorldScalePatch
         lock (SyncLock)
         {
             _enabled = false;
-            _capturingScaledWorld = false;
-            _boundToWorldTarget = false;
             toDispose = new List<IDisposable>(Hooks);
             Hooks.Clear();
         }
@@ -238,7 +246,6 @@ internal static class DecoupledWorldScalePatch
             toDispose[i].Dispose();
         }
 
-        ClearViewMatrixViewportOverrides();
         DisposeTargets();
     }
 
@@ -370,32 +377,33 @@ internal static class DecoupledWorldScalePatch
         }
     }
 
-    private static bool OnCanCapture(CanCaptureOrig orig, FilterManager self)
-    {
-        if (IsActiveThisFrame())
-        {
-            return true;
-        }
+    private static bool OnCanCapture(CanCaptureOrig orig, FilterManager self) =>
+        (ReferenceEquals(self, Filters.Scene) && IsActiveThisFrame()) || orig(self);
 
-        return orig(self);
-    }
+    internal static bool IsSceneCapture(FilterManager manager, FilterManager scene, RenderTarget2D? target, RenderTarget2D? screen) =>
+        ReferenceEquals(manager, scene) && target is not null && ReferenceEquals(target, screen);
 
     private static void OnBeginCapture(BeginCaptureOrig orig, FilterManager self, RenderTarget2D screenTarget1, Color clearColor)
     {
-        if (!IsActiveThisFrame() || Main.graphics?.GraphicsDevice is not GraphicsDevice device || device.IsDisposed)
+        if (!IsSceneCapture(self, Filters.Scene, screenTarget1, Main.screenTarget))
         {
-            _capturingScaledWorld = false;
-            _boundToWorldTarget = false;
+            orig(self, screenTarget1, clearColor);
+            return;
+        }
+
+        // A prior interrupted draw may never have reached EndCapture.
+        ResetCapture();
+        if (!IsActiveThisFrame() || Main.graphics?.GraphicsDevice is not GraphicsDevice device || device.IsDisposed ||
+            screenTarget1.IsDisposed || NeedsNativeEndCapturePipeline(self))
+        {
             orig(self, screenTarget1, clearColor);
             return;
         }
 
         int bbW = device.PresentationParameters.BackBufferWidth;
         int bbH = device.PresentationParameters.BackBufferHeight;
-        if (bbW <= 0 || bbH <= 0)
+        if (bbW <= 0 || bbH <= 0 || bbW != screenTarget1.Width || bbH != screenTarget1.Height)
         {
-            _capturingScaledWorld = false;
-            _boundToWorldTarget = false;
             orig(self, screenTarget1, clearColor);
             return;
         }
@@ -421,27 +429,21 @@ internal static class DecoupledWorldScalePatch
             _loggedExplicitTarget = true;
             Console.WriteLine($"[MobilePerfWorldScale] explicit world target {desiredW}x{desiredH} inside {bbW}x{bbH} UI backbuffer.");
         }
-        SurfaceFormat targetFmt = screenTarget1?.Format ?? device.PresentationParameters.BackBufferFormat;
-        DepthFormat targetDepth = screenTarget1?.DepthStencilFormat ?? device.PresentationParameters.DepthStencilFormat;
-        EnsureTargets(device, desiredW, desiredH, bbW, bbH, targetFmt, targetDepth);
-        if (_worldTarget1 is null)
+        EnsureTargets(device, desiredW, desiredH, bbW, bbH, screenTarget1.Format, screenTarget1.DepthStencilFormat);
+        try
         {
-            _capturingScaledWorld = false;
-            _boundToWorldTarget = false;
-            orig(self, screenTarget1, clearColor);
-            return;
+            LockViewMatrixViewportOverrides(bbW, bbH);
+            _nativeTarget = screenTarget1;
+            CaptureThisFrame(self) = true;
+            device.SetRenderTarget(_worldTarget1);
+            device.Clear(clearColor);
         }
-
-        // Lock GameViewMatrix & BackgroundViewMatrix onto the native BackBuffer viewport
-        // BEFORE binding the scaled _worldTarget1. Otherwise SpriteViewMatrix.Rebuild() reads
-        // GraphicsDevice.Viewport (worldW x worldH) and shifts the zoom pivot & NormalizedTransformationmatrix
-        // to the top-left corner instead of screen center (bbW/2, bbH/2).
-        LockViewMatrixViewportOverrides(bbW, bbH);
-
-        _capturingScaledWorld = true;
-        _filterCaptureThisFrameField?.SetValue(self, true);
-        device.SetRenderTarget(_worldTarget1);
-        device.Clear(clearColor);
+        catch
+        {
+            ResetCapture();
+            CaptureThisFrame(self) = false;
+            throw;
+        }
     }
 
     private static void OnEndCapture(
@@ -452,68 +454,73 @@ internal static class DecoupledWorldScalePatch
         RenderTarget2D screenTarget2,
         Color clearColor)
     {
-        if (!_capturingScaledWorld || _worldTarget1 is null)
+        if (IsSceneCapture(self, Filters.Scene, screenTarget1, _nativeTarget))
         {
-            orig(self, finalTexture, screenTarget1, screenTarget2, clearColor);
-            return;
+            if (!ResolveWorld(screenTarget1))
+            {
+                CaptureThisFrame(self) = false;
+                return;
+            }
+            // A nested custom capture may have changed this flag.
+            CaptureThisFrame(self) = true;
         }
 
-        _capturingScaledWorld = false;
+        // Even a frame with no active filter can be sampled by a later mod.
+        // The native pipeline also owns texture unbinding and OnPostDraw.
+        orig(self, finalTexture, screenTarget1, screenTarget2, clearColor);
+    }
+
+    private static void ResetCapture()
+    {
+        _nativeTarget = null;
+        _lastCapturePass = null;
         _boundToWorldTarget = false;
         ClearViewMatrixViewportOverrides();
+    }
 
-        GraphicsDevice? device = Main.graphics?.GraphicsDevice;
-        if (device is null || device.IsDisposed)
+    private static bool ResolveWorld(RenderTarget2D screen)
+    {
+        RenderTarget2D? world = _worldTarget1;
+        if (screen.IsDisposed || world is null || world.IsDisposed || screen.GraphicsDevice.IsDisposed)
         {
-            return;
+            ResetCapture();
+            return false;
         }
 
-        SamplerState sampler = _crispFilter ? SamplerState.PointClamp : SamplerState.LinearClamp;
-        bool needNativeFilterPipeline = NeedsNativeEndCapturePipeline(self);
-
-        if (needNativeFilterPipeline && screenTarget1 is not null && !screenTarget1.IsDisposed)
+        GraphicsDevice device = screen.GraphicsDevice;
+        SpriteBatch batch = Main.spriteBatch;
+        var state = PerfFixes.EntityReplayPatch.CaptureBatchState(batch);
+        try
         {
-            // Upscale the scaled world into native-sized screenTarget1 first so every vanilla filter,
-            // Luminance screen modifier (black holes/rifts/cutscenes), mod EndCapture shader,
-            // OnPostDraw overlay, and Gravity Potion flip operates at exact native coordinates.
-            device.SetRenderTarget(screenTarget1);
-            device.Clear(clearColor);
-            Main.spriteBatch.Begin(
-                SpriteSortMode.Immediate,
-                BlendState.Opaque,
-                sampler,
-                DepthStencilState.None,
-                RasterizerState.CullNone);
-            Main.spriteBatch.Draw(_worldTarget1, new Rectangle(0, 0, screenTarget1.Width, screenTarget1.Height), Color.White);
-            Main.spriteBatch.End();
-
-            _inInternalEndCapture = true;
+            // Deferred draws still need the scaled viewport and uniforms when flushed.
+            if (state.Begun) batch.End();
+        }
+        finally
+        {
+            ResetCapture();
+        }
+        try
+        {
+            device.SetRenderTarget(screen);
+            batch.Begin(SpriteSortMode.Immediate, BlendState.Opaque,
+                _crispFilter ? SamplerState.PointClamp : SamplerState.LinearClamp,
+                DepthStencilState.None, RasterizerState.CullNone);
             try
             {
-                orig(self, finalTexture, screenTarget1, screenTarget2, clearColor);
+                batch.Draw(world, new Rectangle(0, 0, screen.Width, screen.Height), Color.White);
             }
             finally
             {
-                _inInternalEndCapture = false;
+                batch.End();
             }
-            return;
         }
-
-        // Fast path (no active screen filters / mod EndCapture hooks): upscale directly onto
-        // the crisp native BackBuffer (or caller's finalTexture) in a single fullscreen pass.
-        _filterCaptureThisFrameField?.SetValue(self, false);
-        device.SetRenderTarget(finalTexture);
-        device.Clear(clearColor);
-        int destW = finalTexture?.Width ?? device.PresentationParameters.BackBufferWidth;
-        int destH = finalTexture?.Height ?? device.PresentationParameters.BackBufferHeight;
-        Main.spriteBatch.Begin(
-            SpriteSortMode.Immediate,
-            BlendState.Opaque,
-            sampler,
-            DepthStencilState.None,
-            RasterizerState.CullNone);
-        Main.spriteBatch.Draw(_worldTarget1, new Rectangle(0, 0, destW, destH), Color.White);
-        Main.spriteBatch.End();
+        finally
+        {
+            device.Textures[0] = null;
+            if (state.Begun)
+                batch.Begin(state.Sort, state.Blend, state.Sampler, state.Depth, state.Raster, state.Effect, state.Matrix);
+        }
+        return true;
     }
 
     private static bool NeedsNativeEndCapturePipeline(FilterManager self)
@@ -525,6 +532,11 @@ internal static class DecoupledWorldScalePatch
             _checkInfernumEndCapture = false;
             _checkNoxusBossEndCapture = false;
             _hasUnknownEndCaptureHook = false;
+            if (_beginCaptureMethod is not null)
+            {
+                IlInspectionResult begin = IlConflictGuard.Inspect(_beginCaptureMethod);
+                _hasUnknownEndCaptureHook = begin.HasExternalILHooks || begin.HasExternalDetours;
+            }
             if (_endCaptureMethod is not null)
             {
                 IlInspectionResult info = IlConflictGuard.Inspect(_endCaptureMethod);
@@ -606,44 +618,156 @@ internal static class DecoupledWorldScalePatch
         return false;
     }
 
-    private static void OnSetRenderTarget(SetRenderTargetOrig orig, GraphicsDevice self, RenderTarget2D? renderTarget)
+    internal static bool IncludesScreen(RenderTargetBinding[] targets, RenderTarget2D screen)
     {
-        if (_capturingScaledWorld && !_inInternalEndCapture && _worldTarget1 is not null)
+        for (int i = 0; i < targets.Length; i++)
+            if (ReferenceEquals(targets[i].RenderTarget, screen)) return true;
+        return false;
+    }
+
+    private static void PromoteForMrt(GraphicsDevice device, RenderTarget2D screen, Texture first)
+    {
+        // FNA clears ALL attachments when slot zero discards. A pre-copy would be
+        // immediately lost and would change the caller's shader and vertex state.
+        if (first is RenderTarget2D { RenderTargetUsage: RenderTargetUsage.DiscardContents } or
+            RenderTargetCube { RenderTargetUsage: RenderTargetUsage.DiscardContents })
         {
-            if (ReferenceEquals(renderTarget, Main.screenTarget))
+            ResetCapture();
+            return;
+        }
+
+        // Unlike EndCapture the caller can continue drawing without another Begin.
+        var vertices = device.GetVertexBuffers();
+        var indices = device.Indices;
+        // Reapplying a mod pass can change auxiliary pixel and vertex slots.
+        // These snapshots are only needed on the preserving MRT transition.
+        const int pixels = ShaderWarmupPatch.PixelSlots;
+        const int slots = pixels + ShaderWarmupPatch.VertexSlots;
+        var textures = new Texture?[slots];
+        var samplers = new SamplerState?[slots];
+        for (int i = 0; i < slots; i++)
+        {
+            textures[i] = i < pixels ? device.Textures[i] : device.VertexTextures[i - pixels];
+            samplers[i] = i < pixels ? device.SamplerStates[i] : device.VertexSamplerStates[i - pixels];
+        }
+        var blend = device.BlendState;
+        var raster = device.RasterizerState;
+        var depth = device.DepthStencilState;
+        var pass = _lastCapturePass;
+        try
+        {
+            ResolveWorld(screen);
+            if (pass is not null && ParentEffect(pass) is { IsDisposed: false } effect &&
+                ReferenceEquals(effect.GraphicsDevice, device) && effect.CurrentTechnique.Passes.Contains(pass))
+                pass.Apply();
+        }
+        finally
+        {
+            device.SetVertexBuffers(vertices);
+            device.Indices = indices;
+            for (int i = 0; i < pixels; i++)
             {
-                renderTarget = _worldTarget1;
+                device.Textures[i] = textures[i];
+                device.SamplerStates[i] = samplers[i];
             }
-
-            _boundToWorldTarget = ReferenceEquals(renderTarget, _worldTarget1);
+            for (int i = pixels; i < slots; i++)
+            {
+                device.VertexTextures[i - pixels] = textures[i];
+                device.VertexSamplerStates[i - pixels] = samplers[i];
+            }
+            device.BlendState = blend;
+            device.RasterizerState = raster;
+            device.DepthStencilState = depth;
         }
-        else
+    }
+
+    internal static RenderTargetBinding[] MatchMrtSize(RenderTargetBinding[] targets,
+        RenderTarget2D screen, RenderTarget2D world)
+    {
+        // GetRenderTargets() may have exposed the scaled binding to a caller.
+        // Match the other attachments without modifying its saved bindings.
+        RenderTarget2D? desired = null;
+        foreach (var binding in targets)
         {
-            _boundToWorldTarget = false;
+            Texture t = binding.RenderTarget;
+            if (ReferenceEquals(t, screen) || ReferenceEquals(t, world)) continue;
+            if (t is not RenderTarget2D other) continue;
+            if (other.Width == world.Width && other.Height == world.Height) desired = world;
+            else if (other.Width == screen.Width && other.Height == screen.Height) desired = screen;
+            break;
         }
-
-        orig(self, renderTarget);
+        if (desired is null) return targets;
+        RenderTarget2D replace = ReferenceEquals(desired, world) ? screen : world;
+        if (!IncludesScreen(targets, replace)) return targets;
+        var copy = (RenderTargetBinding[])targets.Clone();
+        for (int i = 0; i < copy.Length; i++)
+            if (ReferenceEquals(copy[i].RenderTarget, replace)) copy[i] = new RenderTargetBinding(desired);
+        return copy;
     }
 
     private static void OnSetRenderTargets(SetRenderTargetsOrig orig, GraphicsDevice self, RenderTargetBinding[]? renderTargets)
     {
-        if (_capturingScaledWorld && !_inInternalEndCapture && _worldTarget1 is not null &&
-            renderTargets is not null && renderTargets.Length == 1)
+        RenderTarget2D? screen = _nativeTarget;
+        if (screen is null || _worldTarget1 is null || !ReferenceEquals(screen.GraphicsDevice, self))
         {
-            if (ReferenceEquals(renderTargets[0].RenderTarget, Main.screenTarget))
-            {
-                SingleWorldTargetBinding[0] = new RenderTargetBinding(_worldTarget1);
-                renderTargets = SingleWorldTargetBinding;
-            }
-
-            _boundToWorldTarget = ReferenceEquals(renderTargets[0].RenderTarget, _worldTarget1);
+            orig(self, renderTargets);
+            return;
         }
-        else
+
+        if (renderTargets is { Length: 1 } && ReferenceEquals(renderTargets[0].RenderTarget, screen))
         {
-            _boundToWorldTarget = false;
+            SingleWorldTargetBinding[0] = new RenderTargetBinding(_worldTarget1);
+            renderTargets = SingleWorldTargetBinding;
+        }
+        else if (renderTargets is { Length: > 1 })
+        {
+            renderTargets = MatchMrtSize(renderTargets, screen, _worldTarget1);
+            if (IncludesScreen(renderTargets, screen))
+                PromoteForMrt(self, screen, renderTargets[0].RenderTarget);
         }
 
         orig(self, renderTargets);
+        _boundToWorldTarget = _nativeTarget is not null && renderTargets is { Length: > 0 } &&
+            IncludesScreen(renderTargets, _worldTarget1);
+    }
+
+    private sealed class ScreenSizeSlot(Effect effect)
+    {
+        internal readonly EffectParameter? Parameter = effect.Parameters["screenSize"] ?? effect.Parameters["ScreenSize"]
+            ?? effect.Parameters["uScreenSize"] ?? effect.Parameters["uScreenResolution"];
+    }
+
+    private static readonly ConditionalWeakTable<Effect, ScreenSizeSlot> ScreenSizes = new();
+
+    internal static bool UsesNativeScreenSize(Vector2 size, int width, int height) =>
+        size.X == width && size.Y == height;
+
+    private static void OnApplyPass(ApplyPassOrig orig, EffectPass pass)
+    {
+        if (_nativeTarget is null)
+        {
+            orig(pass);
+            return;
+        }
+
+        _lastCapturePass = pass;
+        // gl_FragCoord is in physical target pixels. Only change an exact native
+        // size for this upload, never the mod's cached value or a zoomed size.
+        if (_boundToWorldTarget && _nativeTarget is { } screen &&
+            ParentEffect(pass) is { } effect && ReferenceEquals(effect.GraphicsDevice, screen.GraphicsDevice) &&
+            ScreenSizes.GetValue(effect, static e => new ScreenSizeSlot(e)).Parameter is
+                { ParameterType: EffectParameterType.Single, ParameterClass: EffectParameterClass.Vector, ColumnCount: 2 } slot)
+        {
+            Vector2 original = slot.GetValueVector2();
+            if (UsesNativeScreenSize(original, _nativeW, _nativeH))
+            {
+                slot.SetValue(new Vector2(_worldW, _worldH));
+                try { orig(pass); }
+                finally { slot.SetValue(original); }
+                return;
+            }
+        }
+        orig(pass);
     }
 
     private static void OnReleaseTargets(ReleaseTargetsOrig orig, Main self)
@@ -683,6 +807,7 @@ internal static class DecoupledWorldScalePatch
     {
         Viewport vp = device.Viewport;
         if (_boundToWorldTarget &&
+            ReferenceEquals(device, _nativeTarget?.GraphicsDevice) &&
             vp.Width == _worldW &&
             vp.Height == _worldH &&
             _nativeW > 0 &&
@@ -707,7 +832,7 @@ internal static class DecoupledWorldScalePatch
         _nativeH = nativeH;
 
         if (_worldTarget1 is not null && !_worldTarget1.IsDisposed && !_worldTarget1.IsContentLost &&
-            _worldW == worldW && _worldH == worldH &&
+            ReferenceEquals(device, _worldTarget1.GraphicsDevice) && _worldW == worldW && _worldH == worldH &&
             _worldTarget1.Format == fmt && _worldTarget1.DepthStencilFormat == depthFmt)
         {
             return;
@@ -756,6 +881,8 @@ internal static class DecoupledWorldScalePatch
 
     private static void DisposeTargets()
     {
+        ResetCapture();
+        SingleWorldTargetBinding[0] = default;
         try { _worldTarget1?.Dispose(); } catch { }
         _worldTarget1 = null;
         _worldW = 0;

@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Mono.Cecil;
@@ -29,18 +30,13 @@ namespace MobileLauncher.Patches.Performance.PerfFixes;
 
 /// <summary>
 /// Ported PerformanceFixes optimizations for Fargo's mods (Fargowiltas, FargowiltasSouls, FargowiltasCrossmod),
-/// BannerBoost, MagicStorage, RecipeBrowser, RealisticSky, StarsAbove, OmniSwing, ThrowerUnification,
+/// BannerBoost, MagicStorage, RecipeBrowser, RealisticSky, StarsAbove,
 /// MasomodeEX, HighFPSSupport, and tModLoader's <see cref="EquipLoader"/>.
 /// </summary>
 internal static class ModPackFixesOtherMods
 {
     private const BindingFlags AnyFlags =
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
-
-    // ---- OmniSwingCache ----
-    private const uint OmniSwingLifetime = 300u;
-    private static readonly Dictionary<int, bool?> OmniSwingMap = new();
-    private static uint _omniSwingStamp;
 
     // ---- CandleFilter ----
     private static bool[] _isCandle = Array.Empty<bool>();
@@ -129,9 +125,6 @@ internal static class ModPackFixesOtherMods
     private static Func<UIElement, List<UIElement>>? _rbChildrenOf;
     private static Func<List<UIElement>, int>? _rbListVersionOf;
 
-    // ---- ThrowerAllowedMods ----
-    private static object? _throwerAllowedMods;
-
     // ---- WorldDataThrottle (MasomodeEX) ----
     private static Func<long>? _masoState;
     private static long _masoLastState = long.MinValue;
@@ -162,7 +155,7 @@ internal static class ModPackFixesOtherMods
     internal static int Install(List<IDisposable> created, DetourConfig order)
     {
         int count = 0;
-        count += ModPackFixesCoordinator.Try("OmniSwing.Cache", () => ApplyOmniSwingCache(created, order));
+        // Leave OmniSwing to evaluate live config and per-item state on each use.
         count += ModPackFixesCoordinator.Try("FargoDLC.CandleFilter", () => ApplyCandleFilter(created, order));
         count += ModPackFixesCoordinator.Try("FargoSouls.ShrapnelScan", () => ApplyShrapnelScan(created, order));
         count += ModPackFixesCoordinator.Try("Fargo.BuffBarFastPath", () => ApplyBuffBarFastPath(created, order));
@@ -177,18 +170,22 @@ internal static class ModPackFixesOtherMods
         count += ModPackFixesCoordinator.Try("StarsAbove.DialogueArchive", () => ApplyDialogueArchiveCheck(created, order));
         count += ModPackFixesCoordinator.Try("RecipeBrowser.BestiaryWhenShown", () => ApplyBestiaryWhenShown(created, order));
         count += ModPackFixesCoordinator.Try("RecipeBrowser.Grid", () => ApplyRecipeBrowserGrid(created, order));
-        count += ModPackFixesCoordinator.Try("ThrowerUnification.AllowedMods", () => ApplyThrowerAllowedMods(created, order));
+        // ThrowerUnification owns its mutable allowedMods set per instance.
         count += ModPackFixesCoordinator.Try("MasomodeEX.WorldDataThrottle", () => ApplyWorldDataThrottle(created, order));
         count += ModPackFixesCoordinator.Try("HighFPSSupport.TileChanges", () => ApplyHighFpsTileChanges(created, order));
         count += ModPackFixesCoordinator.Try("HighFPSSupport.SteadyLight", () => ApplySteadyLight(created, order));
         return count;
     }
 
-    internal static void OnWorldUnload() => ForgetSteadyLight();
+    internal static void OnWorldUnload()
+    {
+        Interlocked.Exchange(ref _skyCloudLastTs, 0L);
+        _shrapnelCheckedAt = uint.MaxValue;
+        ForgetSteadyLight();
+    }
 
     internal static void Clear()
     {
-        OmniSwingMap.Clear();
         _isCandle = Array.Empty<bool>();
         _shrapnelType = -1;
         _shrapnelCheckedAt = uint.MaxValue;
@@ -201,7 +198,7 @@ internal static class ModPackFixesOtherMods
         EquipSlots.Clear();
         EquipTextures.Clear();
         _zoneAstral = null;
-        _skyCloudLastTs = 0L;
+        Interlocked.Exchange(ref _skyCloudLastTs, 0L);
         _starsArchiveTemplate = null;
         _starsIdle = _starsBoss = _starsWeapon = null;
         _starsDialogueId = null;
@@ -212,33 +209,10 @@ internal static class ModPackFixesOtherMods
         _rbMoveOne = null;
         _rbChildrenOf = null;
         _rbListVersionOf = null;
-        _throwerAllowedMods = null;
         _masoState = null;
         _masoLastState = long.MinValue;
         _steadyActive = false;
         ForgetSteadyLight();
-    }
-
-    // ---- 1. OmniSwingCache ----
-    private static bool ApplyOmniSwingCache(List<IDisposable> created, DetourConfig order)
-    {
-        MethodInfo? target = ModPackFixesCoordinator.FindMethod("OmniSwing", "OmniSwing.SwingHandler", "ShouldForceAutoSwing", new[] { typeof(Item) });
-        if (target is null || target.ReturnType != typeof(bool?)) return false;
-
-        created.Add(new Hook(target, (Func<Func<Item, bool?>, Item, bool?>)((orig, item) =>
-        {
-            if (item is null || !Program.IsMainThread) return orig(item!);
-            if (Main.GameUpdateCount - _omniSwingStamp >= OmniSwingLifetime)
-            {
-                OmniSwingMap.Clear();
-                _omniSwingStamp = Main.GameUpdateCount;
-            }
-            if (OmniSwingMap.TryGetValue(item.type, out bool? res)) return res;
-            res = orig(item);
-            OmniSwingMap[item.type] = res;
-            return res;
-        }), order));
-        return true;
     }
 
     // ---- 2. CandleFilter ----
@@ -415,7 +389,7 @@ internal static class ModPackFixesOtherMods
                     {
                         return false;
                     }
-                    if (cached is null) return false;
+                    if (cached is not (int[] or List<int>)) return false;
                     ConstantGetterValues[slot] = cached;
                     var c = new ILCursor(il);
                     c.Emit(CecilOpCodes.Ldc_I4, slot);
@@ -439,7 +413,14 @@ internal static class ModPackFixesOtherMods
         return patched > 0;
     }
 
-    private static object? GetConstantValue(int slot) => ConstantGetterValues[slot];
+    private static object GetConstantValue(int slot) => CopyConstantIds(ConstantGetterValues[slot]);
+
+    internal static object CopyConstantIds(object? template) => template switch
+    {
+        int[] ids => ids.Clone(),
+        List<int> ids => new List<int>(ids),
+        _ => throw new InvalidOperationException("Missing constant ID collection")
+    };
 
     internal static bool BuildsConstantCollection(ILContext il)
     {
@@ -709,10 +690,14 @@ internal static class ModPackFixesOtherMods
         return false;
     }
 
-    private static void ListSetOrAppend<T>(List<T> list, int index, T value)
+    internal static void ListSetOrAppend<T>(List<T> list, int index, T value)
     {
         if (index < list.Count) list[index] = value;
-        else list.Add(value);
+        else
+        {
+            while (list.Count < index) list.Add(default!);
+            list.Add(value);
+        }
     }
 
     // ---- 9. StorageGlowmask (MagicStorage) ----
@@ -836,8 +821,7 @@ internal static class ModPackFixesOtherMods
     private static float SixtiethsSinceLastCloudFrame()
     {
         long now = Stopwatch.GetTimestamp();
-        long then = _skyCloudLastTs;
-        _skyCloudLastTs = now;
+        long then = Interlocked.Exchange(ref _skyCloudLastTs, now);
         return then == 0L ? 1f : Math.Clamp((float)((now - then) * 60.0 / Stopwatch.Frequency), 0f, 6f);
     }
 
@@ -1213,49 +1197,6 @@ internal static class ModPackFixesOtherMods
         List<UIElement> children = _rbChildrenOf!(element);
         for (int i = 0; i < children.Count; i++) MoveUiSubtree(children[i], dx, dy);
     }
-
-    // ---- 16. ThrowerAllowedMods ----
-    private static bool ApplyThrowerAllowedMods(List<IDisposable> created, DetourConfig order)
-    {
-        if (!ModLoader.TryGetMod("ThrowerUnification", out Mod thrower) || thrower.Code is null) return false;
-        Type? type = thrower.Code.GetType("ThrowerUnification.Content.StealthStrikes.DefaultStealthStrike");
-        FieldInfo? field = type?.GetField("allowedMods", BindingFlags.Instance | BindingFlags.NonPublic);
-        ConstructorInfo? ctor = type?.GetConstructor(BindingFlags.Instance | BindingFlags.Public, Type.EmptyTypes);
-        if (field?.FieldType != typeof(HashSet<string>) || ctor is null) return false;
-
-        _throwerAllowedMods = field.GetValue(ctor.Invoke(null));
-        if (_throwerAllowedMods is null) return false;
-
-        GuardedHookResult res = IlConflictGuard.TryInstallILHook(
-            "PerfFixes.Thrower.AllowedMods",
-            ctor,
-            il =>
-            {
-                var c = new ILCursor(il);
-                if (!c.TryGotoNext(i => i.MatchNewobj(out MethodReference? mr) && mr.DeclaringType.Name.StartsWith("HashSet", StringComparison.Ordinal)))
-                {
-                    return false;
-                }
-                ILCursor store = c.Clone();
-                if (!store.TryGotoNext(i => i.MatchStfld(out FieldReference? fr) && fr.Name == "allowedMods"))
-                {
-                    return false;
-                }
-
-                int removeCount = store.Index - c.Index - 1;
-                c.Next!.OpCode = CecilOpCodes.Call;
-                c.Next.Operand = il.Import(typeof(ModPackFixesOtherMods).GetMethod(nameof(GetThrowerAllowedMods), AnyFlags)!);
-                c.Index++;
-                if (removeCount > 0) c.RemoveRange(removeCount);
-                return true;
-            },
-            config: order);
-
-        if (res.Hook is not null) { created.Add(res.Hook); return true; }
-        return false;
-    }
-
-    private static HashSet<string> GetThrowerAllowedMods() => (HashSet<string>)_throwerAllowedMods!;
 
     // ---- 17. WorldDataThrottle (MasomodeEX) ----
     private static bool ApplyWorldDataThrottle(List<IDisposable> created, DetourConfig order)
