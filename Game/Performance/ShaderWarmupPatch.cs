@@ -83,8 +83,36 @@ internal static class ShaderWarmupPatch
     private static readonly HashSet<Effect> SeenEffects = new(ReferenceEqualityComparer.Instance);
     internal const int PixelSlots = 16;
     internal const int VertexSlots = 4;
+    private static readonly bool HasTextureCollectionArrayField =
+        typeof(TextureCollection).GetField("textures", BindingFlags.Instance | BindingFlags.NonPublic)?.FieldType == typeof(Texture[]);
+    private static readonly bool HasSamplerCollectionArrayField =
+        typeof(SamplerStateCollection).GetField("samplers", BindingFlags.Instance | BindingFlags.NonPublic)?.FieldType == typeof(SamplerState[]);
     private static readonly SamplerState?[] SavedSamplers = new SamplerState?[PixelSlots + VertexSlots];
     private static readonly Texture?[] SavedTextures = new Texture?[PixelSlots + VertexSlots];
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "textures")]
+    private static extern ref Texture?[]? TextureCollectionArrayRef(TextureCollection collection);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "samplers")]
+    private static extern ref SamplerState?[]? SamplerCollectionArrayRef(SamplerStateCollection collection);
+
+    // Mali GLES 3.2 exposes 16 combined units, leaving VertexTextures/VertexSamplerStates with 0 slots.
+    internal static int TextureSlotCount(TextureCollection? collection, int maxSlots)
+    {
+        if (collection is null || maxSlots <= 0 || !HasTextureCollectionArrayField) return 0;
+        Texture?[]? arr = TextureCollectionArrayRef(collection);
+        return arr is null ? 0 : Math.Min(arr.Length, maxSlots);
+    }
+
+    internal static int SamplerSlotCount(SamplerStateCollection? collection, int maxSlots)
+    {
+        if (collection is null || maxSlots <= 0 || !HasSamplerCollectionArrayField) return 0;
+        SamplerState?[]? arr = SamplerCollectionArrayRef(collection);
+        return arr is null ? 0 : Math.Min(arr.Length, maxSlots);
+    }
+
+    internal static int BoundSlotCount(TextureCollection? textures, SamplerStateCollection? samplers, int maxSlots) =>
+        Math.Min(TextureSlotCount(textures, maxSlots), SamplerSlotCount(samplers, maxSlots));
     private static WarmupItem? _inProgressItem;
     private static int _inProgressTechIndex;
     private static int _inProgressPassIndex;
@@ -528,19 +556,24 @@ internal static class ShaderWarmupPatch
         DepthStencilState prevDepth = device.DepthStencilState;
         RasterizerState prevRaster = device.RasterizerState;
         EffectPass? prevPass = GpuBandwidthFastPathPatch.LastAppliedPass;
-        for (int i = 0; i < PixelSlots; i++)
-        {
-            SavedTextures[i] = device.Textures[i];
-            SavedSamplers[i] = device.SamplerStates[i];
-        }
-        for (int i = 0; i < VertexSlots; i++)
-        {
-            SavedTextures[PixelSlots + i] = device.VertexTextures[i];
-            SavedSamplers[PixelSlots + i] = device.VertexSamplerStates[i];
-        }
+        int pixelSlots = BoundSlotCount(device.Textures, device.SamplerStates, PixelSlots);
+        int vertexSlots = BoundSlotCount(device.VertexTextures, device.VertexSamplerStates, VertexSlots);
+        bool savedSlots = false;
 
         try
         {
+            for (int i = 0; i < pixelSlots; i++)
+            {
+                SavedTextures[i] = device.Textures[i];
+                SavedSamplers[i] = device.SamplerStates[i];
+            }
+            for (int i = 0; i < vertexSlots; i++)
+            {
+                SavedTextures[PixelSlots + i] = device.VertexTextures[i];
+                SavedSamplers[PixelSlots + i] = device.VertexSamplerStates[i];
+            }
+            savedSlots = true;
+
             _target ??= new RenderTarget2D(device, 4, 4, false, SurfaceFormat.Color, DepthFormat.None);
             if (_pixel == null)
             {
@@ -556,7 +589,8 @@ internal static class ShaderWarmupPatch
             device.BlendState = BlendState.AlphaBlend;
             device.DepthStencilState = DepthStencilState.None;
             device.RasterizerState = RasterizerState.CullNone;
-            for (int s = 0; s < 4; s++)
+            int bindSlots = Math.Min(4, pixelSlots);
+            for (int s = 0; s < bindSlots; s++)
             {
                 device.Textures[s] = _pixel;
                 device.SamplerStates[s] = SamplerState.PointClamp;
@@ -705,15 +739,18 @@ internal static class ShaderWarmupPatch
                     device.BlendState = prevBlend;
                     device.DepthStencilState = prevDepth;
                     device.RasterizerState = prevRaster;
-                    for (int i = 0; i < PixelSlots; i++)
+                    if (savedSlots)
                     {
-                        device.Textures[i] = SavedTextures[i];
-                        device.SamplerStates[i] = SavedSamplers[i];
-                    }
-                    for (int i = 0; i < VertexSlots; i++)
-                    {
-                        device.VertexTextures[i] = SavedTextures[PixelSlots + i];
-                        device.VertexSamplerStates[i] = SavedSamplers[PixelSlots + i];
+                        for (int i = 0; i < pixelSlots; i++)
+                        {
+                            device.Textures[i] = SavedTextures[i];
+                            device.SamplerStates[i] = SavedSamplers[i];
+                        }
+                        for (int i = 0; i < vertexSlots; i++)
+                        {
+                            device.VertexTextures[i] = SavedTextures[PixelSlots + i];
+                            device.VertexSamplerStates[i] = SavedSamplers[PixelSlots + i];
+                        }
                     }
                 }
             }

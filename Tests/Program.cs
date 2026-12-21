@@ -1191,6 +1191,17 @@ internal static class Program
         GpuBandwidthFastPathPatch.OnWorldUnload();
         Assert(GpuBandwidthFastPathPatch.LastAppliedPass is null, "Release shader references on world unload.");
         Assert(ShaderWarmupPatch.PixelSlots == 16 && ShaderWarmupPatch.VertexSlots == 4, "Save every FNA sampler slot.");
+        var texCtor = typeof(TextureCollection).GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic, null, [typeof(int), typeof(bool[])], null)!;
+        var sampCtor = typeof(SamplerStateCollection).GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic, null, [typeof(int), typeof(bool[])], null)!;
+        var maliVertexTex = (TextureCollection)texCtor.Invoke([0, new bool[4]]);
+        var maliVertexSamp = (SamplerStateCollection)sampCtor.Invoke([0, new bool[4]]);
+        var pixelTex = (TextureCollection)texCtor.Invoke([16, new bool[16]]);
+        var shortSamp = (SamplerStateCollection)sampCtor.Invoke([8, new bool[16]]);
+        Assert(ShaderWarmupPatch.BoundSlotCount(maliVertexTex, maliVertexSamp, ShaderWarmupPatch.VertexSlots) == 0 &&
+            ShaderWarmupPatch.TextureSlotCount(maliVertexTex, ShaderWarmupPatch.VertexSlots) == 0 &&
+            ShaderWarmupPatch.BoundSlotCount(pixelTex, shortSamp, ShaderWarmupPatch.PixelSlots) == 8 &&
+            ShaderWarmupPatch.BoundSlotCount(null, shortSamp, ShaderWarmupPatch.PixelSlots) == 0,
+            "Clamp texture/sampler slot counts to backing array bounds (Mali GLES has 0 vertex texture slots).");
         Assert(EntityAndLightingFastPathPatch.OverridesWorldDraw(typeof(BeamItem)) &&
             !EntityAndLightingFastPathPatch.OverridesWorldDraw(typeof(DummyItem)), "Only custom world draws protect loot beams.");
         Rectangle areas = EntityAndLightingFastPathPatch.UnionLightAreas(

@@ -641,14 +641,20 @@ internal static class DecoupledWorldScalePatch
         var indices = device.Indices;
         // Reapplying a mod pass can change auxiliary pixel and vertex slots.
         // These snapshots are only needed on the preserving MRT transition.
-        const int pixels = ShaderWarmupPatch.PixelSlots;
-        const int slots = pixels + ShaderWarmupPatch.VertexSlots;
+        int pixels = ShaderWarmupPatch.BoundSlotCount(device.Textures, device.SamplerStates, ShaderWarmupPatch.PixelSlots);
+        int vertex = ShaderWarmupPatch.BoundSlotCount(device.VertexTextures, device.VertexSamplerStates, ShaderWarmupPatch.VertexSlots);
+        int slots = pixels + vertex;
         var textures = new Texture?[slots];
         var samplers = new SamplerState?[slots];
-        for (int i = 0; i < slots; i++)
+        for (int i = 0; i < pixels; i++)
         {
-            textures[i] = i < pixels ? device.Textures[i] : device.VertexTextures[i - pixels];
-            samplers[i] = i < pixels ? device.SamplerStates[i] : device.VertexSamplerStates[i - pixels];
+            textures[i] = device.Textures[i];
+            samplers[i] = device.SamplerStates[i];
+        }
+        for (int i = 0; i < vertex; i++)
+        {
+            textures[pixels + i] = device.VertexTextures[i];
+            samplers[pixels + i] = device.VertexSamplerStates[i];
         }
         var blend = device.BlendState;
         var raster = device.RasterizerState;
@@ -670,10 +676,10 @@ internal static class DecoupledWorldScalePatch
                 device.Textures[i] = textures[i];
                 device.SamplerStates[i] = samplers[i];
             }
-            for (int i = pixels; i < slots; i++)
+            for (int i = 0; i < vertex; i++)
             {
-                device.VertexTextures[i - pixels] = textures[i];
-                device.VertexSamplerStates[i - pixels] = samplers[i];
+                device.VertexTextures[i] = textures[pixels + i];
+                device.VertexSamplerStates[i] = samplers[pixels + i];
             }
             device.BlendState = blend;
             device.RasterizerState = raster;

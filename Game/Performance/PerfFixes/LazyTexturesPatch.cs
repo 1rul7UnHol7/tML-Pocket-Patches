@@ -525,7 +525,8 @@ internal static class LazyTexturesPatch
         bool[]? modified = HasModifiedSamplersField ? ModifiedSamplersRef(gd) : null;
         TextureCollection vertexTextures = gd.VertexTextures;
         bool[]? modifiedVertex = HasModifiedVertexSamplersField ? ModifiedVertexSamplersRef(gd) : null;
-        int limit = modified is not null ? modified.Length : 16;
+        int pixelSlots = ShaderWarmupPatch.TextureSlotCount(textures, ShaderWarmupPatch.PixelSlots);
+        int limit = modified is not null ? Math.Min(modified.Length, pixelSlots) : pixelSlots;
 
         for (int i = 0; i < limit; i++)
         {
@@ -548,7 +549,8 @@ internal static class LazyTexturesPatch
             }
         }
 
-        int vertexLimit = modifiedVertex?.Length ?? 4;
+        int vertexSlots = ShaderWarmupPatch.TextureSlotCount(vertexTextures, ShaderWarmupPatch.VertexSlots);
+        int vertexLimit = modifiedVertex is not null ? Math.Min(modifiedVertex.Length, vertexSlots) : vertexSlots;
         for (int i = 0; i < vertexLimit; i++)
         {
             if (modifiedVertex is not null && !modifiedVertex[i]) continue;
