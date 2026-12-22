@@ -661,6 +661,7 @@ internal static class ShaderWarmupPatch
                     {
                         bool techFinished = WarmTechnique(
                             device,
+                            effect,
                             techniques[_inProgressTechIndex],
                             spriteEffectPass,
                             item.Flags,
@@ -684,6 +685,7 @@ internal static class ShaderWarmupPatch
                 {
                     bool techFinished = WarmTechnique(
                         device,
+                        effect,
                         currentTech,
                         spriteEffectPass,
                         item.Flags,
@@ -908,6 +910,7 @@ internal static class ShaderWarmupPatch
 
     private static bool WarmTechnique(
         GraphicsDevice device,
+        Effect effect,
         EffectTechnique? technique,
         EffectPass? spriteEffectPass,
         WarmupFlags flags,
@@ -925,33 +928,43 @@ internal static class ShaderWarmupPatch
 
         EffectPassCollection passes = technique.Passes;
         int passCount = passes.Count;
-        while (passIndex < passCount)
+        if (passIndex >= passCount)
         {
-            if (!HasWarmupBudgetRemaining(
-                    sw.ElapsedMilliseconds,
-                    frameBudgetMs,
-                    _totalWarmupMs,
-                    _warmedPasses,
-                    _orbitStageActive,
-                    _skipRequested))
-            {
-                return false;
-            }
+            return true;
+        }
 
-            EffectPass pass = passes[passIndex];
-            passIndex++;
+        if (!HasWarmupBudgetRemaining(
+                sw.ElapsedMilliseconds,
+                frameBudgetMs,
+                _totalWarmupMs,
+                _warmedPasses,
+                _orbitStageActive,
+                _skipRequested))
+        {
+            return false;
+        }
 
+        EffectTechnique? prevTechnique = effect.CurrentTechnique;
+        bool switchedTechnique = !ReferenceEquals(prevTechnique, technique);
+        if (switchedTechnique)
+        {
             try
             {
-                device.BlendState = BlendState.AlphaBlend;
-                // Rebind SpriteBatch's own SpriteEffect VS before each pass so pixel-only shaders
-                // warm up against the exact VS hash used by SpriteBatch in gameplay (never a stale custom VS).
-                spriteEffectPass?.Apply();
-                pass.Apply();
-                device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
+                effect.CurrentTechnique = technique;
+            }
+            catch
+            {
+                _skippedPasses += Math.Max(1, passCount - passIndex);
+                passIndex = passCount;
+                return true;
+            }
+        }
 
-                if (isVulkan &&
-                    HasWarmupBudgetRemaining(
+        try
+        {
+            while (passIndex < passCount)
+            {
+                if (!HasWarmupBudgetRemaining(
                         sw.ElapsedMilliseconds,
                         frameBudgetMs,
                         _totalWarmupMs,
@@ -959,78 +972,117 @@ internal static class ShaderWarmupPatch
                         _orbitStageActive,
                         _skipRequested))
                 {
-                    device.BlendState = BlendState.Additive;
-                    device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
-
-                    if ((flags & WarmupFlags.ScreenFilter) != 0 &&
-                        sw.ElapsedMilliseconds < frameBudgetMs)
-                    {
-                        device.BlendState = BlendState.NonPremultiplied;
-                        device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
-                        if (sw.ElapsedMilliseconds < frameBudgetMs)
-                        {
-                            device.BlendState = BlendState.Opaque;
-                            device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
-                        }
-                    }
-
-                    if ((flags & WarmupFlags.PrimitiveTrail) != 0 &&
-                        sw.ElapsedMilliseconds < frameBudgetMs)
-                    {
-                        device.BlendState = BlendState.AlphaBlend;
-                        device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupTriangle, 0, 1);
-                        if (sw.ElapsedMilliseconds < frameBudgetMs)
-                        {
-                            device.BlendState = BlendState.Additive;
-                            device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupTriangle, 0, 1);
-                        }
-
-                        // Only warm VertexPositionColor (no TEXCOORD0) when the shader does not
-                        // require TEXCOORD0; otherwise Vulkan pipeline creation aborts CoreCLR.
-                        if (inputCompat == VertexInputCompat.PositionColorOnly &&
-                            sw.ElapsedMilliseconds < frameBudgetMs)
-                        {
-                            try
-                            {
-                                device.BlendState = BlendState.AlphaBlend;
-                                device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupColorTriangle, 0, 1);
-                                if (sw.ElapsedMilliseconds < frameBudgetMs)
-                                {
-                                    device.BlendState = BlendState.Additive;
-                                    device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupColorTriangle, 0, 1);
-                                }
-                            }
-                            catch
-                            {
-                                // Expected when a trail shader requires texcoord attributes.
-                            }
-                        }
-                    }
+                    return false;
                 }
 
-                _warmedPasses++;
-                anyWarmed = true;
-            }
-            catch
-            {
-                // Custom vertex declarations or mod-specific required parameters can fail safely.
-                _skippedPasses++;
+                EffectPass pass = passes[passIndex];
+                passIndex++;
+
+                try
+                {
+                    device.BlendState = BlendState.AlphaBlend;
+                    // Rebind SpriteBatch's own SpriteEffect VS before each pass so pixel-only shaders
+                    // warm up against the exact VS hash used by SpriteBatch in gameplay (never a stale custom VS).
+                    spriteEffectPass?.Apply();
+                    pass.Apply();
+                    device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
+
+                    if (isVulkan &&
+                        HasWarmupBudgetRemaining(
+                            sw.ElapsedMilliseconds,
+                            frameBudgetMs,
+                            _totalWarmupMs,
+                            _warmedPasses,
+                            _orbitStageActive,
+                            _skipRequested))
+                    {
+                        device.BlendState = BlendState.Additive;
+                        device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
+
+                        if ((flags & WarmupFlags.ScreenFilter) != 0 &&
+                            sw.ElapsedMilliseconds < frameBudgetMs)
+                        {
+                            device.BlendState = BlendState.NonPremultiplied;
+                            device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
+                            if (sw.ElapsedMilliseconds < frameBudgetMs)
+                            {
+                                device.BlendState = BlendState.Opaque;
+                                device.DrawUserPrimitives(PrimitiveType.TriangleList, WarmupTriangle, 0, 1);
+                            }
+                        }
+
+                        if ((flags & WarmupFlags.PrimitiveTrail) != 0 &&
+                            sw.ElapsedMilliseconds < frameBudgetMs)
+                        {
+                            device.BlendState = BlendState.AlphaBlend;
+                            device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupTriangle, 0, 1);
+                            if (sw.ElapsedMilliseconds < frameBudgetMs)
+                            {
+                                device.BlendState = BlendState.Additive;
+                                device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupTriangle, 0, 1);
+                            }
+
+                            // Only warm VertexPositionColor (no TEXCOORD0) when the shader does not
+                            // require TEXCOORD0; otherwise Vulkan pipeline creation aborts CoreCLR.
+                            if (inputCompat == VertexInputCompat.PositionColorOnly &&
+                                sw.ElapsedMilliseconds < frameBudgetMs)
+                            {
+                                try
+                                {
+                                    device.BlendState = BlendState.AlphaBlend;
+                                    device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupColorTriangle, 0, 1);
+                                    if (sw.ElapsedMilliseconds < frameBudgetMs)
+                                    {
+                                        device.BlendState = BlendState.Additive;
+                                        device.DrawUserPrimitives(PrimitiveType.TriangleStrip, WarmupColorTriangle, 0, 1);
+                                    }
+                                }
+                                catch
+                                {
+                                    // Expected when a trail shader requires texcoord attributes.
+                                }
+                            }
+                        }
+                    }
+
+                    _warmedPasses++;
+                    anyWarmed = true;
+                }
+                catch
+                {
+                    // Custom vertex declarations or mod-specific required parameters can fail safely.
+                    _skippedPasses++;
+                }
+
+                if (passIndex < passCount &&
+                    !HasWarmupBudgetRemaining(
+                        sw.ElapsedMilliseconds,
+                        frameBudgetMs,
+                        _totalWarmupMs,
+                        _warmedPasses,
+                        _orbitStageActive,
+                        _skipRequested))
+                {
+                    return false;
+                }
             }
 
-            if (passIndex < passCount &&
-                !HasWarmupBudgetRemaining(
-                    sw.ElapsedMilliseconds,
-                    frameBudgetMs,
-                    _totalWarmupMs,
-                    _warmedPasses,
-                    _orbitStageActive,
-                    _skipRequested))
+            return true;
+        }
+        finally
+        {
+            if (switchedTechnique && prevTechnique is not null)
             {
-                return false;
+                try
+                {
+                    effect.CurrentTechnique = prevTechnique;
+                }
+                catch
+                {
+                    // Ignore restore failure if the effect was disposed mid-warmup.
+                }
             }
         }
-
-        return true;
     }
 
     private static void StartSkipListener(IAndroidBridge bridge)

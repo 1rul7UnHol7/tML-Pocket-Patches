@@ -61,6 +61,7 @@ public static class RenderTargetCachePatch
     private static bool _allowBgEmptySkip = true;
     private static bool _allowWallEmptySkip = true;
     private static bool _allowBlackEmptySkip = true;
+    private static bool _allowRoundRobinParking = true;
     private static bool _bgNeedsNonSubworldGuard;
     private static bool _bgNeedsCalamityLayerGuard;
     private static PropertyInfo? _subworldCurrentProp;
@@ -105,6 +106,7 @@ public static class RenderTargetCachePatch
     internal static bool IsBackgroundCleanEmpty => _bgCleanEmpty;
     internal static bool IsWallCleanEmpty => _wallCleanEmpty;
     internal static bool IsBlackCleanEmpty => _blackCleanEmpty;
+    internal static bool AllowRoundRobinParking => _allowRoundRobinParking;
     internal static bool IsRoundRobinManaged => _cadence > 0;
     internal static bool RebuildRequiredThisFrame { get; private set; }
     internal static int CurrentCleanEmptyMask =>
@@ -200,7 +202,7 @@ public static class RenderTargetCachePatch
             created.Insert(0, new StateResetDisposable());
 
             Console.WriteLine(
-                $"[MobilePerfRenderTarget] Active: cadence={_cadence}, " +
+                $"[MobilePerfRenderTarget] Active: cadence={_cadence}, parking={(_allowRoundRobinParking ? "on" : "mod")}, " +
                 $"emptySkip=(water:{(_allowWaterEmptySkip ? "on" : "mod")},bg:{(_allowBgEmptySkip ? "on" : "mod")}," +
                 $"wall:{(_allowWallEmptySkip ? "on" : "mod")},black:{(_allowBlackEmptySkip ? "on" : "mod")}), " +
                 $"compositeSkip={compositeSkips}/2, backbufferRestore={BackBufferRestoreStatus}.");
@@ -688,7 +690,8 @@ public static class RenderTargetCachePatch
 
             bool hasDirtyPhase = _dirtyPhaseMask != 0;
             int counter = Main.gamePaused ? 1 : ++_cadenceCounter;
-            if (ShouldParkRoundRobin(effectiveCadence, Main.gamePaused, _hasBuiltWorldTargets, hasDirtyPhase, cameraJumped, modeChanged, counter, approachingEdge))
+            if (_allowRoundRobinParking &&
+                ShouldParkRoundRobin(effectiveCadence, Main.gamePaused, _hasBuiltWorldTargets, hasDirtyPhase, cameraJumped, modeChanged, counter, approachingEdge))
             {
                 savedRenderCount = Main.renderCount;
                 Main.renderCount = -1;
@@ -1062,7 +1065,7 @@ public static class RenderTargetCachePatch
         ClearEmptyFlags();
     }
 
-    private static void DetectExternalTargetDrawHooks()
+    internal static void DetectExternalTargetDrawHooks()
     {
         const BindingFlags any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
@@ -1168,6 +1171,12 @@ public static class RenderTargetCachePatch
             !HasUnhandledHooks(typeof(Main), "DrawBlack",
                 static src => src.StartsWith("CalamityMod:CalamityMod.BiomeManagers.SunkenSeaBiome.", StringComparison.Ordinal),
                 typeof(bool));
+
+        // Only disable round-robin renderCount parking when a mod hooks RenderTiles/RenderTiles2
+        // (e.g. FancyLighting); wall-only hooks like SpiritReforged remain safe with rtCadence.
+        _allowRoundRobinParking =
+            !HasUnhandledHooks(typeof(Main), "RenderTiles", null) &&
+            !HasUnhandledHooks(typeof(Main), "RenderTiles2", null);
     }
 
     private static bool IsInsideSubworld()
@@ -1199,6 +1208,7 @@ public static class RenderTargetCachePatch
         _allowBgEmptySkip = true;
         _allowWallEmptySkip = true;
         _allowBlackEmptySkip = true;
+        _allowRoundRobinParking = true;
         _bgNeedsNonSubworldGuard = false;
         _bgNeedsCalamityLayerGuard = false;
         _subworldCurrentProp = null;

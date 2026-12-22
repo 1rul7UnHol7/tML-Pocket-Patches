@@ -379,7 +379,7 @@ internal static class LazyTexturesPatch
 
                 foreach (MethodBase target in ModCodeScanner.FindLoadTimeTextureRequestMethods(mod))
                 {
-                    if (!ShouldJitMethod(mod.PreJITFilter, target))
+                    if (!CanHookLoadTimeRequestMethod(mod.PreJITFilter, target))
                     {
                         continue;
                     }
@@ -485,6 +485,9 @@ internal static class LazyTexturesPatch
             ExitTextureDispose(self);
         }
     }
+
+    internal static bool CanHookLoadTimeRequestMethod(PreJITFilter? filter, MethodBase target) =>
+        !target.ContainsGenericParameters && ShouldJitMethod(filter, target);
 
     private static bool ShouldJitMethod(PreJITFilter? filter, MethodBase method)
     {

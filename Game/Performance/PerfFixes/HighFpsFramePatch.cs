@@ -308,6 +308,41 @@ internal static class HighFpsFramePatch
         }
     }
 
+    internal static bool HasExternalLightingHooks(out string? conflictDetail)
+    {
+        Type engine = typeof(LightingEngine);
+        return HasExternalLightingHooks(
+            out conflictDetail,
+            engine.GetMethod("ProcessBlur", AnyFlags, null, Type.EmptyTypes, null),
+            typeof(LightMap).GetMethod("Blur", AnyFlags, null, Type.EmptyTypes, null),
+            engine.GetMethod("ProcessArea", AnyFlags, null, new[] { typeof(Rectangle) }, null),
+            engine.GetMethod("Present", AnyFlags, null, Type.EmptyTypes, null));
+    }
+
+    private static bool HasExternalLightingHooks(out string? conflictDetail, params MethodInfo?[] methods)
+    {
+        foreach (MethodInfo? method in methods)
+        {
+            if (method is null)
+            {
+                continue;
+            }
+
+            IlInspectionResult info = IlConflictGuard.Inspect(method);
+            if (info.HasExternalILHooks || info.HasExternalDetours)
+            {
+                var sources = new List<string>(info.ExternalILHookSources.Count + info.ExternalDetourSources.Count);
+                sources.AddRange(info.ExternalILHookSources);
+                sources.AddRange(info.ExternalDetourSources);
+                conflictDetail = $"{method.DeclaringType?.Name}.{method.Name} [{string.Join(", ", sources)}]";
+                return true;
+            }
+        }
+
+        conflictDetail = null;
+        return false;
+    }
+
     private static void InstallBlurAhead(List<IDisposable> created)
     {
         Type engine = typeof(LightingEngine);
@@ -320,11 +355,20 @@ internal static class HighFpsFramePatch
         MethodInfo? area = engine.GetMethod("ProcessArea", AnyFlags);
         MethodInfo? rebuild = engine.GetMethod("Rebuild", AnyFlags);
         MethodInfo? clear = engine.GetMethod("Clear", AnyFlags);
+        MethodInfo? mapBlur = typeof(LightMap).GetMethod("Blur", AnyFlags, null, Type.EmptyTypes, null);
 
         if (blurWorkingField?.FieldType != typeof(LightMap) || blurStateField is null ||
             blurStep is null || presentStep is null || decayStep is null || lightsStep is null ||
             area is null || rebuild is null || clear is null)
         {
+            return;
+        }
+
+        // Skip when a lighting mod hooks the blur/present pipeline (e.g. FancyLighting):
+        // OnStartBlur bypasses orig(ProcessBlur) and runs LightMap.Blur off-thread.
+        if (HasExternalLightingHooks(out string? conflictDetail, blurStep, mapBlur, area, presentStep))
+        {
+            Console.WriteLine($"[MobilePerfBlurAhead] Skipped due to external lighting hook(s) on {conflictDetail}.");
             return;
         }
 

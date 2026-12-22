@@ -79,6 +79,7 @@ internal static class Program
         TestModCacheIsolation();
         TestOverrideDispatch();
         TestFrameState();
+        TestFancyLightingAndWarmupFixes();
         Console.WriteLine($"[Patches.Tests] ALL {_passed} CHECKS PASSED.");
         return 0;
     }
@@ -1553,6 +1554,139 @@ internal static class Program
         area.SetValue(engine, box);
         typeof(HighFpsFramePatch).GetMethod("SettleBlur", PrivateStatic)!.Invoke(null, [engine, true]);
         Assert((Rectangle)active.GetValue(engine)! == box, "Early blur settlement must present before any OnHoldPresent call.");
+    }
+
+    private static void TestFancyLightingAndWarmupFixes()
+    {
+        // Build real external-assembly detour/IL methods so IlConflictGuard treats them as Workshop mods.
+        var asm = System.Reflection.Emit.AssemblyBuilder.DefineDynamicAssembly(
+            new AssemblyName("FakeExternalMod"),
+            System.Reflection.Emit.AssemblyBuilderAccess.Run);
+        var mod = asm.DefineDynamicModule("FakeExternalMod");
+        var typeBuilder = mod.DefineType("FakeExternalMod.ModHooks", TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed);
+
+        MethodInfo DefineNoopDetour(string name, Type[] paramTypes)
+        {
+            var mb = typeBuilder.DefineMethod(name, MethodAttributes.Public | MethodAttributes.Static, typeof(void), paramTypes);
+            var il = mb.GetILGenerator();
+            il.Emit(System.Reflection.Emit.OpCodes.Ret);
+            return mb;
+        }
+
+        DefineNoopDetour("OnEngine", [typeof(Action<LightingEngine>), typeof(LightingEngine)]);
+        DefineNoopDetour("OnLightMap", [typeof(Action<LightMap>), typeof(LightMap)]);
+        DefineNoopDetour("OnProcessArea", [typeof(Action<LightingEngine, Rectangle>), typeof(LightingEngine), typeof(Rectangle)]);
+        DefineNoopDetour("OnMain", [typeof(Action<Terraria.Main>), typeof(Terraria.Main)]);
+        var externalHooksType = typeBuilder.CreateType()!;
+
+        MethodInfo onEngine = externalHooksType.GetMethod("OnEngine")!;
+        MethodInfo onLightMap = externalHooksType.GetMethod("OnLightMap")!;
+        MethodInfo onProcessArea = externalHooksType.GetMethod("OnProcessArea")!;
+        MethodInfo onMain = externalHooksType.GetMethod("OnMain")!;
+
+        const BindingFlags any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+        // PF-21: BlurAhead must skip when an external lighting mod hooks ProcessBlur, LightMap.Blur,
+        // ProcessArea, or Present, while still allowing Calamity's UpdateLightDecay hook.
+        Assert(!HighFpsFramePatch.HasExternalLightingHooks(out _),
+            "BlurAhead must remain eligible when no external lighting hooks exist.");
+
+        MethodInfo decayMethod = typeof(LightingEngine).GetMethod("UpdateLightDecay", any, null, Type.EmptyTypes, null)!;
+        using (new Hook(decayMethod, onEngine))
+        {
+            Assert(!HighFpsFramePatch.HasExternalLightingHooks(out _),
+                "External UpdateLightDecay hook (e.g. Calamity) must not disable BlurAhead.");
+        }
+
+        MethodInfo processBlurMethod = typeof(LightingEngine).GetMethod("ProcessBlur", any, null, Type.EmptyTypes, null)!;
+        using (new Hook(processBlurMethod, onEngine))
+        {
+            Assert(HighFpsFramePatch.HasExternalLightingHooks(out string? detail) &&
+                detail is not null && detail.Contains("LightingEngine.ProcessBlur", StringComparison.Ordinal),
+                "External LightingEngine.ProcessBlur hook must disable BlurAhead.");
+        }
+
+        MethodInfo mapBlurMethod = typeof(LightMap).GetMethod("Blur", any, null, Type.EmptyTypes, null)!;
+        using (new Hook(mapBlurMethod, onLightMap))
+        {
+            Assert(HighFpsFramePatch.HasExternalLightingHooks(out string? detail) &&
+                detail is not null && detail.Contains("LightMap.Blur", StringComparison.Ordinal),
+                "External LightMap.Blur hook must disable BlurAhead.");
+        }
+
+        MethodInfo processAreaMethod = typeof(LightingEngine).GetMethod("ProcessArea", any, null, [typeof(Rectangle)], null)!;
+        using (new Hook(processAreaMethod, onProcessArea))
+        {
+            Assert(HighFpsFramePatch.HasExternalLightingHooks(out string? detail) &&
+                detail is not null && detail.Contains("LightingEngine.ProcessArea", StringComparison.Ordinal),
+                "External LightingEngine.ProcessArea hook must disable BlurAhead.");
+        }
+
+        MethodInfo presentMethod = typeof(LightingEngine).GetMethod("Present", any, null, Type.EmptyTypes, null)!;
+        using (new Hook(presentMethod, onEngine))
+        {
+            Assert(HighFpsFramePatch.HasExternalLightingHooks(out string? detail) &&
+                detail is not null && detail.Contains("LightingEngine.Present", StringComparison.Ordinal),
+                "External LightingEngine.Present hook must disable BlurAhead.");
+        }
+
+        Assert(!HighFpsFramePatch.HasExternalLightingHooks(out _),
+            "BlurAhead eligibility must recover once external lighting hooks are disposed.");
+
+        // PF-22: RenderTargetCachePatch must disable round-robin parking only on external RenderTiles/RenderTiles2
+        // hooks (FancyLighting), keeping parking active when only RenderWalls (SpiritReforged) is hooked.
+        RenderTargetCachePatch.DetectExternalTargetDrawHooks();
+        Assert(RenderTargetCachePatch.AllowRoundRobinParking,
+            "Round-robin parking must default to enabled when no tile render hooks exist.");
+
+        MethodInfo renderWallsMethod = typeof(Terraria.Main).GetMethod("RenderWalls", any, null, Type.EmptyTypes, null)!;
+        using (new Hook(renderWallsMethod, onMain))
+        {
+            RenderTargetCachePatch.DetectExternalTargetDrawHooks();
+            Assert(RenderTargetCachePatch.AllowRoundRobinParking,
+                "Wall-only RenderWalls hook (e.g. SpiritReforged) must keep round-robin parking active.");
+        }
+
+        MethodInfo renderTilesMethod = typeof(Terraria.Main).GetMethod("RenderTiles", any, null, Type.EmptyTypes, null)!;
+        using (new Hook(renderTilesMethod, onMain))
+        {
+            RenderTargetCachePatch.DetectExternalTargetDrawHooks();
+            Assert(!RenderTargetCachePatch.AllowRoundRobinParking,
+                "External Main.RenderTiles hook (e.g. FancyLighting) must disable round-robin parking.");
+        }
+
+        MethodInfo renderTiles2Method = typeof(Terraria.Main).GetMethod("RenderTiles2", any, null, Type.EmptyTypes, null)!;
+        using (new Hook(renderTiles2Method, onMain))
+        {
+            RenderTargetCachePatch.DetectExternalTargetDrawHooks();
+            Assert(!RenderTargetCachePatch.AllowRoundRobinParking,
+                "External Main.RenderTiles2 hook must disable round-robin parking.");
+        }
+
+        RenderTargetCachePatch.DetectExternalTargetDrawHooks();
+        Assert(RenderTargetCachePatch.AllowRoundRobinParking,
+            "Round-robin parking must recover once external tile hooks are disposed.");
+
+        // PF-23: LazyTexturesPatch load-time request hook loop must reject open generic methods and types.
+        Assert(LazyTexturesPatch.CanHookLoadTimeRequestMethod(null, typeof(ScannerFixture).GetMethod(nameof(ScannerFixture.LoadTextureProbe))!),
+            "Concrete load-time texture request methods remain hookable.");
+        Assert(!LazyTexturesPatch.CanHookLoadTimeRequestMethod(null, typeof(ScannerFixture).GetMethod(nameof(ScannerFixture.GenericRead))!),
+            "Open generic methods must be skipped before creating ILHook.");
+        Assert(!LazyTexturesPatch.CanHookLoadTimeRequestMethod(null, typeof(GenericPixels<>).GetMethod("Write")!),
+            "Methods declared on open generic types must be skipped before creating ILHook.");
+
+        // PF-24: ShaderWarmupPatch.WarmTechnique must switch Effect.CurrentTechnique and restore it in finally.
+        MethodInfo warmTechnique = typeof(ShaderWarmupPatch).GetMethod("WarmTechnique", PrivateStatic)!;
+        using var warmBody = new MonoMod.Utils.DynamicMethodDefinition(warmTechnique);
+        var warmCalls = warmBody.Definition.Body.Instructions
+            .Select(i => i.Operand)
+            .OfType<Mono.Cecil.MethodReference>()
+            .Select(m => m.Name)
+            .ToArray();
+        Assert(warmCalls.Contains("get_CurrentTechnique") && warmCalls.Count(n => n == "set_CurrentTechnique") >= 2,
+            "WarmTechnique must save, switch, and restore Effect.CurrentTechnique.");
+        Assert(warmBody.Definition.Body.ExceptionHandlers.Any(h => h.HandlerType == Mono.Cecil.Cil.ExceptionHandlerType.Finally),
+            "WarmTechnique must restore Effect.CurrentTechnique in a finally block across budget yields.");
     }
 
     private static void Assert(bool condition, string message)
