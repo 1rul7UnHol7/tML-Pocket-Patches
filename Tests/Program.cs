@@ -1477,11 +1477,22 @@ internal static class Program
         public void ModifyAffixName(Item item, ref string name) => name = "affix";
     }
 
+    private sealed class TileOnlyVaultOverride
+    {
+        public static Dictionary<int, Dictionary<Type, TileOnlyVaultOverride>> ByID { get; } = new();
+    }
+
+    private sealed class BadUniversalVaultOverride
+    {
+        public static int UniversalInstances => 0;
+        public static Dictionary<int, Dictionary<Type, BadUniversalVaultOverride>> ByID { get; } = new();
+    }
+
     private static void TestOverrideDispatch()
     {
-        var overrides = new ModPackFixesInnoVault.OverrideTypes(() => VaultOverride.ByID, () => 8,
-            () => VaultOverride.UniversalInstances);
-        Assert(!overrides.Has(2), "An empty override registry may reject an unknown ID.");
+        var overrides = ModPackFixesInnoVault.OverrideTypes.Of(typeof(VaultOverride), () => 8, requireUniversal: true);
+        Assert(overrides is not null, "ItemOverride-like type with UniversalInstances and ByID must bind.");
+        Assert(!overrides!.Has(2), "An empty override registry may reject an unknown ID.");
         VaultOverride.UniversalInstances.Add(new());
         try
         {
@@ -1505,6 +1516,41 @@ internal static class Program
         {
             VaultOverride.UniversalInstances.Clear();
             ModPackFixesInnoVault.NameWalker<VaultOverride>.Clear();
+        }
+
+        // TileOverride registers TargetID == -2 into ByID directly and has no UniversalInstances.
+        Assert(ModPackFixesInnoVault.OverrideTypes.Of(typeof(TileOnlyVaultOverride), () => 8, requireUniversal: true) is null,
+            "ItemOverride-style callers requiring UniversalInstances must still fail closed when it is absent.");
+        var tileOverrides = ModPackFixesInnoVault.OverrideTypes.Of(typeof(TileOnlyVaultOverride), () => 8, requireUniversal: false);
+        Assert(tileOverrides is not null,
+            "TileOverride-style callers without UniversalInstances must bind ByID fast reject.");
+        try
+        {
+            Assert(!tileOverrides!.Has(3), "Unregistered tile ID must fast-reject.");
+            TileOnlyVaultOverride.ByID[3] = new Dictionary<Type, TileOnlyVaultOverride> { [typeof(TileOnlyVaultOverride)] = new() };
+            Assert(tileOverrides.Has(3) && !tileOverrides.Has(4),
+                "TileOverride fast reject must rebuild when ByID grows and match registered IDs.");
+        }
+        finally
+        {
+            TileOnlyVaultOverride.ByID.Clear();
+        }
+
+        Assert(ModPackFixesInnoVault.OverrideTypes.Of(typeof(BadUniversalVaultOverride), () => 8, requireUniversal: false) is null,
+            "Non-ICollection UniversalInstances property must fail closed even when universal is optional.");
+
+        var optionalWithUniversal = ModPackFixesInnoVault.OverrideTypes.Of(typeof(VaultOverride), () => 8, requireUniversal: false);
+        Assert(optionalWithUniversal is not null && !optionalWithUniversal!.Has(2),
+            "Optional universal lookup must still bind UniversalInstances when present.");
+        VaultOverride.UniversalInstances.Add(new());
+        try
+        {
+            Assert(optionalWithUniversal!.Has(2),
+                "Optional universal lookup must honor UniversalInstances if a future TileOverride adds it.");
+        }
+        finally
+        {
+            VaultOverride.UniversalInstances.Clear();
         }
     }
 
@@ -1632,6 +1678,161 @@ internal static class Program
 
         Assert(!HighFpsFramePatch.HasExternalLightingHooks(out _),
             "BlurAhead eligibility must recover once external lighting hooks are disposed.");
+
+        // PF-21 refinement: NoxusBoss.TileDisablingSystem.IgnorePointLights detour on ProcessBlur
+        // must keep BlurAhead active when TilesAreUninteractable is inspectable, while still
+        // failing closed on missing property, ILHook, or coexisting lighting mods (e.g. FancyLighting).
+        var noxusAsm = System.Reflection.Emit.AssemblyBuilder.DefineDynamicAssembly(
+            new AssemblyName("NoxusBoss"),
+            System.Reflection.Emit.AssemblyBuilderAccess.Run);
+        var noxusMod = noxusAsm.DefineDynamicModule("NoxusBoss");
+        var noxusTypeBuilder = noxusMod.DefineType(
+            "NoxusBoss.Core.World.TileDisabling.TileDisablingSystem",
+            TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed);
+        var tilesDisabledField = noxusTypeBuilder.DefineField(
+            "_tilesDisabled",
+            typeof(bool),
+            FieldAttributes.Public | FieldAttributes.Static);
+        var tilesDisabledGetter = noxusTypeBuilder.DefineMethod(
+            "get_TilesAreUninteractable",
+            MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.SpecialName,
+            typeof(bool),
+            Type.EmptyTypes);
+        var getterIl = tilesDisabledGetter.GetILGenerator();
+        getterIl.Emit(System.Reflection.Emit.OpCodes.Ldsfld, tilesDisabledField);
+        getterIl.Emit(System.Reflection.Emit.OpCodes.Ret);
+        var tilesDisabledProp = noxusTypeBuilder.DefineProperty(
+            "TilesAreUninteractable",
+            PropertyAttributes.None,
+            typeof(bool),
+            null);
+        tilesDisabledProp.SetGetMethod(tilesDisabledGetter);
+        var ignorePointLightsMb = noxusTypeBuilder.DefineMethod(
+            "IgnorePointLights",
+            MethodAttributes.Public | MethodAttributes.Static,
+            typeof(void),
+            [typeof(Action<LightingEngine>), typeof(LightingEngine)]);
+        ignorePointLightsMb.GetILGenerator().Emit(System.Reflection.Emit.OpCodes.Ret);
+        var ignorePointLightsIlMb = noxusTypeBuilder.DefineMethod(
+            "IgnorePointLights",
+            MethodAttributes.Public | MethodAttributes.Static,
+            typeof(void),
+            [typeof(MonoMod.Cil.ILContext)]);
+        ignorePointLightsIlMb.GetILGenerator().Emit(System.Reflection.Emit.OpCodes.Ret);
+        var noxusType = noxusTypeBuilder.CreateType()!;
+        FieldInfo noxusFlagField = noxusType.GetField("_tilesDisabled", BindingFlags.Public | BindingFlags.Static)!;
+        MethodInfo noxusIgnoreMethod = noxusType.GetMethod(
+            "IgnorePointLights",
+            BindingFlags.Public | BindingFlags.Static,
+            null,
+            [typeof(Action<LightingEngine>), typeof(LightingEngine)],
+            null)!;
+        MethodInfo noxusIgnoreIlMethod = noxusType.GetMethod(
+            "IgnorePointLights",
+            BindingFlags.Public | BindingFlags.Static,
+            null,
+            [typeof(MonoMod.Cil.ILContext)],
+            null)!;
+
+        Func<bool>? boundNoxusGetter = HighFpsFramePatch.TryBindNoxusTilesDisabled(noxusType.Assembly);
+        Assert(boundNoxusGetter is not null, "TryBindNoxusTilesDisabled must bind static TilesAreUninteractable getter.");
+        Assert(HighFpsFramePatch.TryBindNoxusTilesDisabled(externalHooksType.Assembly) is null,
+            "TryBindNoxusTilesDisabled must return null when TileDisablingSystem is absent.");
+
+        using (new Hook(processBlurMethod, noxusIgnoreMethod))
+        {
+            Assert(!HighFpsFramePatch.HasExternalLightingHooks(out _, out Func<bool>? bypass, () => boundNoxusGetter) &&
+                bypass is not null,
+                "NoxusBoss IgnorePointLights detour alone must allow BlurAhead with a live TilesAreUninteractable bypass.");
+
+            noxusFlagField.SetValue(null, false);
+            Assert(!bypass!(), "Bypass delegate must reflect TilesAreUninteractable == false.");
+            noxusFlagField.SetValue(null, true);
+            Assert(bypass(), "Bypass delegate must reflect TilesAreUninteractable == true.");
+            noxusFlagField.SetValue(null, false);
+
+            Assert(HighFpsFramePatch.HasExternalLightingHooks(out string? failClosedDetail, out Func<bool>? nullBypass, () => null) &&
+                nullBypass is null && failClosedDetail is not null &&
+                failClosedDetail.Contains(HighFpsFramePatch.NoxusIgnorePointLightsSource, StringComparison.Ordinal),
+                "NoxusBoss IgnorePointLights must fail closed when TilesAreUninteractable cannot be resolved.");
+
+            using (new Hook(processBlurMethod, onEngine))
+            {
+                Assert(HighFpsFramePatch.HasExternalLightingHooks(out string? comboDetail, out Func<bool>? comboBypass, () => boundNoxusGetter) &&
+                    comboBypass is null && comboDetail is not null &&
+                    comboDetail.Contains("FakeExternalMod", StringComparison.Ordinal),
+                    "Coexisting external ProcessBlur detour (e.g. FancyLighting + NoxusBoss) must still disable BlurAhead.");
+            }
+
+            using (new Hook(mapBlurMethod, onLightMap))
+            {
+                Assert(HighFpsFramePatch.HasExternalLightingHooks(out string? mapDetail, out Func<bool>? mapBypass, () => boundNoxusGetter) &&
+                    mapBypass is null && mapDetail is not null &&
+                    mapDetail.Contains("LightMap.Blur", StringComparison.Ordinal),
+                    "Coexisting external LightMap.Blur hook (e.g. FancyLighting + NoxusBoss) must still disable BlurAhead.");
+            }
+        }
+
+        // ILHook on ProcessBlur with the exact allowlisted NoxusBoss method name must still disable BlurAhead.
+        using (new ILHook(processBlurMethod, (MonoMod.Cil.ILContext.Manipulator)Delegate.CreateDelegate(typeof(MonoMod.Cil.ILContext.Manipulator), noxusIgnoreIlMethod)))
+        {
+            Assert(HighFpsFramePatch.HasExternalLightingHooks(out string? ilDetail, out Func<bool>? ilBypass, () => boundNoxusGetter) &&
+                ilBypass is null && ilDetail is not null &&
+                ilDetail.Contains(HighFpsFramePatch.NoxusIgnorePointLightsSource, StringComparison.Ordinal),
+                "External ILHook on LightingEngine.ProcessBlur must always disable BlurAhead even with the allowlisted name.");
+        }
+
+        // Runtime bypass check in OnStartBlur: synchronous orig(self) when TilesAreUninteractable == true
+        // (including settling an already in-flight blur), non-blocking fast path when false.
+        MethodInfo onStartBlur = typeof(HighFpsFramePatch).GetMethod("OnStartBlur", PrivateStatic)!;
+        Type engineOrigType = typeof(HighFpsFramePatch).GetNestedType("EngineOrig", BindingFlags.NonPublic)!;
+        FieldInfo blurActiveField = typeof(HighFpsFramePatch).GetField("_blurActive", PrivateStatic)!;
+        FieldInfo blurDecayField = typeof(HighFpsFramePatch).GetField("_blurDecay", PrivateStatic)!;
+        FieldInfo blurLightsField = typeof(HighFpsFramePatch).GetField("_blurPerFrameLights", PrivateStatic)!;
+        FieldInfo blurBypassField = typeof(HighFpsFramePatch).GetField("_blurBypassCheck", PrivateStatic)!;
+        FieldInfo blurInFlightField = typeof(HighFpsFramePatch).GetField("_blurInFlight", PrivateStatic)!;
+        FieldInfo blurOwnerField = typeof(HighFpsFramePatch).GetField("_blurOwner", PrivateStatic)!;
+        FieldInfo workingAreaField = typeof(LightingEngine).GetField("_workingProcessedArea", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        FieldInfo activeAreaField = typeof(LightingEngine).GetField("_activeProcessedArea", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        MethodInfo resetAllMethod = typeof(HighFpsFramePatch).GetMethod("ResetAll", PrivateStatic)!;
+        try
+        {
+            int origCalls = 0;
+            int decayCalls = 0;
+            int lightCalls = 0;
+            Action<LightingEngine> origAction = _ => origCalls++;
+            Delegate engineOrig = Delegate.CreateDelegate(engineOrigType, origAction.Target, origAction.Method);
+            var lightingFixture = Fixture<LightingEngine>();
+
+            blurActiveField.SetValue(null, true);
+            blurDecayField.SetValue(null, (Action<LightingEngine>)(_ => decayCalls++));
+            blurLightsField.SetValue(null, (Action<LightingEngine>)(_ => lightCalls++));
+            blurBypassField.SetValue(null, boundNoxusGetter);
+
+            noxusFlagField.SetValue(null, true);
+            onStartBlur.Invoke(null, [engineOrig, lightingFixture]);
+            Assert(origCalls == 1 && decayCalls == 0 && lightCalls == 0 && !(bool)blurInFlightField.GetValue(null)!,
+                "OnStartBlur must invoke orig(ProcessBlur) synchronously when TilesAreUninteractable is true.");
+
+            var pendingBox = new Rectangle(5, 6, 7, 8);
+            workingAreaField.SetValue(lightingFixture, pendingBox);
+            blurOwnerField.SetValue(null, lightingFixture);
+            blurInFlightField.SetValue(null, true);
+            onStartBlur.Invoke(null, [engineOrig, lightingFixture]);
+            Assert(origCalls == 2 && !(bool)blurInFlightField.GetValue(null)! &&
+                (Rectangle)activeAreaField.GetValue(lightingFixture)! == pendingBox,
+                "OnStartBlur bypass must settle and present any in-flight background blur before calling orig(ProcessBlur).");
+
+            noxusFlagField.SetValue(null, false);
+            onStartBlur.Invoke(null, [engineOrig, lightingFixture]);
+            Assert(origCalls == 2 && decayCalls == 1 && lightCalls == 1,
+                "OnStartBlur must run the BlurAhead path when TilesAreUninteractable is false.");
+        }
+        finally
+        {
+            noxusFlagField.SetValue(null, false);
+            resetAllMethod.Invoke(null, null);
+        }
 
         // PF-22: RenderTargetCachePatch must disable round-robin parking only on external RenderTiles/RenderTiles2
         // hooks (FancyLighting), keeping parking active when only RenderWalls (SpiritReforged) is hooked.

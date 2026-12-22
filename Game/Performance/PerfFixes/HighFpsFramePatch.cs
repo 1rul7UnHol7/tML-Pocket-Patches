@@ -54,10 +54,14 @@ internal static class HighFpsFramePatch
     private static bool _highFpsCapActive;
 
     // ---- BlurAhead state ----
+    internal const string NoxusIgnorePointLightsSource =
+        "NoxusBoss:NoxusBoss.Core.World.TileDisabling.TileDisablingSystem.IgnorePointLights";
+
     private const int ScanState = 2;
     private static Func<LightingEngine, int>? _blurGetState;
     private static Action<LightingEngine>? _blurDecay;
     private static Action<LightingEngine>? _blurPerFrameLights;
+    private static Func<bool>? _blurBypassCheck;
     private static volatile bool _blurInFlight;
     private static readonly ManualResetEventSlim BlurDone = new(initialState: true);
     private static Exception? _blurFault;
@@ -308,20 +312,112 @@ internal static class HighFpsFramePatch
         }
     }
 
+    internal static Func<bool>? TryBindNoxusTilesDisabled(Assembly? noxusAsm)
+    {
+        if (noxusAsm is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            Type? systemType = noxusAsm.GetType("NoxusBoss.Core.World.TileDisabling.TileDisablingSystem", throwOnError: false);
+            MethodInfo? getter = systemType?.GetProperty("TilesAreUninteractable", AnyFlags)?.GetGetMethod(nonPublic: true);
+            if (getter is null || !getter.IsStatic || getter.ReturnType != typeof(bool))
+            {
+                return null;
+            }
+
+            return (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), getter);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static Func<bool>? TryBindNoxusTilesDisabled()
+    {
+        if (!ModLoader.TryGetMod("NoxusBoss", out Mod? noxusMod) || noxusMod?.Code is null)
+        {
+            return null;
+        }
+
+        return TryBindNoxusTilesDisabled(noxusMod.Code);
+    }
+
     internal static bool HasExternalLightingHooks(out string? conflictDetail)
+    {
+        return HasExternalLightingHooks(out conflictDetail, out _, TryBindNoxusTilesDisabled);
+    }
+
+    internal static bool HasExternalLightingHooks(
+        out string? conflictDetail,
+        out Func<bool>? blurBypassCheck,
+        Func<Func<bool>?>? resolveNoxusTilesDisabled = null)
     {
         Type engine = typeof(LightingEngine);
         return HasExternalLightingHooks(
             out conflictDetail,
+            out blurBypassCheck,
+            resolveNoxusTilesDisabled,
             engine.GetMethod("ProcessBlur", AnyFlags, null, Type.EmptyTypes, null),
             typeof(LightMap).GetMethod("Blur", AnyFlags, null, Type.EmptyTypes, null),
             engine.GetMethod("ProcessArea", AnyFlags, null, new[] { typeof(Rectangle) }, null),
             engine.GetMethod("Present", AnyFlags, null, Type.EmptyTypes, null));
     }
 
-    private static bool HasExternalLightingHooks(out string? conflictDetail, params MethodInfo?[] methods)
+    private static bool HasExternalLightingHooks(
+        out string? conflictDetail,
+        out Func<bool>? blurBypassCheck,
+        Func<Func<bool>?>? resolveNoxusTilesDisabled,
+        MethodInfo? processBlurMethod,
+        params MethodInfo?[] otherMethods)
     {
-        foreach (MethodInfo? method in methods)
+        blurBypassCheck = null;
+        Func<bool>? noxusGetter = null;
+        bool noxusGetterResolved = false;
+        bool needsNoxusBypass = false;
+
+        // Only NoxusBoss.TileDisablingSystem.IgnorePointLights on ProcessBlur (detour-only)
+        // is safe to coexist with BlurAhead, and only when TilesAreUninteractable is inspectable
+        // so OnStartBlur can run orig(ProcessBlur) synchronously while tiles are disabled.
+        if (processBlurMethod is not null)
+        {
+            IlInspectionResult blurInfo = IlConflictGuard.Inspect(processBlurMethod);
+            if (blurInfo.HasExternalILHooks || blurInfo.HasExternalDetours)
+            {
+                var unhandled = new List<string>(blurInfo.ExternalILHookSources.Count + blurInfo.ExternalDetourSources.Count);
+                unhandled.AddRange(blurInfo.ExternalILHookSources);
+                foreach (string src in blurInfo.ExternalDetourSources)
+                {
+                    if (src == NoxusIgnorePointLightsSource)
+                    {
+                        if (!noxusGetterResolved)
+                        {
+                            noxusGetter = resolveNoxusTilesDisabled?.Invoke();
+                            noxusGetterResolved = true;
+                        }
+
+                        if (noxusGetter is not null)
+                        {
+                            needsNoxusBypass = true;
+                            continue;
+                        }
+                    }
+
+                    unhandled.Add(src);
+                }
+
+                if (unhandled.Count > 0)
+                {
+                    conflictDetail = $"{processBlurMethod.DeclaringType?.Name}.{processBlurMethod.Name} [{string.Join(", ", unhandled)}]";
+                    return true;
+                }
+            }
+        }
+
+        foreach (MethodInfo? method in otherMethods)
         {
             if (method is null)
             {
@@ -340,6 +436,7 @@ internal static class HighFpsFramePatch
         }
 
         conflictDetail = null;
+        blurBypassCheck = needsNoxusBypass ? noxusGetter : null;
         return false;
     }
 
@@ -366,12 +463,13 @@ internal static class HighFpsFramePatch
 
         // Skip when a lighting mod hooks the blur/present pipeline (e.g. FancyLighting):
         // OnStartBlur bypasses orig(ProcessBlur) and runs LightMap.Blur off-thread.
-        if (HasExternalLightingHooks(out string? conflictDetail, blurStep, mapBlur, area, presentStep))
+        if (HasExternalLightingHooks(out string? conflictDetail, out Func<bool>? bypassCheck, TryBindNoxusTilesDisabled, blurStep, mapBlur, area, presentStep))
         {
             Console.WriteLine($"[MobilePerfBlurAhead] Skipped due to external lighting hook(s) on {conflictDetail}.");
             return;
         }
 
+        _blurBypassCheck = bypassCheck;
         _blurGetState = EmitInt32EnumFieldGetter(blurStateField)
             ?? (self => Convert.ToInt32(blurStateField.GetValue(self)));
         _blurDecay = decayStep.CreateDelegate<Action<LightingEngine>>();
@@ -384,13 +482,26 @@ internal static class HighFpsFramePatch
         created.Add(new Hook(rebuild, (EngineHook)OnDropBlur, order));
         created.Add(new Hook(clear, (EngineHook)OnDropBlur, order));
         _blurActive = true;
-        Console.WriteLine("[MobilePerfBlurAhead] Background light-map blur active.");
+        Console.WriteLine(_blurBypassCheck is not null
+            ? "[MobilePerfBlurAhead] Background light-map blur active (NoxusBoss tile-disable bypass)."
+            : "[MobilePerfBlurAhead] Background light-map blur active.");
     }
 
     private static void OnStartBlur(EngineOrig orig, LightingEngine self)
     {
         if (!_blurActive || _blurDecay is null || _blurPerFrameLights is null)
         {
+            orig(self);
+            return;
+        }
+
+        if (_blurBypassCheck is not null && _blurBypassCheck())
+        {
+            if (_blurInFlight)
+            {
+                SettleBlur(self, mustFinish: true);
+            }
+
             orig(self);
             return;
         }
@@ -887,6 +998,7 @@ internal static class HighFpsFramePatch
         _blurDecay = null;
         _blurPerFrameLights = null;
         _blurGetState = null;
+        _blurBypassCheck = null;
 
         _tsActive = false;
         _tsSplitting = false;

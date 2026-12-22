@@ -40,28 +40,40 @@ internal static class ModPackFixesInnoVault
     {
         private readonly Func<IDictionary> _table;
         private readonly Func<int> _typeCount;
-        private readonly Func<ICollection> _universal;
+        private readonly Func<ICollection>? _universal;
         private IDictionary? _builtFrom;
         private int _builtCount = -1;
         private bool[] _has = Array.Empty<bool>();
         private bool[]?[] _hasFor = Array.Empty<bool[]?>();
 
-        internal OverrideTypes(Func<IDictionary> table, Func<int> typeCount, Func<ICollection> universal)
+        internal OverrideTypes(Func<IDictionary> table, Func<int> typeCount, Func<ICollection>? universal)
         {
             _universal = universal;
             _table = table;
             _typeCount = typeCount;
         }
 
-        public static OverrideTypes? Of(string overrideType, Func<int> typeCount)
+        public static OverrideTypes? Of(string overrideType, Func<int> typeCount, bool requireUniversal = true)
         {
             if (!ModLoader.TryGetMod("InnoVault", out Mod vault) || vault.Code is null) return null;
-            Type? type = vault.Code.GetType(overrideType);
+            return Of(vault.Code.GetType(overrideType), typeCount, requireUniversal);
+        }
+
+        internal static OverrideTypes? Of(Type? type, Func<int> typeCount, bool requireUniversal = true)
+        {
             const BindingFlags flags = BindingFlags.DeclaredOnly | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
             PropertyInfo? universal = type?.GetProperty("UniversalInstances", flags);
-            if (universal is null || !typeof(ICollection).IsAssignableFrom(universal.PropertyType)) return null;
+            if (universal is not null && (universal.GetMethod is null || !typeof(ICollection).IsAssignableFrom(universal.PropertyType)))
+            {
+                return null;
+            }
+            if (requireUniversal && universal is null)
+            {
+                return null;
+            }
+
             PropertyInfo? byId = type?.GetProperty("ByID", flags);
-            if (byId is null || !typeof(IDictionary).IsAssignableFrom(byId.PropertyType) ||
+            if (byId?.GetMethod is null || !typeof(IDictionary).IsAssignableFrom(byId.PropertyType) ||
                 !byId.PropertyType.IsGenericType || byId.PropertyType.GetGenericArguments()[0] != typeof(int))
             {
                 return null;
@@ -69,14 +81,16 @@ internal static class ModPackFixesInnoVault
 
             Func<IDictionary> getter = Expression.Lambda<Func<IDictionary>>(
                 Expression.Convert(Expression.Property(null, byId), typeof(IDictionary))).Compile();
-            Func<ICollection> getAll = Expression.Lambda<Func<ICollection>>(
-                Expression.Convert(Expression.Property(null, universal), typeof(ICollection))).Compile();
+            Func<ICollection>? getAll = universal is null
+                ? null
+                : Expression.Lambda<Func<ICollection>>(
+                    Expression.Convert(Expression.Property(null, universal), typeof(ICollection))).Compile();
             return new OverrideTypes(getter, typeCount, getAll);
         }
 
         public bool Has(int type)
         {
-            if (_universal() is not { Count: 0 }) return true;
+            if (_universal is not null && _universal() is not { Count: 0 }) return true;
             return HasById(type);
         }
 
@@ -101,7 +115,7 @@ internal static class ModPackFixesInnoVault
 
         public bool Has(int type, int slot, MethodInfo baseMethod)
         {
-            if (_universal() is not { Count: 0 }) return true;
+            if (_universal is not null && _universal() is not { Count: 0 }) return true;
             if (!HasById(type)) return false;
             bool[]?[] bySlot = _hasFor;
             bool[]? flags = slot < bySlot.Length ? bySlot[slot] : null;
@@ -594,20 +608,32 @@ internal static class ModPackFixesInnoVault
         if (!ModLoader.TryGetMod("InnoVault", out Mod vault) || vault.Code is null) return false;
         MethodInfo? target = vault.Code.GetType("InnoVault.GameSystem.TileRebuildLoader")
             ?.GetMethod("PreDraw", new[] { typeof(int), typeof(int), typeof(int), typeof(SpriteBatch) });
-        _tileOverrides = OverrideTypes.Of("InnoVault.GameSystem.TileOverride", () => TileLoader.TileCount);
-        if (target is null || _tileOverrides is null) return false;
+        if (target is null || target.IsStatic || target.ReturnType != typeof(bool)) return false;
 
-        created.Add(new ILHook(target, il =>
-        {
-            var c = new ILCursor(il);
-            ILLabel proceed = c.DefineLabel();
-            c.Emit(CecilOpCodes.Ldarg_3);
-            c.Emit(CecilOpCodes.Call, il.Import(typeof(ModPackFixesInnoVault).GetMethod(nameof(HasTileOverride), AnyFlags)!));
-            c.Emit(CecilOpCodes.Brtrue, proceed);
-            c.Emit(CecilOpCodes.Ldc_I4_1);
-            c.Emit(CecilOpCodes.Ret);
-            c.MarkLabel(proceed);
-        }, order));
+        // InnoVault TileOverride registers TargetID == -2 universal overrides directly into ByID
+        // for all tile types and does not declare UniversalInstances (unlike ItemOverride).
+        _tileOverrides = OverrideTypes.Of("InnoVault.GameSystem.TileOverride", () => TileLoader.TileCount, requireUniversal: false);
+        if (_tileOverrides is null) return false;
+
+        GuardedHookResult res = IlConflictGuard.TryInstallILHook(
+            "PerfFixes.InnoVault.TileOverrideLookup",
+            target,
+            il =>
+            {
+                var c = new ILCursor(il);
+                ILLabel proceed = c.DefineLabel();
+                c.Emit(CecilOpCodes.Ldarg_3);
+                c.Emit(CecilOpCodes.Call, il.Import(typeof(ModPackFixesInnoVault).GetMethod(nameof(HasTileOverride), AnyFlags)!));
+                c.Emit(CecilOpCodes.Brtrue, proceed);
+                c.Emit(CecilOpCodes.Ldc_I4_1);
+                c.Emit(CecilOpCodes.Ret);
+                c.MarkLabel(proceed);
+                return true;
+            },
+            config: order);
+
+        if (res.Hook is null) return false;
+        created.Add(res.Hook);
         return true;
     }
 
