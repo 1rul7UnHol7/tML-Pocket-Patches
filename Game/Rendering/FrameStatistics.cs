@@ -14,6 +14,8 @@ namespace MobileLauncher.Patches.Rendering;
 internal static class FrameStatistics
 {
     private const string SampleKey = "MobileLauncher.FrameStatistics";
+    private const string HistoryKey = "MobileLauncher.FrameHistory";
+    private const int HistoryLength = 256;
     private const double LogIntervalSeconds = 10.0;
 
     private delegate void DoUpdateOrig(Main main, ref GameTime gameTime);
@@ -28,12 +30,15 @@ internal static class FrameStatistics
     private delegate void EndCaptureHook(EndCaptureOrig orig, FilterManager manager, RenderTarget2D finalTexture, RenderTarget2D screenTarget1, RenderTarget2D screenTarget2, Color clearColor);
 
     private static readonly double[] frameTimes = new double[1024];
+    private static readonly float[] historyFrameMs = new float[HistoryLength];
     private static readonly double sampleSeconds = Math.Clamp(BuiltinPatchSettings.Integer("mobile-fullscreen", "sampleMs", 1000), 250, 2000) / 1000d;
     private static long started;
     private static long previousPresent;
     private static long lastLogged;
     private static int frames;
     private static int sampleCount;
+    private static int historyHead;
+    private static int historyCount;
     private static int lastGc0;
     private static int lastGc1;
     private static int lastGc2;
@@ -205,14 +210,20 @@ internal static class FrameStatistics
         }
     }
 
-    internal static void Publish() => AppContext.SetData(SampleKey,
-        (Func<(double, double, double, double, double)>)(() => sample));
+    internal static void Publish()
+    {
+        AppContext.SetData(SampleKey,
+            (Func<(double, double, double, double, double)>)(() => sample));
+        AppContext.SetData(HistoryKey, (Func<float[], int>)CopyRecentHistory);
+    }
 
     internal static void Unpublish()
     {
         AppContext.SetData(SampleKey, null);
+        AppContext.SetData(HistoryKey, null);
         started = previousPresent = lastLogged = 0;
         frames = sampleCount = 0;
+        historyHead = historyCount = 0;
         lastGc0 = lastGc1 = lastGc2 = 0;
         lastFrameGc0 = lastFrameGc1 = lastFrameGc2 = 0;
         phaseHooksInstalled = false;
@@ -228,6 +239,7 @@ internal static class FrameStatistics
             // Start a fresh window after startup or a suspended render loop.
             started = previousPresent = lastLogged = now;
             frames = sampleCount = 0;
+            historyHead = historyCount = 0;
             lastGc0 = lastFrameGc0 = GC.CollectionCount(0);
             lastGc1 = lastFrameGc1 = GC.CollectionCount(1);
             lastGc2 = lastFrameGc2 = GC.CollectionCount(2);
@@ -237,6 +249,7 @@ internal static class FrameStatistics
         }
         double frameMs = Stopwatch.GetElapsedTime(previousPresent, now).TotalMilliseconds;
         frameTimes[sampleCount++ % frameTimes.Length] = frameMs;
+        RecordHistorySample((float)frameMs);
         previousPresent = now;
         frames++;
         phaseFrames++;
@@ -349,6 +362,24 @@ internal static class FrameStatistics
                     $"[MobilePerfStats] state={state} fps={sample.Fps:0.0} avg={sample.MeanMs:0.0}ms p95={sample.P95Ms:0.0}ms 1%low={sample.LowFps:0.0} max={sample.WorstMs:0.0}ms | pres={presMs:0.0}ms | worst={wFrameMs:0.0}ms(pres={wPresMs:0.0} gc=+{wG0}/+{wG1}/+{wG2}) | heap={heapMiB}MiB gc=+{d0}/+{d1}/+{d2} | thermal={AdpfPatch.CurrentThermalPressure}({headroomText}) | dustCap={Main.maxDustToDraw} | rt rn={forcedRenderNow} empty={emptyMaskText}"));
             }
         }
+    }
+
+    internal static void RecordHistorySample(float frameMs)
+    {
+        if (!float.IsFinite(frameMs) || frameMs < 0f) return;
+        historyFrameMs[historyHead] = frameMs;
+        historyHead = (historyHead + 1) % historyFrameMs.Length;
+        if (historyCount < historyFrameMs.Length) historyCount++;
+    }
+
+    internal static int CopyRecentHistory(float[]? destination)
+    {
+        if (destination is null || destination.Length == 0) return 0;
+        int count = Math.Min(historyCount, destination.Length);
+        int start = (historyHead - count + historyFrameMs.Length) % historyFrameMs.Length;
+        for (int i = 0; i < count; i++)
+            destination[i] = historyFrameMs[(start + i) % historyFrameMs.Length];
+        return count;
     }
 
     private static void ResetPhaseWindow()

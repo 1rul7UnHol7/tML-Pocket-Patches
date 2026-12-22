@@ -74,6 +74,7 @@ internal static class Program
         TestModEffectLifetimes();
         TestSurfaceRecovery();
         TestWorldCaptureSafety();
+        TestFrameStatisticsHistory();
         TestTechniqueSwitch();
         TestMultiplayerGuards();
         TestModCacheIsolation();
@@ -1331,6 +1332,39 @@ internal static class Program
             !DecoupledWorldScalePatch.UsesNativeScreenSize(new(960, 540), 1920, 1080) &&
             !DecoupledWorldScalePatch.UsesNativeScreenSize(new(1920, 720), 1920, 1080),
             "Do not rescale a zoomed or custom shader size.");
+        var restored = DecoupledWorldScalePatch.MapLogicalViewportToWorld(
+            new Viewport(0, 0, 2400, 1602) { MinDepth = 0.1f, MaxDepth = 0.9f }, 2400, 1602, 1080, 720);
+        Assert(restored.X == 0 && restored.Y == 0 && restored.Width == 1080 && restored.Height == 720 &&
+            restored.MinDepth == 0.1f && restored.MaxDepth == 0.9f,
+            "Restoring a native logical viewport during world capture must map back to exact world target bounds.");
+        var subRect = DecoupledWorldScalePatch.MapLogicalViewportToWorld(
+            new Viewport(240, 160, 1200, 801), 2400, 1602, 1080, 720);
+        Assert(subRect.X == 108 && subRect.Y == 72 && subRect.Width == 540 && subRect.Height == 360,
+            "Sub-viewports written in logical native coordinates must scale cleanly into world target bounds.");
+        var clamped = DecoupledWorldScalePatch.MapLogicalViewportToWorld(
+            new Viewport(2399, 1601, 500, 500), 2400, 1602, 1080, 720);
+        Assert(clamped.X >= 0 && clamped.Y >= 0 && clamped.Width >= 1 && clamped.Height >= 1 &&
+            clamped.X + clamped.Width <= 1080 && clamped.Y + clamped.Height <= 720,
+            "Mapped viewports must stay strictly within world target bounds.");
+    }
+
+    private static void TestFrameStatisticsHistory()
+    {
+        FrameStatistics.Unpublish();
+        Assert(FrameStatistics.CopyRecentHistory(null) == 0 && FrameStatistics.CopyRecentHistory(Array.Empty<float>()) == 0,
+            "Null or empty destination must return zero samples.");
+        for (int i = 1; i <= 260; i++) FrameStatistics.RecordHistorySample(i);
+        FrameStatistics.RecordHistorySample(float.NaN);
+        FrameStatistics.RecordHistorySample(-5f);
+        var full = new float[256];
+        Assert(FrameStatistics.CopyRecentHistory(full) == 256 && full[0] == 5f && full[255] == 260f,
+            "Frame history ring buffer must keep the latest 256 valid samples in chronological order.");
+        var tail = new float[4];
+        Assert(FrameStatistics.CopyRecentHistory(tail) == 4 && tail[0] == 257f && tail[3] == 260f,
+            "Smaller destination must receive the newest samples.");
+        FrameStatistics.Unpublish();
+        Assert(FrameStatistics.CopyRecentHistory(full) == 0,
+            "Unpublish must clear frame-time history.");
     }
 
     private static void TestTechniqueSwitch()
