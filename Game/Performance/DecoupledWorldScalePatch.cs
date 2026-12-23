@@ -29,7 +29,7 @@ internal static class DecoupledWorldScalePatch
     private const BindingFlags AnyFlags =
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
-    private const float MinWorldScale = 0.25f;
+    private const float MinWorldScale = 0.30f;
     private const float DrsMinScale = 0.65f;
     private const float DrsStep = 0.05f;
     private const long DrsHysteresisMs = 4000;
@@ -134,12 +134,12 @@ internal static class DecoupledWorldScalePatch
         int percent = 100;
         if (int.TryParse(Environment.GetEnvironmentVariable("TML_RENDER_RESOLUTION_PERCENT"), out int parsed))
         {
-            percent = Math.Clamp(parsed, 25, 100);
+            percent = Math.Clamp(parsed, 30, 100);
         }
 
         int uiPercent = 100;
         if (int.TryParse(Environment.GetEnvironmentVariable("TML_UI_RESOLUTION_PERCENT"), out int parsedUi) &&
-            parsedUi is >= 25 and <= 100)
+            parsedUi is >= 30 and <= 100)
         {
             uiPercent = parsedUi;
         }
@@ -280,8 +280,8 @@ internal static class DecoupledWorldScalePatch
             return 1f;
         }
 
-        int clampedRender = Math.Clamp(percent, 25, 100);
-        int clampedUi = Math.Clamp(uiPercent, 25, 100);
+        int clampedRender = Math.Clamp(percent, 30, 100);
+        int clampedUi = Math.Clamp(uiPercent, 30, 100);
         // BackBuffer is sized to uiPercent (ImportedGameCompatibility): scale the world target by
         // renderPercent / uiPercent so final world resolution matches renderPercent of physical display.
         return clampedRender < clampedUi
