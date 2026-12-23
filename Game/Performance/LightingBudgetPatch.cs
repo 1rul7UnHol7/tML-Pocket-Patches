@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Reflection;
 using Microsoft.Xna.Framework;
 using MobileLauncher.Bootstrap.Platform;
+using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using Terraria;
 using Terraria.Graphics.Light;
@@ -37,6 +39,9 @@ public static class LightingBudgetPatch
     private static bool _hasLastLightState;
     private static Vector2 _lastLightScreenPos;
     private static LightMode _lastLightMode;
+
+    // Lighting installs before RenderTargetCachePatch, so its live flag is still false here.
+    internal static bool NeedsBackBufferRestore(int renderTargetCadence) => renderTargetCadence <= 0;
 
     internal static IReadOnlyList<IDisposable> Install(PerfConfig config, Func<AndroidThermalPressure> getThermalPressure)
     {
@@ -89,11 +94,20 @@ public static class LightingBudgetPatch
                 PerfPatchManager.Method(typeof(Main), "DoLightTiles"),
                 (DoLightTilesHook)OnDoLightTiles,
                 hookOrder));
+            if (NeedsBackBufferRestore(config.RenderTargetCadence))
+            {
+                MethodInfo doDraw = PerfPatchManager.Method(typeof(Main), "DoDraw", typeof(GameTime));
+                created.Add(new ILHook(doDraw, il =>
+                {
+                    RenderTargetCachePatch.TryPatchDoDrawBackBufferRestore(il);
+                }, drawOrder));
+            }
             created.Insert(0, new StateResetDisposable());
 
             Console.WriteLine(
                 $"[MobilePerfLighting] Active: lightingBudget={config.LightingUpdateBudget}, " +
-                $"thermalStep={config.EffectiveThermalStepDownMode}.");
+                $"thermalStep={config.EffectiveThermalStepDownMode}, " +
+                $"backbufferRestore={(NeedsBackBufferRestore(config.RenderTargetCadence) ? RenderTargetCachePatch.BackBufferRestoreStatus : "cadence")}.");
             return created;
         }
         catch

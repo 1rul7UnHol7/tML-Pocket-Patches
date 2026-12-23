@@ -54,16 +54,22 @@ internal static class HighFpsFramePatch
     private static bool _highFpsCapActive;
 
     // ---- BlurAhead state ----
+    internal const string NoxusIgnorePointLightsSource =
+        "NoxusBoss:NoxusBoss.Core.World.TileDisabling.TileDisablingSystem.IgnorePointLights";
+
     private const int ScanState = 2;
     private static Func<LightingEngine, int>? _blurGetState;
     private static Action<LightingEngine>? _blurDecay;
     private static Action<LightingEngine>? _blurPerFrameLights;
-    private static EngineOrig? _blurPresent;
+    private static Func<bool>? _blurBypassCheck;
     private static volatile bool _blurInFlight;
     private static readonly ManualResetEventSlim BlurDone = new(initialState: true);
     private static Exception? _blurFault;
     private static LightingEngine? _blurOwner;
     private static volatile bool _blurActive;
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "Present")]
+    private static extern void PresentSettledBlur(LightingEngine engine);
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_workingLightMap")]
     private static extern ref LightMap? BlurWorkingLightMapRef(LightingEngine engine);
@@ -306,6 +312,134 @@ internal static class HighFpsFramePatch
         }
     }
 
+    internal static Func<bool>? TryBindNoxusTilesDisabled(Assembly? noxusAsm)
+    {
+        if (noxusAsm is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            Type? systemType = noxusAsm.GetType("NoxusBoss.Core.World.TileDisabling.TileDisablingSystem", throwOnError: false);
+            MethodInfo? getter = systemType?.GetProperty("TilesAreUninteractable", AnyFlags)?.GetGetMethod(nonPublic: true);
+            if (getter is null || !getter.IsStatic || getter.ReturnType != typeof(bool))
+            {
+                return null;
+            }
+
+            return (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), getter);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static Func<bool>? TryBindNoxusTilesDisabled()
+    {
+        if (!ModLoader.TryGetMod("NoxusBoss", out Mod? noxusMod) || noxusMod?.Code is null)
+        {
+            return null;
+        }
+
+        return TryBindNoxusTilesDisabled(noxusMod.Code);
+    }
+
+    internal static bool HasExternalLightingHooks(out string? conflictDetail)
+    {
+        return HasExternalLightingHooks(out conflictDetail, out _, TryBindNoxusTilesDisabled);
+    }
+
+    internal static bool HasExternalLightingHooks(
+        out string? conflictDetail,
+        out Func<bool>? blurBypassCheck,
+        Func<Func<bool>?>? resolveNoxusTilesDisabled = null)
+    {
+        Type engine = typeof(LightingEngine);
+        return HasExternalLightingHooks(
+            out conflictDetail,
+            out blurBypassCheck,
+            resolveNoxusTilesDisabled,
+            engine.GetMethod("ProcessBlur", AnyFlags, null, Type.EmptyTypes, null),
+            typeof(LightMap).GetMethod("Blur", AnyFlags, null, Type.EmptyTypes, null),
+            engine.GetMethod("ProcessArea", AnyFlags, null, new[] { typeof(Rectangle) }, null),
+            engine.GetMethod("Present", AnyFlags, null, Type.EmptyTypes, null));
+    }
+
+    private static bool HasExternalLightingHooks(
+        out string? conflictDetail,
+        out Func<bool>? blurBypassCheck,
+        Func<Func<bool>?>? resolveNoxusTilesDisabled,
+        MethodInfo? processBlurMethod,
+        params MethodInfo?[] otherMethods)
+    {
+        blurBypassCheck = null;
+        Func<bool>? noxusGetter = null;
+        bool noxusGetterResolved = false;
+        bool needsNoxusBypass = false;
+
+        // Only NoxusBoss.TileDisablingSystem.IgnorePointLights on ProcessBlur (detour-only)
+        // is safe to coexist with BlurAhead, and only when TilesAreUninteractable is inspectable
+        // so OnStartBlur can run orig(ProcessBlur) synchronously while tiles are disabled.
+        if (processBlurMethod is not null)
+        {
+            IlInspectionResult blurInfo = IlConflictGuard.Inspect(processBlurMethod);
+            if (blurInfo.HasExternalILHooks || blurInfo.HasExternalDetours)
+            {
+                var unhandled = new List<string>(blurInfo.ExternalILHookSources.Count + blurInfo.ExternalDetourSources.Count);
+                unhandled.AddRange(blurInfo.ExternalILHookSources);
+                foreach (string src in blurInfo.ExternalDetourSources)
+                {
+                    if (src == NoxusIgnorePointLightsSource)
+                    {
+                        if (!noxusGetterResolved)
+                        {
+                            noxusGetter = resolveNoxusTilesDisabled?.Invoke();
+                            noxusGetterResolved = true;
+                        }
+
+                        if (noxusGetter is not null)
+                        {
+                            needsNoxusBypass = true;
+                            continue;
+                        }
+                    }
+
+                    unhandled.Add(src);
+                }
+
+                if (unhandled.Count > 0)
+                {
+                    conflictDetail = $"{processBlurMethod.DeclaringType?.Name}.{processBlurMethod.Name} [{string.Join(", ", unhandled)}]";
+                    return true;
+                }
+            }
+        }
+
+        foreach (MethodInfo? method in otherMethods)
+        {
+            if (method is null)
+            {
+                continue;
+            }
+
+            IlInspectionResult info = IlConflictGuard.Inspect(method);
+            if (info.HasExternalILHooks || info.HasExternalDetours)
+            {
+                var sources = new List<string>(info.ExternalILHookSources.Count + info.ExternalDetourSources.Count);
+                sources.AddRange(info.ExternalILHookSources);
+                sources.AddRange(info.ExternalDetourSources);
+                conflictDetail = $"{method.DeclaringType?.Name}.{method.Name} [{string.Join(", ", sources)}]";
+                return true;
+            }
+        }
+
+        conflictDetail = null;
+        blurBypassCheck = needsNoxusBypass ? noxusGetter : null;
+        return false;
+    }
+
     private static void InstallBlurAhead(List<IDisposable> created)
     {
         Type engine = typeof(LightingEngine);
@@ -318,6 +452,7 @@ internal static class HighFpsFramePatch
         MethodInfo? area = engine.GetMethod("ProcessArea", AnyFlags);
         MethodInfo? rebuild = engine.GetMethod("Rebuild", AnyFlags);
         MethodInfo? clear = engine.GetMethod("Clear", AnyFlags);
+        MethodInfo? mapBlur = typeof(LightMap).GetMethod("Blur", AnyFlags, null, Type.EmptyTypes, null);
 
         if (blurWorkingField?.FieldType != typeof(LightMap) || blurStateField is null ||
             blurStep is null || presentStep is null || decayStep is null || lightsStep is null ||
@@ -326,6 +461,15 @@ internal static class HighFpsFramePatch
             return;
         }
 
+        // Skip when a lighting mod hooks the blur/present pipeline (e.g. FancyLighting):
+        // OnStartBlur bypasses orig(ProcessBlur) and runs LightMap.Blur off-thread.
+        if (HasExternalLightingHooks(out string? conflictDetail, out Func<bool>? bypassCheck, TryBindNoxusTilesDisabled, blurStep, mapBlur, area, presentStep))
+        {
+            Console.WriteLine($"[MobilePerfBlurAhead] Skipped due to external lighting hook(s) on {conflictDetail}.");
+            return;
+        }
+
+        _blurBypassCheck = bypassCheck;
         _blurGetState = EmitInt32EnumFieldGetter(blurStateField)
             ?? (self => Convert.ToInt32(blurStateField.GetValue(self)));
         _blurDecay = decayStep.CreateDelegate<Action<LightingEngine>>();
@@ -338,13 +482,26 @@ internal static class HighFpsFramePatch
         created.Add(new Hook(rebuild, (EngineHook)OnDropBlur, order));
         created.Add(new Hook(clear, (EngineHook)OnDropBlur, order));
         _blurActive = true;
-        Console.WriteLine("[MobilePerfBlurAhead] Background light-map blur active.");
+        Console.WriteLine(_blurBypassCheck is not null
+            ? "[MobilePerfBlurAhead] Background light-map blur active (NoxusBoss tile-disable bypass)."
+            : "[MobilePerfBlurAhead] Background light-map blur active.");
     }
 
     private static void OnStartBlur(EngineOrig orig, LightingEngine self)
     {
         if (!_blurActive || _blurDecay is null || _blurPerFrameLights is null)
         {
+            orig(self);
+            return;
+        }
+
+        if (_blurBypassCheck is not null && _blurBypassCheck())
+        {
+            if (_blurInFlight)
+            {
+                SettleBlur(self, mustFinish: true);
+            }
+
             orig(self);
             return;
         }
@@ -386,7 +543,6 @@ internal static class HighFpsFramePatch
 
     private static void OnHoldPresent(EngineOrig orig, LightingEngine self)
     {
-        _blurPresent ??= orig;
         if (!_blurInFlight || !ReferenceEquals(_blurOwner, self))
         {
             orig(self);
@@ -415,6 +571,7 @@ internal static class HighFpsFramePatch
             BlurDone.Wait();
         }
 
+        LightingEngine owner = _blurOwner ?? self;
         _blurInFlight = false;
         _blurOwner = null;
         if (_blurFault is not null)
@@ -423,7 +580,9 @@ internal static class HighFpsFramePatch
             _blurFault = null;
         }
 
-        _blurPresent?.Invoke(self);
+        // A second ProcessBlur can settle the first before OnHoldPresent has
+        // ever run. The latch is now open, so call the engine directly.
+        PresentSettledBlur(owner);
     }
 
     private static void OnDropBlur(EngineOrig orig, LightingEngine self)
@@ -771,31 +930,48 @@ internal static class HighFpsFramePatch
         orig(self, gameTime);
     }
 
+    internal static void CloseBegunInterpolators(object[] items, int[] stages, int stage, int begun, Action<object> end)
+    {
+        Exception? firstError = null;
+        for (int i = 0; i < begun; i++)
+        {
+            if (stages[i] != stage) continue;
+            try { end(items[i]); }
+            catch (Exception ex) { firstError ??= ex; }
+        }
+        if (firstError is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstError).Throw();
+    }
+
     private static void RunSplitStage(Main self)
     {
         int stage = _tsNext;
         bool wasTicking = _tsGetTicking!();
         TickSplitResuming = true;
         TickSplitResumeAt = stage;
-        _tsSetTicking!(true);
         try
         {
-            ForEachInterpolator(_tsUpdateEverything!, stage, stage, _tsBegin!);
-            TickSplitPending = false;
-            if (!Main.gameMenu)
+            _tsSetTicking!(true);
+            (object[] items, int[] stages) = GetSortedInterpolators(_tsUpdateEverything!);
+            int begun = 0;
+            try
             {
-                _tsInWorld!(self, _tsWorldClock!(self));
+                for (; begun < items.Length; begun++)
+                    if (stages[begun] == stage) _tsBegin!(items[begun]);
+                TickSplitPending = false;
+                if (!Main.gameMenu)
+                    _tsInWorld!(self, _tsWorldClock!(self));
+                if (!TickSplitPending)
+                {
+                    _tsDoneStage = 3;
+                    TickSplitCompleted++;
+                }
             }
-
-            if (TickSplitPending)
+            finally
             {
-                ForEachInterpolator(_tsUpdateEverything!, 0, _tsDoneStage, _tsEnd!);
-                return;
+                // Previous stages have already closed their own keyframes.
+                CloseBegunInterpolators(items, stages, stage, begun, _tsEnd!);
             }
-
-            _tsDoneStage = 3;
-            TickSplitCompleted++;
-            ForEachInterpolator(_tsUpdateEverything!, 0, 3, _tsEnd!);
         }
         catch (Exception) when (Main.ignoreErrors)
         {
@@ -819,10 +995,10 @@ internal static class HighFpsFramePatch
 
         WaitBlurDone();
         _blurActive = false;
-        _blurPresent = null;
         _blurDecay = null;
         _blurPerFrameLights = null;
         _blurGetState = null;
+        _blurBypassCheck = null;
 
         _tsActive = false;
         _tsSplitting = false;

@@ -1078,55 +1078,19 @@ public static class ParallelAndLockPatch
         return true;
     }
 
-    internal static bool IsProtectedExtendedVisualProjectile(
-        Projectile proj,
-        int vanillaFluff,
-        int trailCacheLength,
-        bool isOwnerHeldProj)
+    internal static bool ShouldDelegateLight(bool all, bool liquids, int amount) => all || (liquids && amount > 0);
+
+    private static readonly ConditionalWeakTable<Type, StrongBox<bool>> CustomProjectileDraw = new();
+
+    internal static bool OverridesProjectileDraw(Type type) => CustomProjectileDraw.GetValue(type, static t =>
     {
-        if (vanillaFluff > DefaultVanillaProjFluff || trailCacheLength > 0 || isOwnerHeldProj)
-        {
-            return true;
-        }
+        MethodInfo? draw = t.GetMethod(nameof(ModProjectile.PreDraw), [typeof(Color).MakeByRefType()]);
+        return new StrongBox<bool>(draw?.DeclaringType != typeof(ModProjectile) &&
+            draw?.GetBaseDefinition().DeclaringType == typeof(ModProjectile));
+    }).Value;
 
-        if (proj.minion || proj.sentry || proj.bobber || proj.hide)
-        {
-            return true;
-        }
-
-        if (proj.scale >= 2f || proj.width >= 96 || proj.height >= 96)
-        {
-            return true;
-        }
-
-        // Protect grapples, harpoons, flails, spears, drills, bobbers, held projectiles, prism beams, and yoyos.
-        if (proj.aiStyle is 7 or 13 or 15 or 19 or 20 or 61 or 75 or 84 or 99)
-        {
-            return true;
-        }
-
-        Vector2[]? oldPos = proj.oldPos;
-        if (oldPos is { Length: > 0 } && oldPos[0] != Vector2.Zero)
-        {
-            return true;
-        }
-
-        return false;
-    }
-
-    internal static int ComputeEffectiveProjectileDrawMargin(
-        Projectile proj,
-        int vanillaFluff,
-        int trailCacheLength,
-        bool isOwnerHeldProj)
-    {
-        if (IsProtectedExtendedVisualProjectile(proj, vanillaFluff, trailCacheLength, isOwnerHeldProj))
-        {
-            return Math.Max(vanillaFluff, DefaultVanillaProjFluff);
-        }
-
-        return Math.Min(Math.Max(vanillaFluff, 0), OffscreenVisualDrawMargin);
-    }
+    internal static int ComputeEffectiveProjectileDrawMargin(float scale, int vanillaFluff) =>
+        (int)MathF.Ceiling(Math.Max(vanillaFluff, DefaultVanillaProjFluff) * Math.Max(1f, scale));
 
     private static void OnMainDoDrawViewportCache(DoDrawOrig orig, Main main, GameTime gameTime)
     {
@@ -1204,26 +1168,16 @@ public static class ParallelAndLockPatch
             return true;
         }
 
+        if (proj.type >= ProjectileID.Count && proj.ModProjectile is { } mod && OverridesProjectileDraw(mod.GetType()))
+            return true;
+
         int type = proj.type;
         int[]? fluffSet = ProjectileID.Sets.DrawScreenCheckFluff;
         int vanillaFluff = fluffSet is not null && (uint)type < (uint)fluffSet.Length
             ? fluffSet[type]
             : DefaultVanillaProjFluff;
 
-        int[]? trailSet = ProjectileID.Sets.TrailCacheLength;
-        int trailCacheLength = trailSet is not null && (uint)type < (uint)trailSet.Length
-            ? trailSet[type]
-            : 0;
-
-        bool isOwnerHeld = false;
-        Player[]? players = Main.player;
-        if (players is not null && (uint)proj.owner < (uint)players.Length)
-        {
-            Player? owner = players[proj.owner];
-            isOwnerHeld = owner is not null && owner.heldProj == proj.whoAmI;
-        }
-
-        int margin = ComputeEffectiveProjectileDrawMargin(proj, vanillaFluff, trailCacheLength, isOwnerHeld);
+        int margin = ComputeEffectiveProjectileDrawMargin(proj.scale, vanillaFluff);
         return ParticleBudgetPatch.IsRectWithinPaddedBounds(
             proj.position.X,
             proj.position.Y,
@@ -1252,7 +1206,7 @@ public static class ParallelAndLockPatch
         float margin = (type >= 130 && type <= 134) ||
             (type >= 219 && type <= 223) ||
             type == 226 ||
-            type == 278
+            type == 278 || type >= DustID.Count
             ? SpecialDustDrawMargin
             : OffscreenVisualDrawMargin;
 
@@ -1278,15 +1232,7 @@ public static class ParallelAndLockPatch
             return true;
         }
 
-        return ParticleBudgetPatch.IsRectWithinPaddedBounds(
-            gore.position.X,
-            gore.position.Y,
-            128,
-            128,
-            vLeft,
-            vTop,
-            vWidth,
-            vHeight,
+        return ParticleBudgetPatch.IsGoreVisible(gore, vLeft, vTop, vWidth, vHeight,
             OffscreenVisualDrawMargin);
     }
 
@@ -1311,6 +1257,7 @@ public static class ParallelAndLockPatch
             }
 
             if (particle is ABasicParticle basic &&
+                ParticleBudgetPatch.CanCullParticle(basic) &&
                 !ParticleBudgetPatch.IsPointWithinPaddedBounds(
                     basic.LocalPosition + self.Settings.AnchorPosition,
                     vLeft,
@@ -2067,7 +2014,7 @@ public static class ParallelAndLockPatch
                     Unsafe.Add(ref masksRef, idx) = getTileMask(scanner, tile);
                 }
 
-                if (useDelegateAll || (useDelegateLiquids && !hasTile && liquidAmount > 0))
+                if (ShouldDelegateLight(useDelegateAll, useDelegateLiquids, liquidAmount))
                 {
                     getTileLight!(scanner, i, j, out Vector3 hookedColor);
                     Unsafe.Add(ref colorsRef, idx) = hookedColor;

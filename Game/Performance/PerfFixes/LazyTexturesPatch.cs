@@ -74,8 +74,11 @@ internal static class LazyTexturesPatch
 
     private static readonly Dictionary<Texture, Entry> StandIns = new(ReferenceEqualityComparer.Instance);
     private static readonly ConditionalWeakTable<Texture, Texture2D> ResolvedStandIns = new();
+    private static readonly HashSet<Mod> EagerPixelOwners = new(ReferenceEqualityComparer.Instance);
     private static readonly Dictionary<AssetRepository, Mod> RepositoryOwner = new(ReferenceEqualityComparer.Instance);
     private static readonly object Gate = new();
+    [ThreadStatic]
+    private static HashSet<object>? _disposingTextures;
     private static int _unresolvedStandInCount;
 
     private static readonly FieldInfo? HandleField = typeof(Texture).GetField("texture", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -87,6 +90,8 @@ internal static class LazyTexturesPatch
     private static readonly MethodInfo? TextureDisposeMethod = typeof(Texture).GetMethod("Dispose", BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(bool) }, null);
     private static readonly bool HasModifiedSamplersField =
         typeof(GraphicsDevice).GetField("modifiedSamplers", BindingFlags.Instance | BindingFlags.NonPublic)?.FieldType == typeof(bool[]);
+    private static readonly bool HasModifiedVertexSamplersField =
+        typeof(GraphicsDevice).GetField("modifiedVertexSamplers", BindingFlags.Instance | BindingFlags.NonPublic)?.FieldType == typeof(bool[]);
     private static readonly MethodInfo? SubmitMethod = typeof(Asset<Texture2D>).GetMethod("SubmitLoadedContent", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly MethodInfo? SetStateMethod = typeof(Asset<Texture2D>).GetMethod("set_State", AnyFlags);
     private static readonly MethodInfo? SetWaitMethod = typeof(Asset<Texture2D>).GetMethod("set_Wait", AnyFlags);
@@ -126,6 +131,9 @@ internal static class LazyTexturesPatch
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "modifiedSamplers")]
     private static extern ref bool[]? ModifiedSamplersRef(GraphicsDevice gd);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "modifiedVertexSamplers")]
+    private static extern ref bool[]? ModifiedVertexSamplersRef(GraphicsDevice gd);
 
     private static TDelegate? TryCreateDelegate<TDelegate>(MethodInfo? method) where TDelegate : Delegate
     {
@@ -342,10 +350,15 @@ internal static class LazyTexturesPatch
                     }
                 }
 
-                foreach (MethodBase target in ModCodeScanner.FindPixelAccessMethods(mod))
+                // An open generic has no single JIT body, and ldftn/reflection have
+                // no call instruction to rewrite. Keep this owner's textures real.
+                var pixelMethods = ModCodeScanner.FindPixelAccessMethods(mod);
+                bool eager = ModCodeScanner.RequiresRealPixels(mod, pixelMethods.Count);
+                foreach (MethodBase target in pixelMethods)
                 {
-                    if (!ShouldJitMethod(mod.PreJITFilter, target))
+                    if (target.ContainsGenericParameters || !ShouldJitMethod(mod.PreJITFilter, target))
                     {
+                        eager = true;
                         continue;
                     }
 
@@ -356,12 +369,17 @@ internal static class LazyTexturesPatch
                     }
                     catch
                     {
+                        eager = true;
                     }
+                }
+                if (eager)
+                {
+                    lock (Gate) EagerPixelOwners.Add(mod);
                 }
 
                 foreach (MethodBase target in ModCodeScanner.FindLoadTimeTextureRequestMethods(mod))
                 {
-                    if (!ShouldJitMethod(mod.PreJITFilter, target))
+                    if (!CanHookLoadTimeRequestMethod(mod.PreJITFilter, target))
                     {
                         continue;
                     }
@@ -424,19 +442,52 @@ internal static class LazyTexturesPatch
             new DetourConfig("app.com.tmlpocket.perf.lazytex.dispose", priority: 925)));
     }
 
+    internal static bool TryEnterTextureDispose(object target)
+    {
+        HashSet<object> active = _disposingTextures ??= new HashSet<object>(ReferenceEqualityComparer.Instance);
+        return active.Add(target);
+    }
+
+    internal static void ExitTextureDispose(object target)
+    {
+        _disposingTextures?.Remove(target);
+    }
+
     private static void OnTextureDispose(TextureDisposeBoolOrig orig, Texture self, bool disposing)
     {
+        if (self is null)
+        {
+            orig(self!, disposing);
+            return;
+        }
+
         // Only our deferred stand-ins share _sentinelHandle; never let Dispose free it.
-        if (self is not null &&
-            _sentinelHandle != IntPtr.Zero &&
+        if (_sentinelHandle != IntPtr.Zero &&
             !ReferenceEquals(self, _sentinelTexture) &&
             TextureHandleRef(self) == _sentinelHandle)
         {
             return;
         }
 
-        orig(self!, disposing);
+        // Guard re-entrant Texture.Dispose(bool) from Disposing handlers (e.g. NoxusBoss)
+        // that would otherwise double-free the native handle in FNA3D_AddDisposeTexture.
+        if (!TryEnterTextureDispose(self))
+        {
+            return;
+        }
+
+        try
+        {
+            orig(self, disposing);
+        }
+        finally
+        {
+            ExitTextureDispose(self);
+        }
     }
+
+    internal static bool CanHookLoadTimeRequestMethod(PreJITFilter? filter, MethodBase target) =>
+        !target.ContainsGenericParameters && ShouldJitMethod(filter, target);
 
     private static bool ShouldJitMethod(PreJITFilter? filter, MethodBase method)
     {
@@ -475,7 +526,10 @@ internal static class LazyTexturesPatch
         bool resolvedAny = false;
         TextureCollection textures = gd.Textures;
         bool[]? modified = HasModifiedSamplersField ? ModifiedSamplersRef(gd) : null;
-        int limit = modified is not null ? modified.Length : 16;
+        TextureCollection vertexTextures = gd.VertexTextures;
+        bool[]? modifiedVertex = HasModifiedVertexSamplersField ? ModifiedVertexSamplersRef(gd) : null;
+        int pixelSlots = ShaderWarmupPatch.TextureSlotCount(textures, ShaderWarmupPatch.PixelSlots);
+        int limit = modified is not null ? Math.Min(modified.Length, pixelSlots) : pixelSlots;
 
         for (int i = 0; i < limit; i++)
         {
@@ -498,7 +552,22 @@ internal static class LazyTexturesPatch
             }
         }
 
-        if (resolvedAny && modified is not null && modified.Length > 0)
+        int vertexSlots = ShaderWarmupPatch.TextureSlotCount(vertexTextures, ShaderWarmupPatch.VertexSlots);
+        int vertexLimit = modifiedVertex is not null ? Math.Min(modifiedVertex.Length, vertexSlots) : vertexSlots;
+        for (int i = 0; i < vertexLimit; i++)
+        {
+            if (modifiedVertex is not null && !modifiedVertex[i]) continue;
+            Texture? tex = vertexTextures[i];
+            if (tex is null || TextureHandleRef(tex) != _sentinelHandle) continue;
+            Texture resolved = Bind(tex);
+            if (!ReferenceEquals(resolved, tex))
+            {
+                vertexTextures[i] = resolved;
+                resolvedAny = true;
+            }
+        }
+
+        if (resolvedAny && modified is { Length: > 0 })
         {
             // OPENGL_CreateTexture2D binds newly created textures to GL_TEXTURE0; ensure slot 0 is re-bound.
             modified[0] = true;
@@ -662,6 +731,10 @@ internal static class LazyTexturesPatch
 
     private static Asset<Texture2D>? TryDefer(Mod mod, string subName)
     {
+        lock (Gate)
+        {
+            if (EagerPixelOwners.Contains(mod)) return null;
+        }
         Asset<Texture2D> asset = mod.Assets.Request<Texture2D>(subName, AssetRequestMode.DoNotLoad);
         if (asset.State != AssetState.NotLoaded)
         {
@@ -681,13 +754,13 @@ internal static class LazyTexturesPatch
             Repository = mod.Assets,
         };
 
-        SubmitLoadedContentFast(asset, standIn, mod.RootContentSource);
-        SetAssetWaitFast(asset, () => Resolve(entry));
-
         lock (Gate)
         {
+            if (asset.State != AssetState.NotLoaded) return asset;
             StandIns[standIn] = entry;
             Volatile.Write(ref _unresolvedStandInCount, StandIns.Count);
+            SetAssetWaitFast(asset, () => Resolve(entry));
+            SubmitLoadedContentFast(asset, standIn, mod.RootContentSource);
         }
 
         return asset;
@@ -1067,6 +1140,7 @@ internal static class LazyTexturesPatch
             ResolvedStandIns.Clear();
             Volatile.Write(ref _unresolvedStandInCount, 0);
             RepositoryOwner.Clear();
+            EagerPixelOwners.Clear();
         }
         _device = null;
         _strip = null;
@@ -1080,10 +1154,13 @@ internal static class LazyTexturesPatch
     }
 
     /// <summary>Lightweight PE/IL metadata scanner for mod assemblies (token pre-filter + zero-copy BlobReader).</summary>
+    internal static bool RequiresRealPixelsForTest(byte[] image) => ModCodeScanner.ReadForTest(image).IndirectPixels;
+
     private static class ModCodeScanner
     {
         internal sealed class ScannedCode
         {
+            public bool IndirectPixels;
             public readonly List<int> PixelMethodTokens = new();
             public readonly List<int> RequestMethodTokens = new();
         }
@@ -1145,6 +1222,12 @@ internal static class LazyTexturesPatch
             Parallel.ForEach(todo, new ParallelOptions { MaxDegreeOfParallelism = workers }, mod => Parse(mod));
         }
 
+        public static bool RequiresRealPixels(Mod mod, int resolved)
+        {
+            var code = Parse(mod);
+            return code is null || code.IndirectPixels || code.PixelMethodTokens.Count != resolved;
+        }
+
         public static List<MethodBase> FindPixelAccessMethods(Mod mod) =>
             ResolveTokens(mod, Parse(mod)?.PixelMethodTokens);
 
@@ -1165,7 +1248,7 @@ internal static class LazyTexturesPatch
                 try
                 {
                     MethodBase? method = module.ResolveMethod(tokens[i]);
-                    if (method is not null && !method.ContainsGenericParameters)
+                    if (method is not null)
                     {
                         found.Add(method);
                     }
@@ -1232,6 +1315,16 @@ internal static class LazyTexturesPatch
             using var stream = new MemoryStream(image, writable: false);
             using var pe = new PEReader(stream);
             MetadataReader md = pe.GetMetadataReader();
+
+            // Reflection uses string literals, not Texture2D member tokens.
+            for (var handle = md.GetNextHandle(default(UserStringHandle)); !handle.IsNil; handle = md.GetNextHandle(handle))
+            {
+                if (md.GetUserString(handle) is "GetData" or "SetData")
+                {
+                    code.IndirectPixels = true;
+                    break;
+                }
+            }
 
             // Pre-collect exact metadata tokens for Texture2D pixel access and Texture2D Request calls
             // so we avoid decoding IL/strings for the ~99.5% of methods that cannot match.
@@ -1305,15 +1398,10 @@ internal static class LazyTexturesPatch
 
             foreach (TypeDefinitionHandle th in md.TypeDefinitions)
             {
-                if (IsGeneric(md, th))
-                {
-                    continue;
-                }
-
                 foreach (MethodDefinitionHandle mh in md.GetTypeDefinition(th).GetMethods())
                 {
                     System.Reflection.Metadata.MethodDefinition def = md.GetMethodDefinition(mh);
-                    if (def.RelativeVirtualAddress == 0 || def.GetGenericParameters().Count > 0)
+                    if (def.RelativeVirtualAddress == 0)
                     {
                         continue;
                     }
@@ -1341,8 +1429,11 @@ internal static class LazyTexturesPatch
                             }
 
                             int callToken = il.ReadInt32();
-                            if (checkPixel && !hitPixel && pixelTokens.Contains(callToken))
+                            if (checkPixel && pixelTokens.Contains(callToken))
                             {
+                                if (op == EmitOpCodes.Ldftn || op == EmitOpCodes.Ldvirtftn ||
+                                    def.GetGenericParameters().Count != 0 || md.GetTypeDefinition(th).GetGenericParameters().Count != 0)
+                                    code.IndirectPixels = true;
                                 hitPixel = true;
                             }
 
@@ -1351,7 +1442,7 @@ internal static class LazyTexturesPatch
                                 hitReq = true;
                             }
 
-                            if ((!checkPixel || hitPixel) && (!checkReq || hitReq))
+                            if ((!checkPixel || (hitPixel && code.IndirectPixels)) && (!checkReq || hitReq))
                             {
                                 break;
                             }

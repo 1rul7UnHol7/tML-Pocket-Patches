@@ -96,10 +96,81 @@ public sealed partial class MobileExternalUiSystem
 			boundsType?.GetProperty("Height"));
 	}
 
+	private static Type silkySlotType;
+	private static Func<object, bool> silkyItemInteractive;
+	private static Func<object, object> silkyParent;
+	private static Func<object, Item> silkySlotItem;
+	private static Action<object, Vector2> silkyDown, silkyUp, silkyClick;
+
+	private static void BindSilkyMouse(Assembly assembly)
+	{
+		var view = assembly.GetType("SilkyUIFramework.Elements.UIView");
+		var evt = assembly.GetType("SilkyUIFramework.UIMouseEvent");
+		if (view == null || evt?.GetConstructor([view, typeof(Vector2)]) is not { } ctor) return;
+		Action<object, Vector2> Bind(string name) {
+			var method = view.GetMethod(name, Flags, [evt]);
+			if (method == null) return null;
+			return (element, position) => method.Invoke(element, [ctor.Invoke([element, position])]);
+		}
+		silkyDown = Bind("OnLeftMouseDown");
+		silkyUp = Bind("OnLeftMouseUp");
+		if (silkyDown != null && silkyUp != null) silkyClick = Bind("OnLeftMouseClick");
+		silkySlotType = assembly.GetType("SilkyUIFramework.Elements.SUIItemSlot");
+		silkyParent = CompilePropertyGetter<object>(view.GetProperty("Parent", Flags));
+		silkyItemInteractive = CompilePropertyGetter<bool>(silkySlotType?.GetProperty("ItemInteractive", Flags));
+		silkySlotItem = CompilePropertyGetter<Item>(silkySlotType?.GetProperty("Item", Flags));
+	}
+
+	internal readonly record struct SilkySlotHit(object Ui, object Element, object Slot, Vector2 EventPoint);
+
+	internal static SilkySlotHit? SilkySlotAt(Vector2 screen)
+	{
+		if (silkyClick == null || silkySlotType == null || !Main.playerInventory || Main.hideUI || Main.mapFullscreen) return null;
+		var ui = FrontmostSilkyUi(screen);
+		if (ui == null && !HitsForeignInterface(screen) && !CellAt(screen).HasValue) ui = CreateWandUiAt(screen);
+		if (ui == null || silkyRoot?.Invoke(ui) is not { } root || silkyEnabled?.Invoke(root) != true
+			|| silkyInteractable?.Invoke(root) != true || CellAt(screen).HasValue) return null;
+		// The event constructor applies the layout transform. Hit testing needs local coordinates now.
+		var point = silkyCoordinates.TryGetValue(ui, out var coords) ? Vector2.Transform(screen, coords.Inverse)
+			: screen / (silkyByUi.TryGetValue(ui, out var panel) ? panel.DrawScale : MobileUiScale.EffectiveModScale);
+		var hit = silkyGetElement?.Invoke(root, SilkyLocalPoint(ui, point));
+		for (var view = hit; view != null && !ReferenceEquals(view, root); view = silkyParent?.Invoke(view)) {
+			if (silkyIgnoresMouse?.Invoke(view) == true || silkyDisablesMouse?.Invoke(view) == true) return null;
+			if (silkySlotType.IsInstanceOfType(view))
+				return silkyItemInteractive?.Invoke(view) == true ? new(ui, hit, view, point) : null;
+		}
+		return null;
+	}
+
+	internal static bool AcceptsSilkySplit(SilkySlotHit hit, Item item)
+	{
+		// A split leaves an occupied source. Never swap a different stack onto the cursor.
+		if (silkySlotItem == null) return false;
+		var existing = silkySlotItem(hit.Slot);
+		return existing == null || existing.IsAir || existing.type == item.type && existing.prefix == item.prefix && existing.stack < existing.maxStack
+			&& ItemLoader.CanStack(existing, item);
+	}
+
+	internal static void DispatchSilkyDrop(SilkySlotHit target, Vector2 screen, bool split)
+	{
+		bool SameSlot(SilkySlotHit hit) => ReferenceEquals(hit.Ui, target.Ui) && ReferenceEquals(hit.Slot, target.Slot)
+			&& ReferenceEquals(hit.Element, target.Element);
+		if (SilkySlotAt(screen) is not { } current || !SameSlot(current) || split && !AcceptsSilkySplit(current, Main.mouseItem)) return;
+		using var scale = new MobileUiScale.ModScope(true);
+		var down = new MobileModPopupTouch.Sample(screen, MobileModPopupTouch.Phase.Down, null, SilkyUi: target.Ui);
+		using (new MobileModPopupTouch.PointerScope(down, Main.UIScale, null, customPanel: true, silky: true, syntheticClick: true))
+			silkyDown(current.Element, current.EventPoint);
+		using var up = new MobileModPopupTouch.PointerScope(down with { Phase = MobileModPopupTouch.Phase.Up },
+			Main.UIScale, null, customPanel: true, silky: true, syntheticClick: true);
+		silkyUp(current.Element, current.EventPoint);
+		if (SilkySlotAt(screen) is { } after && SameSlot(after)) silkyClick(after.Element, after.EventPoint);
+	}
+
 	private static void FindSilkyPanels()
 	{
 		if (!BuiltinPatchSettings.Flag("touch-silkyuiframework", "panelInput")) return;
 		if (ModLoader.TryGetMod("SilkyUIFramework", out Mod silky)) {
+			BindSilkyMouse(silky.Code);
 			silkyLayerType = silky.Code.GetType("SilkyUIFramework.SilkyUILayer");
 			PropertyInfo uiProp = silkyLayerType?.GetProperty("SilkyUI", BindingFlags.NonPublic | BindingFlags.Instance);
 			silkyUi = CompilePropertyGetter<object>(uiProp);
@@ -121,7 +192,11 @@ public sealed partial class MobileExternalUiSystem
 		silkyInputHook?.Dispose();
 		silkyInputHook = null;
 		UnloadSilkyLayout();
-		silkyLayerType = null;
+		silkyLayerType = silkySlotType = null;
+		silkyDown = silkyUp = silkyClick = null;
+		silkyParent = null;
+		silkyItemInteractive = null;
+		silkySlotItem = null;
 		silkyOwners.Clear();
 		drawnSilkyBounds.Clear();
 		silkyGetElement = null;

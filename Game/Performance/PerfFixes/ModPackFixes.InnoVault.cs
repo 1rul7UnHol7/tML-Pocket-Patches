@@ -33,26 +33,47 @@ internal static class ModPackFixesInnoVault
     private const BindingFlags AnyFlags =
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
-    private sealed class OverrideTypes
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_nameOverride")]
+    private static extern ref string? NameOverride(Item item);
+
+    internal sealed class OverrideTypes
     {
         private readonly Func<IDictionary> _table;
         private readonly Func<int> _typeCount;
+        private readonly Func<ICollection>? _universal;
         private IDictionary? _builtFrom;
         private int _builtCount = -1;
         private bool[] _has = Array.Empty<bool>();
         private bool[]?[] _hasFor = Array.Empty<bool[]?>();
 
-        private OverrideTypes(Func<IDictionary> table, Func<int> typeCount)
+        internal OverrideTypes(Func<IDictionary> table, Func<int> typeCount, Func<ICollection>? universal)
         {
+            _universal = universal;
             _table = table;
             _typeCount = typeCount;
         }
 
-        public static OverrideTypes? Of(string overrideType, Func<int> typeCount)
+        public static OverrideTypes? Of(string overrideType, Func<int> typeCount, bool requireUniversal = true)
         {
             if (!ModLoader.TryGetMod("InnoVault", out Mod vault) || vault.Code is null) return null;
-            PropertyInfo? byId = vault.Code.GetType(overrideType)?.GetProperty("ByID", BindingFlags.DeclaredOnly | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-            if (byId is null || !typeof(IDictionary).IsAssignableFrom(byId.PropertyType) ||
+            return Of(vault.Code.GetType(overrideType), typeCount, requireUniversal);
+        }
+
+        internal static OverrideTypes? Of(Type? type, Func<int> typeCount, bool requireUniversal = true)
+        {
+            const BindingFlags flags = BindingFlags.DeclaredOnly | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            PropertyInfo? universal = type?.GetProperty("UniversalInstances", flags);
+            if (universal is not null && (universal.GetMethod is null || !typeof(ICollection).IsAssignableFrom(universal.PropertyType)))
+            {
+                return null;
+            }
+            if (requireUniversal && universal is null)
+            {
+                return null;
+            }
+
+            PropertyInfo? byId = type?.GetProperty("ByID", flags);
+            if (byId?.GetMethod is null || !typeof(IDictionary).IsAssignableFrom(byId.PropertyType) ||
                 !byId.PropertyType.IsGenericType || byId.PropertyType.GetGenericArguments()[0] != typeof(int))
             {
                 return null;
@@ -60,10 +81,20 @@ internal static class ModPackFixesInnoVault
 
             Func<IDictionary> getter = Expression.Lambda<Func<IDictionary>>(
                 Expression.Convert(Expression.Property(null, byId), typeof(IDictionary))).Compile();
-            return new OverrideTypes(getter, typeCount);
+            Func<ICollection>? getAll = universal is null
+                ? null
+                : Expression.Lambda<Func<ICollection>>(
+                    Expression.Convert(Expression.Property(null, universal), typeof(ICollection))).Compile();
+            return new OverrideTypes(getter, typeCount, getAll);
         }
 
         public bool Has(int type)
+        {
+            if (_universal is not null && _universal() is not { Count: 0 }) return true;
+            return HasById(type);
+        }
+
+        private bool HasById(int type)
         {
             IDictionary? current = _table();
             if (current is null) return true;
@@ -84,7 +115,8 @@ internal static class ModPackFixesInnoVault
 
         public bool Has(int type, int slot, MethodInfo baseMethod)
         {
-            if (!Has(type)) return false;
+            if (_universal is not null && _universal() is not { Count: 0 }) return true;
+            if (!HasById(type)) return false;
             bool[]?[] bySlot = _hasFor;
             bool[]? flags = slot < bySlot.Length ? bySlot[slot] : null;
             if (flags is null)
@@ -378,10 +410,16 @@ internal static class ModPackFixesInnoVault
             if (!_loaded!()) return _invokeAffixOrig!(orig, item);
             string result = ComputeOverridden(item, affix: true);
             if (result.Length == 0) return _invokeAffixOrig!(orig, item);
+            string? previous = NameOverride(item);
             item.SetNameOverride(result);
-            string formatted = _invokeAffixOrig!(orig, item);
-            item.ClearNameOverride();
-            return formatted;
+            try
+            {
+                return _invokeAffixOrig!(orig, item);
+            }
+            finally
+            {
+                NameOverride(item) = previous;
+            }
         }
 
         private static string ComputeOverridden(Item item, bool affix)
@@ -392,15 +430,14 @@ internal static class ModPackFixesInnoVault
                 _buffers ??= new List<TOverride>?[8];
                 if (_depth >= _buffers.Length) Array.Resize(ref _buffers, _depth * 2);
                 List<TOverride> list = _buffers[_depth] ??= new List<TOverride>();
-                list.Clear();
-                foreach (TOverride o in overrides.Values)
-                {
-                    if (_canOverride!(o)) list.Add(o);
-                }
-
                 _depth++;
                 try
                 {
+                    foreach (TOverride o in overrides.Values)
+                    {
+                        if (_canOverride!(o)) list.Add(o);
+                    }
+
                     for (int j = 0; j < list.Count; j++)
                     {
                         TOverride o = list[j];
@@ -421,7 +458,7 @@ internal static class ModPackFixesInnoVault
             List<TOverride> all = _universal!();
             for (int i = 0; i < all.Count; i++)
             {
-                _modifyName!(all[i], item, ref result);
+                (affix ? _modifyAffixName! : _modifyName!)(all[i], item, ref result);
             }
             return result;
         }
@@ -519,7 +556,7 @@ internal static class ModPackFixesInnoVault
 
     private static bool HasItemOverrideFor(int type, int slot)
     {
-        if (_itemOverrides is null) return true;
+        if (_itemOverrides is null || !Program.IsMainThread) return true;
         MethodInfo? m = (uint)slot < (uint)ItemBaseMethods.Count ? ItemBaseMethods[slot] : null;
         return m is not null ? _itemOverrides.Has(type, slot, m) : _itemOverrides.Has(type);
     }
@@ -571,24 +608,36 @@ internal static class ModPackFixesInnoVault
         if (!ModLoader.TryGetMod("InnoVault", out Mod vault) || vault.Code is null) return false;
         MethodInfo? target = vault.Code.GetType("InnoVault.GameSystem.TileRebuildLoader")
             ?.GetMethod("PreDraw", new[] { typeof(int), typeof(int), typeof(int), typeof(SpriteBatch) });
-        _tileOverrides = OverrideTypes.Of("InnoVault.GameSystem.TileOverride", () => TileLoader.TileCount);
-        if (target is null || _tileOverrides is null) return false;
+        if (target is null || target.IsStatic || target.ReturnType != typeof(bool)) return false;
 
-        created.Add(new ILHook(target, il =>
-        {
-            var c = new ILCursor(il);
-            ILLabel proceed = c.DefineLabel();
-            c.Emit(CecilOpCodes.Ldarg_3);
-            c.Emit(CecilOpCodes.Call, il.Import(typeof(ModPackFixesInnoVault).GetMethod(nameof(HasTileOverride), AnyFlags)!));
-            c.Emit(CecilOpCodes.Brtrue, proceed);
-            c.Emit(CecilOpCodes.Ldc_I4_1);
-            c.Emit(CecilOpCodes.Ret);
-            c.MarkLabel(proceed);
-        }, order));
+        // InnoVault TileOverride registers TargetID == -2 universal overrides directly into ByID
+        // for all tile types and does not declare UniversalInstances (unlike ItemOverride).
+        _tileOverrides = OverrideTypes.Of("InnoVault.GameSystem.TileOverride", () => TileLoader.TileCount, requireUniversal: false);
+        if (_tileOverrides is null) return false;
+
+        GuardedHookResult res = IlConflictGuard.TryInstallILHook(
+            "PerfFixes.InnoVault.TileOverrideLookup",
+            target,
+            il =>
+            {
+                var c = new ILCursor(il);
+                ILLabel proceed = c.DefineLabel();
+                c.Emit(CecilOpCodes.Ldarg_3);
+                c.Emit(CecilOpCodes.Call, il.Import(typeof(ModPackFixesInnoVault).GetMethod(nameof(HasTileOverride), AnyFlags)!));
+                c.Emit(CecilOpCodes.Brtrue, proceed);
+                c.Emit(CecilOpCodes.Ldc_I4_1);
+                c.Emit(CecilOpCodes.Ret);
+                c.MarkLabel(proceed);
+                return true;
+            },
+            config: order);
+
+        if (res.Hook is null) return false;
+        created.Add(res.Hook);
         return true;
     }
 
-    private static bool HasTileOverride(int type) => _tileOverrides?.Has(type) ?? true;
+    private static bool HasTileOverride(int type) => !Program.IsMainThread || (_tileOverrides?.Has(type) ?? true);
 
     private static bool ApplyScenarioKeys(List<IDisposable> created, DetourConfig order)
     {

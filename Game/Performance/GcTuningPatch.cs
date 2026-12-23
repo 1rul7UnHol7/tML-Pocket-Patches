@@ -541,6 +541,9 @@ internal static class GcTuningPatch
         return true;
     }
 
+    internal static bool ShouldCompactOnAndroidMemoryTrim(MemoryTrimAction action, bool safeToCompact) =>
+        action == MemoryTrimAction.TrimCritical || safeToCompact;
+
     internal static void PollAndroidMemoryTrim()
     {
         IAndroidBridge? bridge = _bridge;
@@ -575,8 +578,33 @@ internal static class GcTuningPatch
         if (action == MemoryTrimAction.TrimCritical)
         {
             RenderTargetCachePatch.ReleaseIdleCachedTargetsHint();
-            // Avoid freezing mid-boss fight; run non-blocking Gen2 collect during active gameplay.
-            RequestSafeBoundaryCollect($"android-trim-{trimLevel}", force: true, compact: safeToCompact, trimPools: !trimmedPools);
+            bool compact = ShouldCompactOnAndroidMemoryTrim(action, safeToCompact);
+            // Final LMKD warning: briefly drop SustainedLowLatency so Gen2+LOH compaction actually frees memory.
+            bool restoreLowLatency = compact && !safeToCompact && _latencyModeSupported &&
+                GCSettings.LatencyMode == GCLatencyMode.SustainedLowLatency;
+            if (restoreLowLatency)
+            {
+                RestoreInteractive($"android-trim-{trimLevel}");
+            }
+
+            try
+            {
+                RequestSafeBoundaryCollect($"android-trim-{trimLevel}", force: true, compact: compact, trimPools: !trimmedPools);
+            }
+            finally
+            {
+                if (restoreLowLatency)
+                {
+                    lock (SyncLock)
+                    {
+                        if (!Main.gameMenu && !Main.gamePaused)
+                        {
+                            _inActiveGameplay = true;
+                            EnterSustainedLowLatencyLocked();
+                        }
+                    }
+                }
+            }
         }
         else
         {

@@ -249,9 +249,7 @@ internal static class FrameStatistics
         }
         double frameMs = Stopwatch.GetElapsedTime(previousPresent, now).TotalMilliseconds;
         frameTimes[sampleCount++ % frameTimes.Length] = frameMs;
-        historyFrameMs[historyHead] = (float)frameMs;
-        historyHead = (historyHead + 1) % historyFrameMs.Length;
-        if (historyCount < historyFrameMs.Length) historyCount++;
+        RecordHistorySample((float)frameMs);
         previousPresent = now;
         frames++;
         phaseFrames++;
@@ -366,8 +364,17 @@ internal static class FrameStatistics
         }
     }
 
-    private static int CopyRecentHistory(float[] destination)
+    internal static void RecordHistorySample(float frameMs)
     {
+        if (!float.IsFinite(frameMs) || frameMs < 0f) return;
+        historyFrameMs[historyHead] = frameMs;
+        historyHead = (historyHead + 1) % historyFrameMs.Length;
+        if (historyCount < historyFrameMs.Length) historyCount++;
+    }
+
+    internal static int CopyRecentHistory(float[]? destination)
+    {
+        if (destination is null || destination.Length == 0) return 0;
         int count = Math.Min(historyCount, destination.Length);
         int start = (historyHead - count + historyFrameMs.Length) % historyFrameMs.Length;
         for (int i = 0; i < count; i++)

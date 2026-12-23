@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
@@ -38,6 +39,8 @@ public static class RenderTargetCachePatch
     private delegate void DoDrawHook(DoDrawOrig orig, Main main, GameTime gameTime);
     private delegate void MainNoArgOrig(Main main);
     private delegate void MainNoArgHook(MainNoArgOrig orig, Main main);
+    private delegate void InitTargets2Orig(Main main, int width, int height);
+    private delegate void InitTargets2Hook(InitTargets2Orig orig, Main main, int width, int height);
     private delegate void SquareFrameOrig(int i, int j, bool resetFrame);
     private delegate void SquareFrameHook(SquareFrameOrig orig, int i, int j, bool resetFrame);
 
@@ -58,6 +61,7 @@ public static class RenderTargetCachePatch
     private static bool _allowBgEmptySkip = true;
     private static bool _allowWallEmptySkip = true;
     private static bool _allowBlackEmptySkip = true;
+    private static bool _allowRoundRobinParking = true;
     private static bool _bgNeedsNonSubworldGuard;
     private static bool _bgNeedsCalamityLayerGuard;
     private static PropertyInfo? _subworldCurrentProp;
@@ -67,6 +71,8 @@ public static class RenderTargetCachePatch
     private static LightMode _lastLightMode;
     private static bool _hasLastState;
     private static Vector2 _lastScreenPos;
+    private static Vector2 _lastZoom;
+    private static int _lastOffScreenRange;
     private static int _scanFrameId;
     private static int _lastScanFrameId = -1;
     private static int _lastEmptyRecheckFrame = -EmptyRecheckFrameInterval;
@@ -81,6 +87,8 @@ public static class RenderTargetCachePatch
     private static bool _cachedShimmerActive;
     private static ViewportScan _cachedScan;
     private static int _forcedRenderNowCount;
+    private static int _backbufferRestoreMatches;
+    internal static string BackBufferRestoreStatus => _backbufferRestoreMatches > 0 ? "on" : "off";
 
     private static readonly string[] CleanEmptyMaskLabels =
     {
@@ -88,10 +96,17 @@ public static class RenderTargetCachePatch
         "k", "wk", "bk", "wbk", "lk", "wlk", "blk", "wblk"
     };
 
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "renderTargetCount")]
+    private static extern ref int DeviceRenderTargetCountRef(GraphicsDevice device);
+
+    private static readonly bool HasRenderTargetCountField =
+        typeof(GraphicsDevice).GetField("renderTargetCount", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public) is not null;
+
     internal static bool IsWaterCleanEmpty => _waterCleanEmpty;
     internal static bool IsBackgroundCleanEmpty => _bgCleanEmpty;
     internal static bool IsWallCleanEmpty => _wallCleanEmpty;
     internal static bool IsBlackCleanEmpty => _blackCleanEmpty;
+    internal static bool AllowRoundRobinParking => _allowRoundRobinParking;
     internal static bool IsRoundRobinManaged => _cadence > 0;
     internal static bool RebuildRequiredThisFrame { get; private set; }
     internal static int CurrentCleanEmptyMask =>
@@ -157,6 +172,19 @@ public static class RenderTargetCachePatch
                 PerfPatchManager.Method(typeof(Main), "InitTargets"),
                 (MainNoArgHook)OnTargetsReset,
                 hookOrder));
+            MethodInfo? initTargets2 = typeof(Main).GetMethod(
+                "InitTargets",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+                null,
+                new[] { typeof(int), typeof(int) },
+                null);
+            if (initTargets2 is not null)
+            {
+                created.Add(new Hook(
+                    initTargets2,
+                    (InitTargets2Hook)OnTargetsReset2,
+                    hookOrder));
+            }
             created.Add(new Hook(
                 PerfPatchManager.Method(typeof(Main), "ReleaseTargets"),
                 (MainNoArgHook)OnTargetsReset,
@@ -174,10 +202,10 @@ public static class RenderTargetCachePatch
             created.Insert(0, new StateResetDisposable());
 
             Console.WriteLine(
-                $"[MobilePerfRenderTarget] Active: cadence={_cadence}, " +
+                $"[MobilePerfRenderTarget] Active: cadence={_cadence}, parking={(_allowRoundRobinParking ? "on" : "mod")}, " +
                 $"emptySkip=(water:{(_allowWaterEmptySkip ? "on" : "mod")},bg:{(_allowBgEmptySkip ? "on" : "mod")}," +
                 $"wall:{(_allowWallEmptySkip ? "on" : "mod")},black:{(_allowBlackEmptySkip ? "on" : "mod")}), " +
-                $"compositeSkip={compositeSkips}/2.");
+                $"compositeSkip={compositeSkips}/2, backbufferRestore={BackBufferRestoreStatus}.");
             return created;
         }
         catch
@@ -245,7 +273,72 @@ public static class RenderTargetCachePatch
         int patched = 0;
         patched += ReplaceTargetSpriteDraw(il, "backgroundTarget", nameof(DrawBackgroundTargetIfNotEmpty));
         patched += ReplaceTargetSpriteDraw(il, "waterTarget", nameof(DrawWaterTargetIfNotEmpty));
+        patched += TryPatchDoDrawBackBufferRestore(il);
         return patched > 0;
+    }
+
+    // Mods such as Fargo's Souls (EridanusDeathrayRenderer, BlackHoleRenderer, etc.) bind offscreen
+    // targets in Main.OnPreDraw without calling SetRenderTarget(null), relying on vanilla's per-frame
+    // round-robin Render*() calls to unbind them before Main.DoDraw clears the backbuffer.
+    internal static int TryPatchDoDrawBackBufferRestore(ILContext il)
+    {
+        _backbufferRestoreMatches = 0;
+        MethodInfo? ensureMethod = typeof(RenderTargetCachePatch).GetMethod(
+            nameof(EnsureBackBufferBound), BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        if (ensureMethod is null)
+        {
+            return 0;
+        }
+
+        int patched = 0;
+        for (int i = 0; i + 2 < il.Instrs.Count; i++)
+        {
+            Mono.Cecil.Cil.Instruction getGd = il.Instrs[i];
+            Mono.Cecil.Cil.Instruction getBlack = il.Instrs[i + 1];
+            Mono.Cecil.Cil.Instruction clear = il.Instrs[i + 2];
+
+            if ((getGd.OpCode == CecilOpCodes.Call || getGd.OpCode == CecilOpCodes.Callvirt) &&
+                getGd.Operand is MethodReference gdMr &&
+                gdMr.Name == "get_GraphicsDevice" &&
+                getBlack.OpCode == CecilOpCodes.Call &&
+                getBlack.Operand is MethodReference blackMr &&
+                blackMr.Name == "get_Black" &&
+                blackMr.DeclaringType.FullName == "Microsoft.Xna.Framework.Color" &&
+                clear.OpCode == CecilOpCodes.Callvirt &&
+                clear.Operand is MethodReference clearMr &&
+                clearMr.Name == "Clear" &&
+                clearMr.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.GraphicsDevice" &&
+                clearMr.Parameters.Count == 1)
+            {
+                il.Instrs.Insert(i + 1, Mono.Cecil.Cil.Instruction.Create(CecilOpCodes.Dup));
+                il.Instrs.Insert(i + 2, Mono.Cecil.Cil.Instruction.Create(CecilOpCodes.Call, il.Import(ensureMethod)));
+                patched++;
+                _backbufferRestoreMatches++;
+                i += 4;
+            }
+        }
+
+        return patched;
+    }
+
+    internal static void EnsureBackBufferBound(GraphicsDevice? gd)
+    {
+        if (gd is null || gd.IsDisposed)
+        {
+            return;
+        }
+
+        if (HasRenderTargetCountField)
+        {
+            if (DeviceRenderTargetCountRef(gd) > 0)
+            {
+                gd.SetRenderTarget(null);
+            }
+        }
+        else if (gd.GetRenderTargets().Length > 0)
+        {
+            gd.SetRenderTarget(null);
+        }
     }
 
     private static bool TryPatchWallsAndBlacksEmptyTargets(ILContext il)
@@ -321,18 +414,38 @@ public static class RenderTargetCachePatch
         Vector2 screenPosition,
         Vector2 targetOrigin,
         int offScreenRange,
-        float thresholdFraction = 0.45f)
+        float thresholdFraction = 0.45f,
+        float zoomX = 1f,
+        float zoomY = 1f,
+        int screenWidth = 0,
+        int screenHeight = 0)
     {
         if (offScreenRange <= 0)
         {
             return false;
         }
 
-        float limit = offScreenRange * thresholdFraction;
         float centerX = targetOrigin.X + offScreenRange;
         float centerY = targetOrigin.Y + offScreenRange;
-        return Math.Abs(screenPosition.X - centerX) >= limit ||
-               Math.Abs(screenPosition.Y - centerY) >= limit;
+        float dx = Math.Abs(screenPosition.X - centerX);
+        float dy = Math.Abs(screenPosition.Y - centerY);
+
+        float marginX = offScreenRange;
+        float marginY = offScreenRange;
+        if (screenWidth > 0 && zoomX > 0f && zoomX < 1f)
+        {
+            float safeZoomX = Math.Max(zoomX, 0.1f);
+            marginX -= screenWidth * (1f / safeZoomX - 1f) * 0.5f;
+        }
+        if (screenHeight > 0 && zoomY > 0f && zoomY < 1f)
+        {
+            float safeZoomY = Math.Max(zoomY, 0.1f);
+            marginY -= screenHeight * (1f / safeZoomY - 1f) * 0.5f;
+        }
+
+        bool hitX = marginX <= 0f ? dx > 1f : dx >= marginX * thresholdFraction;
+        bool hitY = marginY <= 0f ? dy > 1f : dy >= marginY * thresholdFraction;
+        return hitX || hitY;
     }
 
     internal static bool IsAnyTargetApproachingEdge(
@@ -346,13 +459,17 @@ public static class RenderTargetCachePatch
         bool bgCleanEmpty,
         Vector2 sceneWaterPos,
         bool waterCleanEmpty,
-        float thresholdFraction = 0.45f)
+        float thresholdFraction = 0.45f,
+        float zoomX = 1f,
+        float zoomY = 1f,
+        int screenWidth = 0,
+        int screenHeight = 0)
     {
-        return IsApproachingEdge(screenPosition, sceneTilePos, offScreenRange, thresholdFraction) ||
-               IsApproachingEdge(screenPosition, sceneTile2Pos, offScreenRange, thresholdFraction) ||
-               (!wallCleanEmpty && IsApproachingEdge(screenPosition, sceneWallPos, offScreenRange, thresholdFraction)) ||
-               (!bgCleanEmpty && IsApproachingEdge(screenPosition, sceneBackgroundPos, offScreenRange, thresholdFraction)) ||
-               (!waterCleanEmpty && IsApproachingEdge(screenPosition, sceneWaterPos, offScreenRange, thresholdFraction));
+        return IsApproachingEdge(screenPosition, sceneTilePos, offScreenRange, thresholdFraction, zoomX, zoomY, screenWidth, screenHeight) ||
+               IsApproachingEdge(screenPosition, sceneTile2Pos, offScreenRange, thresholdFraction, zoomX, zoomY, screenWidth, screenHeight) ||
+               (!wallCleanEmpty && IsApproachingEdge(screenPosition, sceneWallPos, offScreenRange, thresholdFraction, zoomX, zoomY, screenWidth, screenHeight)) ||
+               (!bgCleanEmpty && IsApproachingEdge(screenPosition, sceneBackgroundPos, offScreenRange, thresholdFraction, zoomX, zoomY, screenWidth, screenHeight)) ||
+               (!waterCleanEmpty && IsApproachingEdge(screenPosition, sceneWaterPos, offScreenRange, thresholdFraction, zoomX, zoomY, screenWidth, screenHeight));
     }
 
     internal static void NotifyWorldTilesMutated(bool includeLiquid = true)
@@ -425,15 +542,19 @@ public static class RenderTargetCachePatch
             return false;
         }
 
-        if (netMode == 1)
-        {
-            // MP clients keep Liquid.numLiquid == 0 because the server simulates liquids;
-            // rely on mutation epoch + short bounded TTL instead of Liquid.numLiquid.
-            return unchecked(currentTick - cachedTick) < 15u;
-        }
-
-        return numLiquid == 0;
+        // Direct Main.tile edits in single-player do not always bump the mutation
+        // epoch. A short TTL keeps the cache useful while guaranteeing visibility.
+        return unchecked(currentTick - cachedTick) < 15u && (netMode == 1 || numLiquid == 0);
     }
+
+    internal static bool HasZoomOrRangeChanged(
+        Vector2 currentZoom,
+        Vector2 lastZoom,
+        int currentOffScreenRange,
+        int lastOffScreenRange) =>
+        Math.Abs(currentZoom.X - lastZoom.X) > 0.001f ||
+        Math.Abs(currentZoom.Y - lastZoom.Y) > 0.001f ||
+        currentOffScreenRange != lastOffScreenRange;
 
     internal static bool ShouldParkRoundRobin(
         int cadence,
@@ -478,6 +599,9 @@ public static class RenderTargetCachePatch
 
         _scanFrameId++;
 
+        Vector2 currentZoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
+        int currentOffScreenRange = Main.offScreenRange;
+
         if (Main.renderNow)
         {
             Interlocked.Increment(ref _forcedRenderNowCount);
@@ -486,6 +610,8 @@ public static class RenderTargetCachePatch
             _hasBuiltWorldTargets = true;
             _lastScreenPos = Main.screenPosition;
             _lastLightMode = Lighting.Mode;
+            _lastZoom = currentZoom;
+            _lastOffScreenRange = currentOffScreenRange;
             _hasLastState = true;
             orig(main, gameTime);
             return;
@@ -494,10 +620,13 @@ public static class RenderTargetCachePatch
         bool cameraJumped = _hasLastState &&
             Vector2.DistanceSquared(Main.screenPosition, _lastScreenPos) > 128f * 128f;
         bool modeChanged = _hasLastState && Lighting.Mode != _lastLightMode;
-        if (cameraJumped || modeChanged)
+        bool zoomOrRangeChanged = _hasLastState &&
+            HasZoomOrRangeChanged(currentZoom, _lastZoom, currentOffScreenRange, _lastOffScreenRange);
+        if (cameraJumped || modeChanged || zoomOrRangeChanged)
         {
             ClearEmptyFlags();
             _dirtyPhaseMask |= AllPhasesMask;
+            _hasTileRectCache = false;
         }
 
         // If any previously-empty target now has visible content in the padded viewport,
@@ -548,7 +677,11 @@ public static class RenderTargetCachePatch
                     Main.sceneBackgroundPos,
                     _bgCleanEmpty,
                     Main.sceneWaterPos,
-                    _waterCleanEmpty);
+                    _waterCleanEmpty,
+                    zoomX: currentZoom.X,
+                    zoomY: currentZoom.Y,
+                    screenWidth: Main.screenWidth,
+                    screenHeight: Main.screenHeight);
             int effectiveCadence = _cadence;
             if (_thermalCadenceStepDown && _getGovernorState is not null && _getGovernorState() >= 2)
             {
@@ -557,7 +690,8 @@ public static class RenderTargetCachePatch
 
             bool hasDirtyPhase = _dirtyPhaseMask != 0;
             int counter = Main.gamePaused ? 1 : ++_cadenceCounter;
-            if (ShouldParkRoundRobin(effectiveCadence, Main.gamePaused, _hasBuiltWorldTargets, hasDirtyPhase, cameraJumped, modeChanged, counter, approachingEdge))
+            if (_allowRoundRobinParking &&
+                ShouldParkRoundRobin(effectiveCadence, Main.gamePaused, _hasBuiltWorldTargets, hasDirtyPhase, cameraJumped, modeChanged, counter, approachingEdge))
             {
                 savedRenderCount = Main.renderCount;
                 Main.renderCount = -1;
@@ -572,6 +706,8 @@ public static class RenderTargetCachePatch
 
         _lastScreenPos = Main.screenPosition;
         _lastLightMode = Lighting.Mode;
+        _lastZoom = currentZoom;
+        _lastOffScreenRange = currentOffScreenRange;
         _hasLastState = true;
 
         try
@@ -716,6 +852,12 @@ public static class RenderTargetCachePatch
         orig(main);
     }
 
+    private static void OnTargetsReset2(InitTargets2Orig orig, Main main, int width, int height)
+    {
+        ResetTransientState();
+        orig(main, width, height);
+    }
+
     private static void OnSquareFrame(SquareFrameOrig orig, int i, int j, bool resetFrame)
     {
         if (!SuppressOffscreenFrameDirty)
@@ -765,6 +907,25 @@ public static class RenderTargetCachePatch
                 if (sp.X + ss.X > viewRight) viewRight = sp.X + ss.X;
                 if (sp.Y + ss.Y > viewBottom) viewBottom = sp.Y + ss.Y;
             }
+        }
+
+        // Expand for zoom-out mods (e.g. BetterZoom) even when Camera.ScaledSize lags behind Zoom.
+        Vector2 zoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
+        if (zoom.X > 0.05f && zoom.X < 1f)
+        {
+            float extraX = Main.screenWidth * (1f / zoom.X - 1f) * 0.5f;
+            float zLeft = Main.screenPosition.X - extraX;
+            float zRight = Main.screenPosition.X + Main.screenWidth + extraX;
+            if (zLeft < viewLeft) viewLeft = zLeft;
+            if (zRight > viewRight) viewRight = zRight;
+        }
+        if (zoom.Y > 0.05f && zoom.Y < 1f)
+        {
+            float extraY = Main.screenHeight * (1f / zoom.Y - 1f) * 0.5f;
+            float zTop = Main.screenPosition.Y - extraY;
+            float zBottom = Main.screenPosition.Y + Main.screenHeight + extraY;
+            if (zTop < viewTop) viewTop = zTop;
+            if (zBottom > viewBottom) viewBottom = zBottom;
         }
 
         int firstX = Math.Clamp((int)((viewLeft - padPx) / 16f), 0, maxW - 1);
@@ -894,6 +1055,8 @@ public static class RenderTargetCachePatch
         _hasLastState = false;
         _lastScreenPos = Vector2.Zero;
         _lastLightMode = default;
+        _lastZoom = Vector2.One;
+        _lastOffScreenRange = 0;
         _lastScanFrameId = -1;
         _lastEmptyRecheckFrame = -EmptyRecheckFrameInterval;
         _lastEmptyRecheckPos = Vector2.Zero;
@@ -902,7 +1065,7 @@ public static class RenderTargetCachePatch
         ClearEmptyFlags();
     }
 
-    private static void DetectExternalTargetDrawHooks()
+    internal static void DetectExternalTargetDrawHooks()
     {
         const BindingFlags any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
@@ -1008,6 +1171,12 @@ public static class RenderTargetCachePatch
             !HasUnhandledHooks(typeof(Main), "DrawBlack",
                 static src => src.StartsWith("CalamityMod:CalamityMod.BiomeManagers.SunkenSeaBiome.", StringComparison.Ordinal),
                 typeof(bool));
+
+        // Only disable round-robin renderCount parking when a mod hooks RenderTiles/RenderTiles2
+        // (e.g. FancyLighting); wall-only hooks like SpiritReforged remain safe with rtCadence.
+        _allowRoundRobinParking =
+            !HasUnhandledHooks(typeof(Main), "RenderTiles", null) &&
+            !HasUnhandledHooks(typeof(Main), "RenderTiles2", null);
     }
 
     private static bool IsInsideSubworld()
@@ -1039,6 +1208,7 @@ public static class RenderTargetCachePatch
         _allowBgEmptySkip = true;
         _allowWallEmptySkip = true;
         _allowBlackEmptySkip = true;
+        _allowRoundRobinParking = true;
         _bgNeedsNonSubworldGuard = false;
         _bgNeedsCalamityLayerGuard = false;
         _subworldCurrentProp = null;
@@ -1046,6 +1216,7 @@ public static class RenderTargetCachePatch
         _calamityOnDrawLayerField = null;
         _calamityOnDrawLayerLateField = null;
         Interlocked.Exchange(ref _forcedRenderNowCount, 0);
+        _backbufferRestoreMatches = 0;
         ResetTransientState();
     }
 

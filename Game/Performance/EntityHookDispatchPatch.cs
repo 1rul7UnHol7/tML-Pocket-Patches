@@ -404,6 +404,8 @@ internal static class EntityHookDispatchPatch
             !((uint)npc.type < (uint)Terraria.ID.NPCID.Sets.ShouldBeCountedAsBoss.Length &&
               Terraria.ID.NPCID.Sets.ShouldBeCountedAsBoss[npc.type]) &&
             npc.realLife < 0 &&
+            npc.ai[0] == 0f && npc.ai[1] == 0f &&
+            npc.scale <= 1f &&
             !npc.townNPC &&
             IsOutsideViewport(npc.position, npc.width, npc.height, _drawEffectsMargin))
         {
@@ -688,6 +690,24 @@ internal static class EntityHookDispatchPatch
                 if (sp.X + ss.X > right) right = sp.X + ss.X;
                 if (sp.Y + ss.Y > bottom) bottom = sp.Y + ss.Y;
             }
+        }
+
+        Vector2 zoom = Main.GameViewMatrix?.Zoom ?? Vector2.One;
+        if (zoom.X > 0.05f && zoom.X < 1f)
+        {
+            float extraX = Main.screenWidth * (1f / zoom.X - 1f) * 0.5f;
+            float zLeft = screenPos.X - extraX;
+            float zRight = screenPos.X + Main.screenWidth + extraX;
+            if (zLeft < left) left = zLeft;
+            if (zRight > right) right = zRight;
+        }
+        if (zoom.Y > 0.05f && zoom.Y < 1f)
+        {
+            float extraY = Main.screenHeight * (1f / zoom.Y - 1f) * 0.5f;
+            float zTop = screenPos.Y - extraY;
+            float zBottom = screenPos.Y + Main.screenHeight + extraY;
+            if (zTop < top) top = zTop;
+            if (zBottom > bottom) bottom = zBottom;
         }
 
         return pos.X + width < left - margin || pos.X > right + margin ||

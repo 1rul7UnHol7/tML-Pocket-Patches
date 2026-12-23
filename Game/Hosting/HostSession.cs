@@ -354,17 +354,59 @@ internal static class HostSession
                         NetMessage.SyncDisconnectedPlayer(i);
                         client.Reset();
                         ReleasePeerReadBuffer(client);
+                        NetMessage.buffer[i]?.Reset();
                         Main.countsAsHostForGameplay[i] = false;
                     }
+                    continue;
                 }
-                else if (client.IsConnected()) { client.Update(); connected++; }
+                else if (client.IsConnected())
+                {
+                    try
+                    {
+                        client.Update();
+                        connected++;
+                    }
+                    catch (Exception peerEx)
+                    {
+                        Patcher.Log($"Peer {i} update failed; disconnecting peer.", peerEx);
+                        terminate(client, "Connection error");
+                        client.PendingTerminationApproved = true;
+                        NetMessage.buffer[i]?.Reset();
+                        continue;
+                    }
+                }
                 else if (client.IsActive)
                 {
                     terminate(client, "Connection lost");
                     client.PendingTerminationApproved = true;
+                    continue;
+                }
+                else if (client.Socket != null || client.ReadBuffer != null || client.State != 0)
+                {
+                    // Peer disconnected before completing handshake (IsActive is still false);
+                    // reclaim its socket and 64 KiB read buffer immediately.
+                    try { client.Socket?.Close(); } catch { }
+                    client.State = 0;
+                    client.Reset();
+                    ReleasePeerReadBuffer(client);
+                    NetMessage.buffer[i]?.Reset();
+                    Main.countsAsHostForGameplay[i] = false;
+                    continue;
                 }
                 if (NetMessage.buffer[i]?.checkBytes == true)
-                    NetMessage.CheckBytes(i);
+                {
+                    try
+                    {
+                        NetMessage.CheckBytes(i);
+                    }
+                    catch (Exception packetEx)
+                    {
+                        Patcher.Log($"Peer {i} packet processing failed; disconnecting peer.", packetEx);
+                        terminate(client, "Packet error");
+                        client.PendingTerminationApproved = true;
+                        NetMessage.buffer[i]?.Reset();
+                    }
+                }
             }
             Netplay.HasClients = connected > 0;
             syncFrame++;

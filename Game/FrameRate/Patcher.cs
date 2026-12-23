@@ -43,15 +43,15 @@ public static class Patcher
             }
 
             if (updatesInFrame >= 2 &&
-                frameMs >= 28.0 &&
-                frameMs <= 42.0 &&
+                frameMs >= 30.0 &&
+                frameMs <= 38.0 &&
                 presentMs >= 4.0)
             {
                 _consecutiveLockedFrames++;
-                if (_consecutiveLockedFrames >= 2)
+                if (_consecutiveLockedFrames >= 6)
                 {
                     _consecutiveLockedFrames = 0;
-                    _cooldownFrames = 20;
+                    _cooldownFrames = 60;
                     return true;
                 }
                 return false;
@@ -240,7 +240,9 @@ public static class Patcher
             Main.QueueMainThreadAction(() =>
             {
                 if (timingHook == null || Main.graphics == null) return;
-                Main.graphics.SynchronizeWithVerticalRetrace = UseNativePacing;
+                bool wantVsync = UseNativePacing;
+                if (Main.graphics.SynchronizeWithVerticalRetrace == wantVsync) return;
+                Main.graphics.SynchronizeWithVerticalRetrace = wantVsync;
                 Main.graphics.ApplyChanges();
             });
         }

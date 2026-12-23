@@ -14,9 +14,9 @@ namespace MobileLauncher.Patches.Performance.PerfFixes;
 /// Ported multiplayer fixes and optimizations from PerformanceFixes (without ModPlayer/ModPacket dependencies):
 /// <list type="bullet">
 /// <item><c>ClientSpawnGuard</c>: blocks client-side ghost NPC spawns inside <see cref="TileLoader.KillTile"/>.</item>
-/// <item><c>TileStreaming</c>: client-side unloaded-section velocity hold (with fixed 1800-tick spam cap) + host/server velocity lookahead section streaming.</item>
+/// <item><c>TileStreaming</c>: client-side unloaded-section velocity hold (with 30-tick cap per continuous wait) + host/server velocity lookahead section streaming.</item>
 /// <item><c>PlayerSmoothing</c>: smooths remote player server-correction snaps via a static per-player state table.</item>
-/// <item><c>WeakPcMode</c>: throttles far-offscreen non-boss multiplayer entities to 1/6 tick rate (zoom-aware, statically hooked).</item>
+/// <item><c>WeakPcMode</c>: throttles far-offscreen non-boss NPCs, ordinary shots and items to 1/6 tick rate (zoom-aware, statically hooked).</item>
 /// <item><c>OtherPlayersAttacks</c>: skips drawing other players' friendly damaging projectiles while keeping updates/lifecycle, healing, enemy attacks, and PvP intact.</item>
 /// </list>
 /// </summary>
@@ -36,8 +36,6 @@ internal static class MultiplayerPerfPatch
     private delegate void ModifyDrawInfoHook(ModifyDrawInfoOrig orig, ref PlayerDrawSet drawInfo);
     private delegate void UpdateNpcOrig(NPC self, int i);
     private delegate void UpdateNpcHook(UpdateNpcOrig orig, NPC self, int i);
-    private delegate void UpdatePlayerOrig(Player self, int i);
-    private delegate void UpdatePlayerHook(UpdatePlayerOrig orig, Player self, int i);
     private delegate void UpdateProjOrig(Projectile self, int i);
     private delegate void UpdateProjHook(UpdateProjOrig orig, Projectile self, int i);
     private delegate void UpdateItemOrig(Item self, int i);
@@ -50,7 +48,7 @@ internal static class MultiplayerPerfPatch
     private static int _killTileDepth;
 
     // ---- TileStreaming (Client + Server) ----
-    private const int GiveUpTicks = 1800;
+    private const int GiveUpTicks = 30;
     private const int LookAheadTicks = 3;
     private const int MarginTiles = 3;
     private const float ResendDistanceSq = 640f * 640f;
@@ -138,6 +136,7 @@ internal static class MultiplayerPerfPatch
     {
         _heldTicks = 0;
         _holding = false;
+        _heldVelocity = _heldPosition = _lastSentPos = default;
         Array.Clear(ServerArrived);
         Array.Clear(SmoothStates);
         _bossCheckedAt = uint.MaxValue;
@@ -272,23 +271,26 @@ internal static class MultiplayerPerfPatch
             return;
         }
 
-        if (player.dead || player.ghost || !player.active || !NeedsTilesAhead(player))
+        _holding = false;
+        if (!TryHoldForTiles(player.active && !player.dead && !player.ghost && NeedsTilesAhead(player), ref _heldTicks))
         {
-            _heldTicks = 0;
             return;
         }
 
-        if (_heldTicks >= GiveUpTicks)
-        {
-            // Gave up waiting — stop holding and do not spam packet 13.
-            return;
-        }
-
-        _heldTicks++;
         _heldVelocity = player.velocity;
         _heldPosition = player.position;
         player.velocity = Vector2.Zero;
         _holding = true;
+    }
+
+    internal static bool TryHoldForTiles(bool missing, ref int ticks)
+    {
+        // Only the end of a gap rearms the hold. A knockback or teleport can veto
+        // velocity restoration without buying another half-second of immobilization.
+        if (!missing) ticks = 0;
+        if (!missing || ticks >= GiveUpTicks) return false;
+        ticks++;
+        return true;
     }
 
     internal static bool ShouldRestoreHeldVelocity(
@@ -335,10 +337,6 @@ internal static class MultiplayerPerfPatch
                     _heldPosition))
             {
                 player.velocity = _heldVelocity;
-            }
-            else
-            {
-                _heldTicks = 0;
             }
         }
 
@@ -485,7 +483,6 @@ internal static class MultiplayerPerfPatch
     private static void InstallWeakPcMode(List<IDisposable> created, DetourConfig order)
     {
         created.Add(new Hook(PerfPatchManager.Method(typeof(NPC), nameof(NPC.UpdateNPC), typeof(int)), (UpdateNpcHook)OnWeakPcNpc, order));
-        created.Add(new Hook(PerfPatchManager.Method(typeof(Player), nameof(Player.Update), typeof(int)), (UpdatePlayerHook)OnWeakPcPlayer, order));
         created.Add(new Hook(PerfPatchManager.Method(typeof(Projectile), nameof(Projectile.Update), typeof(int)), (UpdateProjHook)OnWeakPcProjectile, order));
         created.Add(new Hook(PerfPatchManager.Method(typeof(Item), nameof(Item.UpdateItem), typeof(int)), (UpdateItemHook)OnWeakPcItem, order));
     }
@@ -501,22 +498,33 @@ internal static class MultiplayerPerfPatch
         }
     }
 
-    private static void OnWeakPcPlayer(UpdatePlayerOrig orig, Player self, int i)
+    private static void OnWeakPcProjectile(UpdateProjOrig orig, Projectile self, int i)
     {
-        if (Main.netMode != 1 || i == Main.myPlayer || !self.active || !ShouldSkipOffscreen(i, self.Hitbox))
+        if (Main.netMode != 1 || !IsOrdinaryRemoteAttack(self, Main.myPlayer, Main.player) ||
+            !ShouldSkipOffscreen(i, self.Hitbox))
         {
             orig(self, i);
         }
     }
 
-    private static void OnWeakPcProjectile(UpdateProjOrig orig, Projectile self, int i)
+    // A hitbox only bounds simple ballistic shots. Keep custom AI/draw, tethers,
+    // beams, summons, held weapons, traps, NPC attacks and PvP at full fidelity.
+    internal static bool IsOrdinaryRemoteAttack(Projectile p, int local, Player[] players)
     {
-        if (Main.netMode != 1 || !self.active || !self.friendly || self.hostile ||
-            self.owner == Main.myPlayer || self.owner < 0 || self.owner >= 255 ||
-            !ShouldSkipOffscreen(i, self.Hitbox))
+        int owner = p.owner;
+        if (!p.active || !p.friendly || p.hostile || p.damage <= 0 ||
+            owner == local || (uint)owner >= 255 || (uint)owner >= (uint)players.Length ||
+            p.npcProj || p.trap || p.minion || p.sentry || p.bobber || p.aiStyle != 1 || p.extraUpdates > 1 ||
+            p.type <= 0 || p.type >= ProjectileID.Count || p.ModProjectile is not null)
         {
-            orig(self, i);
+            return false;
         }
+
+        Player? shooter = players[owner];
+        return shooter is { active: true } && shooter.heldProj != p.whoAmI &&
+            (!shooter.hostile || ((uint)local < (uint)players.Length && players[local] is { hostile: false })) &&
+            !ProjectileID.Sets.IsAWhip[p.type] && !ProjectileID.Sets.MinionShot[p.type] &&
+            !ProjectileID.Sets.SentryShot[p.type] && ProjectileID.Sets.DrawScreenCheckFluff[p.type] <= WeakPcMargin;
     }
 
     private static void OnWeakPcItem(UpdateItemOrig orig, Item self, int i)
@@ -574,31 +582,9 @@ internal static class MultiplayerPerfPatch
         created.Add(new Hook(PerfPatchManager.Method(typeof(Main), "DrawProjDirect", typeof(Projectile)), (DrawProjDirectHook)OnHideOtherProjDraw, order));
     }
 
-    private static bool IsHiddenOtherPlayerAttack(Projectile p)
-    {
-        if (Main.netMode != 1 || !p.active || !p.friendly || p.hostile || p.damage <= 0)
-        {
-            return false;
-        }
-
-        int owner = p.owner;
-        if (owner == Main.myPlayer || owner < 0 || owner >= 255)
-        {
-            return false;
-        }
-
-        Player shooter = Main.player[owner];
-        if (!shooter.active)
-        {
-            return false;
-        }
-
-        return !shooter.hostile || !Main.LocalPlayer.hostile;
-    }
-
     private static void OnHideOtherProjDraw(DrawProjDirectOrig orig, Main self, Projectile proj)
     {
-        if (!IsHiddenOtherPlayerAttack(proj))
+        if (Main.netMode != 1 || !IsOrdinaryRemoteAttack(proj, Main.myPlayer, Main.player))
         {
             orig(self, proj);
         }
@@ -608,11 +594,7 @@ internal static class MultiplayerPerfPatch
     {
         _tileStreamingEnabled = false;
         _smoothPlayersEnabled = false;
-        _heldTicks = 0;
-        _holding = false;
         _killTileDepth = 0;
-        Array.Clear(ServerArrived);
-        Array.Clear(SmoothStates);
-        _bossCheckedAt = uint.MaxValue;
+        OnWorldUnload();
     }
 }

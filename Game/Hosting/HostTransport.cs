@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
@@ -15,11 +16,13 @@ namespace MobileLauncher.Patches.Hosting;
 // disconnect hooks all run on the game thread, including accepted connections.
 internal sealed class HostTransport : IDisposable
 {
+    internal const int MaxPendingAccepts = 32;
     private readonly TcpListener listener;
     private readonly CancellationTokenSource cancellation = new();
     private readonly ConcurrentQueue<TcpClient> accepted = new();
     private readonly ConcurrentQueue<(SocketSendCallback Callback, object State)> completions = new();
     private readonly Task acceptTask;
+    private int pendingAcceptCount;
 
     internal HostTransport(int port)
     {
@@ -34,7 +37,16 @@ internal sealed class HostTransport : IDisposable
         try
         {
             while (!cancellation.IsCancellationRequested)
-                accepted.Enqueue(await listener.AcceptTcpClientAsync(cancellation.Token).ConfigureAwait(false));
+            {
+                TcpClient client = await listener.AcceptTcpClientAsync(cancellation.Token).ConfigureAwait(false);
+                if (Interlocked.Increment(ref pendingAcceptCount) > MaxPendingAccepts)
+                {
+                    Interlocked.Decrement(ref pendingAcceptCount);
+                    try { client.Dispose(); } catch { }
+                    continue;
+                }
+                accepted.Enqueue(client);
+            }
         }
         catch (OperationCanceledException) { }
         catch (SocketException) when (cancellation.IsCancellationRequested) { }
@@ -45,10 +57,19 @@ internal sealed class HostTransport : IDisposable
     {
         if (acceptTask.IsFaulted)
             throw new IOException("The room listener failed.", acceptTask.Exception);
-        if (accepted.TryDequeue(out TcpClient client))
+        while (accepted.TryDequeue(out TcpClient client))
         {
-            socket = new PeerSocket(client, CompleteSend);
-            return true;
+            Interlocked.Decrement(ref pendingAcceptCount);
+            try
+            {
+                socket = new PeerSocket(client, CompleteSend);
+                return true;
+            }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException or IOException or InvalidOperationException or NullReferenceException)
+            {
+                // A peer dropped between accept and dequeue; isolate it without killing the room.
+                try { client.Dispose(); } catch { }
+            }
         }
         socket = null;
         return false;
@@ -63,7 +84,10 @@ internal sealed class HostTransport : IDisposable
         finally
         {
             while (accepted.TryDequeue(out TcpClient client))
+            {
+                Interlocked.Decrement(ref pendingAcceptCount);
                 client.Dispose();
+            }
             cancellation.Dispose();
         }
     }
@@ -79,7 +103,7 @@ internal sealed class HostTransport : IDisposable
     {
         private readonly TcpClient client;
         private readonly RemoteAddress address;
-        private readonly Channel<byte[]> sends = Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true });
+        private readonly Channel<(byte[] Buffer, int Length)> sends = Channel.CreateUnbounded<(byte[] Buffer, int Length)>(new UnboundedChannelOptions { SingleReader = true });
         private readonly CancellationTokenSource cancellation = new();
         private readonly Task sendTask;
         private readonly Action<SocketSendCallback, object> complete;
@@ -91,7 +115,8 @@ internal sealed class HostTransport : IDisposable
             this.client = client;
             this.complete = complete;
             client.NoDelay = true;
-            var endpoint = (IPEndPoint)client.Client.RemoteEndPoint;
+            if (client.Client.RemoteEndPoint is not IPEndPoint endpoint)
+                throw new SocketException((int)SocketError.NotConnected);
             address = new TcpAddress(endpoint.Address, endpoint.Port);
             sendTask = SendLoop();
         }
@@ -101,10 +126,17 @@ internal sealed class HostTransport : IDisposable
             try
             {
                 NetworkStream stream = client.GetStream();
-                await foreach (byte[] bytes in sends.Reader.ReadAllAsync(cancellation.Token).ConfigureAwait(false))
+                await foreach (var (buffer, length) in sends.Reader.ReadAllAsync(cancellation.Token).ConfigureAwait(false))
                 {
-                    await stream.WriteAsync(bytes, cancellation.Token).ConfigureAwait(false);
-                    Interlocked.Add(ref queuedBytes, -bytes.Length);
+                    try
+                    {
+                        await stream.WriteAsync(buffer.AsMemory(0, length), cancellation.Token).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(buffer);
+                        Interlocked.Add(ref queuedBytes, -length);
+                    }
                 }
             }
             catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException or ObjectDisposedException)
@@ -113,6 +145,11 @@ internal sealed class HostTransport : IDisposable
             }
             finally
             {
+                while (sends.Reader.TryRead(out var leftover))
+                {
+                    ArrayPool<byte>.Shared.Return(leftover.Buffer);
+                    Interlocked.Add(ref queuedBytes, -leftover.Length);
+                }
                 cancellation.Dispose();
             }
         }
@@ -142,16 +179,24 @@ internal sealed class HostTransport : IDisposable
                 complete(callback, state);
                 return;
             }
-            // Copy: NetMessage immediately reuses its serializer buffer.
+            // Rent a pooled copy: NetMessage immediately reuses its serializer buffer.
+            if (size <= 0)
+            {
+                complete(callback, state);
+                return;
+            }
             if (Interlocked.Add(ref queuedBytes, size) > 16 * 1024 * 1024)
             {
+                Interlocked.Add(ref queuedBytes, -size);
                 Close();
                 complete(callback, state);
                 return;
             }
-            byte[] copy = data.AsSpan(offset, size).ToArray();
-            if (!sends.Writer.TryWrite(copy))
+            byte[] copy = ArrayPool<byte>.Shared.Rent(size);
+            Buffer.BlockCopy(data, offset, copy, 0, size);
+            if (!sends.Writer.TryWrite((copy, size)))
             {
+                ArrayPool<byte>.Shared.Return(copy);
                 Interlocked.Add(ref queuedBytes, -size);
             }
             complete(callback, state); // Defer recycling until every broadcast peer has copied the packet.

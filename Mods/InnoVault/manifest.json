@@ -1,0 +1,19 @@
+[
+  {
+    "id": "touch-innovault",
+    "scope": "mod",
+    "name": "InnoVault",
+    "description": "UIHandle 面板布局与触摸",
+    "version": "1",
+    "targetMod": "InnoVault",
+    "required": true,
+    "settings": [
+      {
+        "key": "panelInput",
+        "label": "适配 UIHandle 布局与触摸",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  }
+]

@@ -13,6 +13,7 @@ using Terraria.Audio;
 using Terraria.DataStructures;
 using Terraria.GameContent;
 using Terraria.Graphics.Shaders;
+using Terraria.Graphics.Effects;
 using Terraria.ID;
 
 namespace MobileLauncher.Patches.Performance;
@@ -25,8 +26,7 @@ namespace MobileLauncher.Patches.Performance;
 /// <item><c>#43 ArmorShaderData / ScreenShaderData</c>: caches <see cref="EffectParameter"/> slots per
 /// <see cref="Effect"/>, eliminates <c>Enum.HasFlag</c> boxing and <c>"uImageSize" + i</c> string
 /// allocations, and uses <see cref="SamplerState.LinearClamp"/> instead of mobile <c>AnisotropicClamp</c>.</item>
-/// <item><c>#44 Chest.UpdateChestFrames</c>: tracks only currently open/animating chests instead of
-/// scanning all 8,000 chest slots and 255 player slots every tick.</item>
+/// <item><c>#44 Chest.UpdateChestFrames</c>: uses a stack bitset for open slots and skips idle chest writes.</item>
 /// <item><c>#48 NetMessage.CompressTileBlock</c>: uses .NET native zlib-ng <see cref="DeflateStream"/>
 /// at <see cref="CompressionLevel.Fastest"/> instead of managed Ionic.Zlib.</item>
 /// <item><c>#55 PressurePlateHelper.UpdatePlayerPosition</c>: skips stationary players and performs a
@@ -45,8 +45,6 @@ internal static class SimulationAndWorldFastPathPatch
 
     private delegate void VoidOrig();
     private delegate void VoidHook(VoidOrig orig);
-    private delegate void AskEatOrig(Vector2 worldPosition, int duration);
-    private delegate void AskEatHook(AskEatOrig orig, Vector2 worldPosition, int duration);
 
     private delegate void CompressTileBlockOrig(int xStart, int yStart, short width, short height, Stream stream);
     private delegate void CompressTileBlockHook(CompressTileBlockOrig orig, int xStart, int yStart, short width, short height, Stream stream);
@@ -173,11 +171,6 @@ internal static class SimulationAndWorldFastPathPatch
 
     // ---- #44 Chest.UpdateChestFrames active tracker ----
     private const int MaxChests = 8000;
-    private static readonly List<int> AnimatingChests = new(16);
-    private static readonly bool[] IsChestTracked = new bool[MaxChests];
-    private static readonly bool[] IsChestInUse = new bool[MaxChests];
-    private static Chest[]? _lastChestArrayRef;
-
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "eatingAnimationTime")]
     private static extern ref int ChestEatingTimeRef(Chest chest);
 
@@ -481,8 +474,6 @@ internal static class SimulationAndWorldFastPathPatch
             Type chestType = typeof(Chest);
             MethodInfo? updateFrames = chestType.GetMethod(
                 nameof(Chest.UpdateChestFrames), AnyFlags, null, Type.EmptyTypes, null);
-            MethodInfo? askEat = chestType.GetMethod(
-                nameof(Chest.AskForChestToEatItem), AnyFlags, null, new[] { typeof(Vector2), typeof(int) }, null);
             if (updateFrames is null || HasExternalHooks(updateFrames) ||
                 chestType.GetField("eatingAnimationTime", AnyFlags) is null)
             {
@@ -490,11 +481,6 @@ internal static class SimulationAndWorldFastPathPatch
             }
 
             created.Add(new Hook(updateFrames, (VoidHook)OnUpdateChestFrames, order));
-            if (askEat is not null)
-            {
-                created.Add(new Hook(askEat, (AskEatHook)OnAskForChestToEatItem, order));
-            }
-
             return true;
         }
         catch (Exception ex)
@@ -504,89 +490,38 @@ internal static class SimulationAndWorldFastPathPatch
         }
     }
 
-    private static void TrackChestIndex(int idx)
-    {
-        if ((uint)idx < MaxChests && !IsChestTracked[idx])
-        {
-            IsChestTracked[idx] = true;
-            AnimatingChests.Add(idx);
-        }
-    }
-
-    private static void OnAskForChestToEatItem(AskEatOrig orig, Vector2 worldPosition, int duration)
-    {
-        orig(worldPosition, duration);
-        int idx = Chest.FindChest((int)worldPosition.X / 16, (int)worldPosition.Y / 16);
-        if (idx >= 0)
-        {
-            TrackChestIndex(idx);
-        }
-    }
-
     private static void OnUpdateChestFrames(VoidOrig orig)
     {
-        Chest[]? chests = Main.chest;
-        if (chests is null)
-        {
-            return;
-        }
+        if (Main.chest is not { } chests) return;
 
-        if (!ReferenceEquals(chests, _lastChestArrayRef))
-        {
-            _lastChestArrayRef = chests;
-            AnimatingChests.Clear();
-            Array.Clear(IsChestTracked, 0, IsChestTracked.Length);
-            int scanLen = Math.Min(chests.Length, MaxChests);
-            for (int i = 0; i < scanLen; i++)
-            {
-                Chest? c = chests[i];
-                if (c is not null && (c.frameCounter != 0 || c.frame != 0 || ChestEatingTimeRef(c) > 0))
-                {
-                    TrackChestIndex(i);
-                }
-            }
-        }
-
+        Span<uint> open = stackalloc uint[(MaxChests + 31) / 32];
+        open.Clear();
         int playerCount = Main.netMode == 0 ? 1 : 255;
-        Player[] players = Main.player;
-        int openCount = 0;
-        Span<int> openIds = stackalloc int[16];
         for (int i = 0; i < playerCount; i++)
         {
-            int pIdx = Main.netMode == 0 ? Main.myPlayer : i;
-            Player p = players[pIdx];
-            if (p is not null && p.active)
-            {
-                int cIdx = p.chest;
-                if ((uint)cIdx < MaxChests)
-                {
-                    if (!IsChestInUse[cIdx])
-                    {
-                        IsChestInUse[cIdx] = true;
-                        if (openCount < openIds.Length) openIds[openCount] = cIdx;
-                        openCount++;
-                    }
-                    TrackChestIndex(cIdx);
-                }
-            }
+            Player p = Main.player[Main.netMode == 0 ? Main.myPlayer : i];
+            if (p is { active: true } && (uint)p.chest < MaxChests)
+                open[p.chest >> 5] |= 1u << (p.chest & 31);
         }
+        UpdateChestFrames(chests, open);
+    }
 
-        for (int k = AnimatingChests.Count - 1; k >= 0; k--)
+    internal static void UpdateChestFrames(Chest[] chests, ReadOnlySpan<uint> open)
+    {
+        // Mods can replace a slot or edit its frame without going through OpenChest
+        // or AskForChestToEatItem. Skip idle objects, never cache their identities.
+        int limit = Math.Min(chests.Length, MaxChests);
+        for (int idx = 0; idx < limit; idx++)
         {
-            int idx = AnimatingChests[k];
-            Chest? chest = (uint)idx < (uint)chests.Length ? chests[idx] : null;
-            if (chest is null)
-            {
-                IsChestTracked[idx] = false;
-                AnimatingChests.RemoveAt(k);
-                continue;
-            }
+            Chest? chest = chests[idx];
+            if (chest is null) continue;
+            bool inUse = (open[idx >> 5] & (1u << (idx & 31))) != 0;
+            ref int eatTime = ref ChestEatingTimeRef(chest);
+            if (!inUse && chest.frameCounter == 0 && chest.frame == 0 && eatTime <= 0) continue;
 
-            bool inUse = IsChestInUse[idx];
             if (inUse) chest.frameCounter++;
             else chest.frameCounter--;
 
-            ref int eatTime = ref ChestEatingTimeRef(chest);
             if (eatTime == 9 && chest.frame == 1)
             {
                 SoundEngine.PlaySound(SoundID.Grab, new Vector2(chest.x * 16 + 16, chest.y * 16 + 16));
@@ -599,21 +534,6 @@ internal static class SimulationAndWorldFastPathPatch
             if (chest.frameCounter == 0) chest.frame = 0;
             else if (chest.frameCounter == 10) chest.frame = 2;
             else chest.frame = 1;
-
-            if (!inUse && chest.frameCounter == 0 && eatTime == 0)
-            {
-                IsChestTracked[idx] = false;
-                AnimatingChests.RemoveAt(k);
-            }
-        }
-
-        if (openCount <= openIds.Length)
-        {
-            for (int i = 0; i < openCount; i++) IsChestInUse[openIds[i]] = false;
-        }
-        else
-        {
-            Array.Clear(IsChestInUse, 0, IsChestInUse.Length);
         }
     }
 
@@ -777,6 +697,12 @@ internal static class SimulationAndWorldFastPathPatch
         }
     }
 
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_activeSkies")]
+    private static extern ref LinkedList<CustomSky> ActiveSkies(SkyManager manager);
+
+    internal static bool CanSkipSurfaceSky(float topY, double worldSurface, int activeSkies) =>
+        activeSkies == 0 && topY > worldSurface * 16.0 + 400.0;
+
     private static bool TrySkipDrawSurfaceBG(Main self)
     {
         if (Main.gameMenu ||
@@ -795,7 +721,8 @@ internal static class SimulationAndWorldFastPathPatch
             topY = Main.Camera.ScaledPosition.Y;
         }
 
-        return (double)topY > Main.worldSurface * 16.0 + 400.0;
+        return CanSkipSurfaceSky(topY, Main.worldSurface,
+            SkyManager.Instance is { } manager ? ActiveSkies(manager).Count : 0);
     }
 
     // ---- Helpers & cleanup ------------------------------------------------------------------
@@ -810,10 +737,6 @@ internal static class SimulationAndWorldFastPathPatch
 
     private static void ResetState()
     {
-        AnimatingChests.Clear();
-        Array.Clear(IsChestTracked, 0, IsChestTracked.Length);
-        Array.Clear(IsChestInUse, 0, IsChestInUse.Length);
-        _lastChestArrayRef = null;
         _platePlayerLastPos = null;
     }
 

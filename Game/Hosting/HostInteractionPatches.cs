@@ -42,17 +42,30 @@ internal static class HostInteractionPatches
         // Our local player has no receiving client to materialize its copy.
         if (HostSession.IsHosting && type == MessageID.InstancedItem && to == Main.myPlayer)
         {
+            if (number < 0 || number >= Main.maxItems)
+                return;
             Item source = Main.item[number];
+            if (source == null || !source.active || source.IsAir)
+                return;
             int slot = Item.NewItem(source.GetSource_FromThis(), source.Center, source, noBroadcast: true);
-            if (slot < Main.maxItems)
+            if (slot >= 0 && slot < Main.maxItems)
             {
                 Item drop = Main.item[slot];
                 drop.instanced = true;
                 drop.playerIndexTheItemIsReservedFor = to;
-                drop.keepTime = Main.timeItemSlotCannotBeReusedFor[number];
+                int lockTime = Main.timeItemSlotCannotBeReusedFor[number];
+                drop.keepTime = lockTime;
+                // Protect the host's personal loot bag from 400-item slot recycling during boss fights.
+                Main.timeItemSlotCannotBeReusedFor[slot] = lockTime;
             }
             return;
         }
+        // Host's private instanced loot bags live in the shared Main.item[] array;
+        // never broadcast their world-item updates/ownership to remote guests.
+        if (HostSession.IsHosting && number >= 0 && number < Main.maxItems &&
+            Main.item[number] is { instanced: true } &&
+            ShouldSuppressInstancedItemBroadcast(type, number, Main.maxItems, isInstanced: true))
+            return;
         // TrySyncingMyPlayer ends inventory deltas with this client-to-server
         // acknowledgement. The shared host inventory already is authoritative;
         // guests have no handler for packet 138 and must only receive the deltas.
@@ -81,11 +94,18 @@ internal static class HostInteractionPatches
         orig(type, to, ignore, text, number, n2, n3, n4, n5, n6, n7);
     }
 
+    internal static bool ShouldSuppressInstancedItemBroadcast(int messageType, int itemIndex, int maxItems, bool isInstanced) =>
+        isInstanced && itemIndex >= 0 && itemIndex < maxItems &&
+        messageType is MessageID.SyncItem or MessageID.ItemOwner or MessageID.SyncItemsWithShimmer or MessageID.SyncItemCannotBeTakenByEnemies;
+
+    internal static bool IsValidSpawnPlayerIndex(int playerIndex, int maxPlayers) =>
+        playerIndex >= 0 && playerIndex < maxPlayers;
+
     internal static void HandleSpawnBossUseLicenseStartEvent(int playerIndex, int actionType)
     {
         if (actionType >= 0 && actionType < NPCID.Sets.MPAllowedEnemies.Length && NPCID.Sets.MPAllowedEnemies[actionType])
         {
-            if (!NPC.AnyNPCs(actionType))
+            if (IsValidSpawnPlayerIndex(playerIndex, Main.maxPlayers) && Main.player[playerIndex]?.active == true && !NPC.AnyNPCs(actionType))
                 NPC.SpawnOnPlayer(playerIndex, actionType);
             return;
         }
@@ -161,7 +181,8 @@ internal static class HostInteractionPatches
                 NPC.UnlockOrExchangePet(ref NPC.unlockedSlimeBlueSpawn, 670, "Misc.LicenseSlimeUsed", actionType);
                 break;
             case -16:
-                NPC.SpawnMechQueen(playerIndex);
+                if (IsValidSpawnPlayerIndex(playerIndex, Main.maxPlayers) && Main.player[playerIndex]?.active == true)
+                    NPC.SpawnMechQueen(playerIndex);
                 break;
             case -17:
                 ChatHelper.BroadcastChatMessage(NetworkText.FromKey("Misc.CombatBookVolumeTwoUsed"), new Color(50, 255, 130));
