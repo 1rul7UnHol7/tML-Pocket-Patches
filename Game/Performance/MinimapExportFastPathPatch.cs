@@ -42,16 +42,20 @@ internal static class MinimapExportFastPathPatch
         public int ActiveAreaX;
         public int ActiveAreaY;
         public int MapHeight;
+        public int WorldHeight;
         public int AreaTop;
         public int AreaBottom;
         public double WorldSurface;
         public ushort SkyPosition;
         public bool CanSkyFastPath;
+        public bool UseNativeScan;
         public int AnyChanged;
     }
 
     private static readonly ExportContext SharedContext = new();
     private static readonly ParallelForAction ExportSliceDelegate = ExportSlice;
+    [ThreadStatic]
+    private static ulong[]? _nativeScanBuffer;
 
     private static Func<ushort>? _getSkyPosition;
     private static bool _allowSkyFastPath;
@@ -137,7 +141,7 @@ internal static class MinimapExportFastPathPatch
             created.Add(res.Hook);
 
             Console.WriteLine(
-                $"[MobilePerfMinimap] Active: zeroChangeSkip=on, skyFastPath={(_allowSkyFastPath ? "on" : "off")}.");
+                $"[MobilePerfMinimap] Active: zeroChangeSkip=on, skyFastPath={(_allowSkyFastPath ? "on" : "off")}, nativeRust={(NativeRenderKernels.IsAvailable ? "on" : "off")}.");
             return created;
         }
         catch (Exception ex)
@@ -277,6 +281,7 @@ internal static class MinimapExportFastPathPatch
         ushort skyPos = _allowSkyFastPath && _getSkyPosition is not null ? _getSkyPosition() : (ushort)0;
         double worldSurface = Main.worldSurface;
 
+        int worldHeight = mapTiles.GetLength(1);
         ExportContext ctx = SharedContext;
         ctx.Colors = colors;
         ctx.MapTiles = mapTiles;
@@ -284,11 +289,19 @@ internal static class MinimapExportFastPathPatch
         ctx.ActiveAreaX = activeArea.X;
         ctx.ActiveAreaY = activeArea.Y;
         ctx.MapHeight = mapHeight;
+        ctx.WorldHeight = worldHeight;
         ctx.AreaTop = area.Top;
         ctx.AreaBottom = area.Bottom;
         ctx.WorldSurface = worldSurface;
         ctx.SkyPosition = skyPos;
         ctx.CanSkyFastPath = _allowSkyFastPath && !Main.remixWorld && worldSurface > 0.0 && skyPos > 0;
+        ctx.UseNativeScan = NativeRenderKernels.IsAvailable &&
+            mapTiles.GetLowerBound(0) == 0 &&
+            mapTiles.GetLowerBound(1) == 0 &&
+            area.Left >= 0 &&
+            area.Top >= 0 &&
+            area.Right <= 65536 &&
+            area.Bottom <= 65536;
         ctx.AnyChanged = 0;
 
         FastParallel.For(area.Left, area.Right, ExportSliceDelegate, ctx);
@@ -325,6 +338,87 @@ internal static class MinimapExportFastPathPatch
         ushort skyPos = ctx.SkyPosition;
         bool canSkyFastPath = ctx.CanSkyFastPath;
         bool localChanged = false;
+
+        if (ctx.UseNativeScan && end > start && areaBottom > areaTop)
+        {
+            int maxItems = (end - start) * (areaBottom - areaTop);
+            ulong[]? buffer = _nativeScanBuffer;
+            if (buffer is null || buffer.Length < maxItems)
+            {
+                buffer = new ulong[Math.Max(maxItems, 2048)];
+                _nativeScanBuffer = buffer;
+            }
+
+            int worldHeight = ctx.WorldHeight;
+            int candidateCount;
+            unsafe
+            {
+                fixed (Vector3* pColors = ctx.Colors)
+                fixed (MapTile* pMapTiles = &mapTiles[0, 0])
+                fixed (ulong* pOut = buffer)
+                {
+                    candidateCount = NativeRenderKernels.MinimapScanSlice(
+                        pColors,
+                        pMapTiles,
+                        activeAreaX,
+                        activeAreaY,
+                        mapHeight,
+                        worldHeight,
+                        start,
+                        end,
+                        areaTop,
+                        areaBottom,
+                        pOut,
+                        buffer.Length);
+                }
+            }
+
+            if (candidateCount >= 0)
+            {
+                ref MapTile mapTilesBase = ref Unsafe.As<byte, MapTile>(
+                    ref MemoryMarshal.GetArrayDataReference((Array)mapTiles));
+
+                for (int idx = 0; idx < candidateCount; idx++)
+                {
+                    ulong packed = buffer[idx];
+                    int i = (int)(packed & 0xFFFFu);
+                    int j = (int)((packed >> 16) & 0xFFFFu);
+                    byte mergedLight = (byte)(packed >> 32);
+                    byte existingLight = (byte)(packed >> 40);
+
+                    ref MapTile existing = ref Unsafe.Add(ref mapTilesBase, i * worldHeight + j);
+                    if (canSkyFastPath &&
+                        (double)j < worldSurface &&
+                        existingLight == 255 &&
+                        existing.Color == 0)
+                    {
+                        Tile tile = worldTiles[i, j];
+                        if (!tile.HasTile && tile.WallType == 0 && tile.LiquidAmount <= 32)
+                        {
+                            ushort expectedSky = (ushort)(skyPos + (byte)(255.0 * ((double)j / worldSurface)));
+                            if (existing.Type == expectedSky)
+                            {
+                                continue;
+                            }
+                        }
+                    }
+
+                    MapTile updated = MapHelper.CreateMapTile(i, j, mergedLight);
+                    if (!updated.Equals(ref existing))
+                    {
+                        existing = updated;
+                        localChanged = true;
+                    }
+                }
+
+                if (localChanged)
+                {
+                    Volatile.Write(ref ctx.AnyChanged, 1);
+                }
+
+                return;
+            }
+        }
 
         for (int i = start; i < end; i++)
         {

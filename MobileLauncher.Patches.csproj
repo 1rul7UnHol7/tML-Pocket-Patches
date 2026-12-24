@@ -15,6 +15,7 @@
     <ProjectReference Include="Sdk/Pocket.Patches.Abstractions.csproj" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.12.0" PrivateAssets="all" ExcludeAssets="runtime;analyzers" />
     <EmbeddedResource Include="Mods/*/manifest.json" />
+    <EmbeddedResource Include="Localization/messages.json" LogicalName="MobileLauncher.Patches.Messages" />
     <ProjectReference Include="$(LauncherRoot)/managed/MobileLauncher.Bootstrap/MobileLauncher.Bootstrap.csproj" />
     <Reference Include="$(LauncherRoot)/build/game-references/*.dll" Private="false" />
     <Reference Include="$(LauncherRoot)/external/monomod/*.dll" Private="false" />

@@ -81,6 +81,7 @@ internal static class Program
         TestOverrideDispatch();
         TestFrameState();
         TestFancyLightingAndWarmupFixes();
+        TestPatchTextLocalization();
         Console.WriteLine($"[Patches.Tests] ALL {_passed} CHECKS PASSED.");
         return 0;
     }
@@ -1922,6 +1923,27 @@ internal static class Program
             "WarmTechnique must save, switch, and restore Effect.CurrentTechnique.");
         Assert(warmBody.Definition.Body.ExceptionHandlers.Any(h => h.HandlerType == Mono.Cecil.Cil.ExceptionHandlerType.Finally),
             "WarmTechnique must restore Effect.CurrentTechnique in a finally block across budget yields.");
+    }
+
+    private static void TestPatchTextLocalization()
+    {
+        Assert(PatchText.Format("en", "NoRoom") == "No room is currently open.", "English PatchText lookup failed.");
+        Assert(PatchText.Format("zh", "NoRoom") == "当前没有创建房间。", "Chinese PatchText lookup failed.");
+        Assert(PatchText.Format("ru", "NoRoom") == "Нет открытой комнаты.", "Russian PatchText lookup failed.");
+        Assert(PatchText.Format("es", "NoRoom") == "No hay salas abiertas.", "Spanish PatchText lookup failed.");
+        Assert(PatchText.Format("pt", "NoRoom") == "Nenhuma sala aberta.", "Portuguese PatchText lookup failed.");
+        Assert(PatchText.Format("fr", "NoRoom") == "No room is currently open.", "Unknown language must fall back to English.");
+        Assert(PatchText.Format(null, "RoomOpened", "192.168.1.5", 7777) == "Room opened. Join address: 192.168.1.5, port 7777.",
+            "Placeholder formatting in PatchText failed.");
+
+        // Verify FastRandom water-shimmer sequence matches Rust water_shimmer vector.
+        var rng = new Terraria.Utilities.FastRandom(0x1234_5678_9ABCUL);
+        int[] expected = [98, 98, 98, 98, 99, 98, 98, 99, 99, 98, 99, 98, 99, 99, 99, 98];
+        for (int idx = 0; idx < expected.Length; idx++)
+        {
+            Assert(rng.WithModifier((ulong)idx).Next(98, 100) == expected[idx],
+                $"FastRandom shimmer vector mismatch at index {idx}.");
+        }
     }
 
     private static void Assert(bool condition, string message)

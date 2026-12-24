@@ -128,9 +128,14 @@ public sealed partial class MobileExternalUiSystem
 
 	private static Vector2 SilkyScreenPoint(object ui, Vector2 screen)
 	{
-		var point = silkyCoordinates.TryGetValue(ui, out var coords)
-			? Vector2.Transform(screen, coords.Inverse) : screen / MobileUiScale.EffectiveModScale;
-		return SilkyLocalPoint(ui, point);
+		// The placement is composed after the framework's own draw matrix.
+		// Undo it in screen pixels first, including for a matrix with a translated origin.
+		float pixels = silkyByUi.TryGetValue(ui, out var panel) && panel.DrawScale > 0f
+			? panel.DrawScale : MobileUiScale.EffectiveModScale;
+		var transform = SilkyTransform(ui);
+		var native = (screen - transform.Offset * pixels) / transform.Scale;
+		return silkyCoordinates.TryGetValue(ui, out var coords)
+			? Vector2.Transform(native, coords.Inverse) : native / pixels;
 	}
 
 	private static Vector2 SilkyEventPoint(Vector2 position, object source)

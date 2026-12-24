@@ -1490,6 +1490,27 @@ internal static partial class EngineFastPathPatch
         int y1 = Math.Min(Main.maxTilesY, drawArea.Y + drawArea.Height + 2);
         hasNormal = false;
         hasShimmer = false;
+        Tilemap worldTiles = Main.tile;
+        if (x1 <= worldTiles.Width &&
+            y1 <= worldTiles.Height &&
+            NativeRenderKernels.TryGetTileDataPointers(worldTiles.Width, worldTiles.Height, out NativeRenderKernels.TileDataPointers td))
+        {
+            unsafe
+            {
+                uint flags = NativeRenderKernels.ScanViewportLiquids(td.Liquids, worldTiles.Height, x0, x1, y0, y1);
+                if (flags != NativeRenderKernels.ViewportScanError)
+                {
+                    hasNormal = (flags & NativeRenderKernels.ViewportFlagHasNormalLiquid) != 0u;
+                    hasShimmer = (flags & NativeRenderKernels.ViewportFlagHasShimmerLiquid) != 0u;
+                    _lastLiquidDrawArea = drawArea;
+                    _lastLiquidScanTick = tick;
+                    _lastLiquidScanEpoch = epoch;
+                    _hasLiquidScanCache = true;
+                    return hasNormal || hasShimmer;
+                }
+            }
+        }
+
         for (int x = x0; x < x1; x++)
         {
             for (int y = y0; y < y1; y++)

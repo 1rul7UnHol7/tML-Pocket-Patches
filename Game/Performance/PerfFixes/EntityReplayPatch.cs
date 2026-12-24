@@ -171,6 +171,7 @@ internal static class EntityReplayPatch
     private static readonly List<Vector2> DustPlaces = new();
     private static VertexPositionColorTexture[] _dustVertices = Array.Empty<VertexPositionColorTexture>();
     private static Texture2D[] _dustTextures = Array.Empty<Texture2D>();
+    private static NativeRenderKernels.VertexTranslateRange[] _dustTranslateRanges = Array.Empty<NativeRenderKernels.VertexTranslateRange>();
     private static int _dustSprites;
     private static long _dustTick = -1L;
     private static long _dustFrame;
@@ -284,7 +285,7 @@ internal static class EntityReplayPatch
             InstallDustReplay(created, order);
 
             created.Insert(0, new AssetMemoryPatch.CallbackDisposable(Reset));
-            Console.WriteLine($"[MobilePerfReplay] Active (entity=on, player={(_playerActive ? "on" : "off")}, dust={(_dustActive ? "on" : "off")}).");
+            Console.WriteLine($"[MobilePerfReplay] Active (entity=on, player={(_playerActive ? "on" : "off")}, dust={(_dustActive ? "on" : "off")}, nativeRust={(NativeRenderKernels.IsAvailable ? "on" : "off")}).");
         }
         catch (Exception ex)
         {
@@ -678,15 +679,29 @@ internal static class EntityReplayPatch
         if (k > 0)
         {
             Span<VertexPositionColorTexture> target = VerticesOf(batch).Slice(at * 4, k * 4);
-            shot.Vertices.AsSpan(0, k * 4).CopyTo(target);
             float dx = anchor.X - shot.Anchor.X;
             float dy = anchor.Y - shot.Anchor.Y;
-            if (dx != 0f || dy != 0f)
+            if (k >= 4 && (dx != 0f || dy != 0f) && NativeRenderKernels.IsAvailable)
             {
-                for (int j = 0; j < target.Length; j++)
+                unsafe
                 {
-                    target[j].Position.X += dx;
-                    target[j].Position.Y += dy;
+                    fixed (VertexPositionColorTexture* pSrc = shot.Vertices)
+                    fixed (VertexPositionColorTexture* pDst = &MemoryMarshal.GetReference(target))
+                    {
+                        NativeRenderKernels.CopyTranslateVerticesXy(pSrc, pDst, k * 4, dx, dy);
+                    }
+                }
+            }
+            else
+            {
+                shot.Vertices.AsSpan(0, k * 4).CopyTo(target);
+                if (dx != 0f || dy != 0f)
+                {
+                    for (int j = 0; j < target.Length; j++)
+                    {
+                        target[j].Position.X += dx;
+                        target[j].Position.Y += dy;
+                    }
                 }
             }
             Array.Copy(shot.Textures, 0, textures, at, k);
@@ -754,16 +769,30 @@ internal static class EntityReplayPatch
         }
 
         Span<VertexPositionColorTexture> source = VerticesOf(batch).Slice(r.Start * 4, k * 4);
-        source.CopyTo(shot.Vertices);
         Array.Copy(TextureInfo(batch), r.Start, shot.Textures, 0, k);
 
         float radiusSq = 0f;
-        for (int j = 0; j < source.Length; j++)
+        if (k >= 4 && NativeRenderKernels.IsAvailable)
         {
-            float distSq = Vector2.DistanceSquared(new Vector2(source[j].Position.X, source[j].Position.Y), center);
-            if (distSq > radiusSq)
+            unsafe
             {
-                radiusSq = distSq;
+                fixed (VertexPositionColorTexture* pSrc = &MemoryMarshal.GetReference(source))
+                fixed (VertexPositionColorTexture* pDst = shot.Vertices)
+                {
+                    radiusSq = NativeRenderKernels.CopyVerticesMaxDistSq(pSrc, pDst, k * 4, center.X, center.Y);
+                }
+            }
+        }
+        else
+        {
+            source.CopyTo(shot.Vertices);
+            for (int j = 0; j < source.Length; j++)
+            {
+                float distSq = Vector2.DistanceSquared(new Vector2(source[j].Position.X, source[j].Position.Y), center);
+                if (distSq > radiusSq)
+                {
+                    radiusSq = distSq;
+                }
             }
         }
         float radius = MathF.Sqrt(radiusSq);
@@ -1101,23 +1130,103 @@ internal static class EntityReplayPatch
         }
 
         Span<VertexPositionColorTexture> target = VerticesOf(batch);
-        _dustVertices.AsSpan(0, _dustSprites * 4).CopyTo(target);
-        for (int i = 0; i < DustIndices.Count; i++)
+        int dustVertexCount = _dustSprites * 4;
+        if (dustVertexCount > 0 && NativeRenderKernels.IsAvailable)
         {
-            if (DustTypes[i] < 0)
+            int dustCount = DustIndices.Count;
+            if (_dustTranslateRanges.Length < dustCount)
             {
-                continue;
+                _dustTranslateRanges = new NativeRenderKernels.VertexTranslateRange[Math.Max(dustCount, 64)];
             }
 
-            Vector2 delta = Main.dust[DustIndices[i]].position - DustPlaces[i];
-            if (delta != Vector2.Zero)
+            int rangeCount = 0;
+            int translatedVertices = 0;
+            for (int i = 0; i < dustCount; i++)
             {
-                int from = DustStarts[i] * 4;
-                int to = (i + 1 < DustStarts.Count ? DustStarts[i + 1] : _dustSprites) * 4;
-                for (int v = from; v < to; v++)
+                if (DustTypes[i] < 0)
                 {
-                    target[v].Position.X += delta.X;
-                    target[v].Position.Y += delta.Y;
+                    continue;
+                }
+
+                Vector2 delta = Main.dust[DustIndices[i]].position - DustPlaces[i];
+                if (delta != Vector2.Zero)
+                {
+                    int from = DustStarts[i] * 4;
+                    int to = (i + 1 < DustStarts.Count ? DustStarts[i + 1] : _dustSprites) * 4;
+                    if (to > from)
+                    {
+                        _dustTranslateRanges[rangeCount++] = new NativeRenderKernels.VertexTranslateRange
+                        {
+                            Start = from,
+                            End = to,
+                            Dx = delta.X,
+                            Dy = delta.Y,
+                        };
+                        translatedVertices += to - from;
+                    }
+                }
+            }
+
+            if (NativeRenderKernels.IsV2Available && rangeCount > 0)
+            {
+                unsafe
+                {
+                    fixed (VertexPositionColorTexture* pSrc = _dustVertices)
+                    fixed (VertexPositionColorTexture* pTarget = &MemoryMarshal.GetReference(target))
+                    fixed (NativeRenderKernels.VertexTranslateRange* pRanges = _dustTranslateRanges)
+                    {
+                        NativeRenderKernels.CopyTranslateVertexRangesXy(pSrc, pTarget, dustVertexCount, pRanges, rangeCount);
+                    }
+                }
+            }
+            else
+            {
+                _dustVertices.AsSpan(0, dustVertexCount).CopyTo(target);
+                if (translatedVertices >= 16)
+                {
+                    unsafe
+                    {
+                        fixed (VertexPositionColorTexture* pTarget = &MemoryMarshal.GetReference(target))
+                        fixed (NativeRenderKernels.VertexTranslateRange* pRanges = _dustTranslateRanges)
+                        {
+                            NativeRenderKernels.TranslateVertexRangesXy(pTarget, dustVertexCount, pRanges, rangeCount);
+                        }
+                    }
+                }
+                else if (rangeCount > 0)
+                {
+                    for (int r = 0; r < rangeCount; r++)
+                    {
+                        ref NativeRenderKernels.VertexTranslateRange range = ref _dustTranslateRanges[r];
+                        for (int v = range.Start; v < range.End; v++)
+                        {
+                            target[v].Position.X += range.Dx;
+                            target[v].Position.Y += range.Dy;
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            _dustVertices.AsSpan(0, dustVertexCount).CopyTo(target);
+            for (int i = 0; i < DustIndices.Count; i++)
+            {
+                if (DustTypes[i] < 0)
+                {
+                    continue;
+                }
+
+                Vector2 delta = Main.dust[DustIndices[i]].position - DustPlaces[i];
+                if (delta != Vector2.Zero)
+                {
+                    int from = DustStarts[i] * 4;
+                    int to = (i + 1 < DustStarts.Count ? DustStarts[i + 1] : _dustSprites) * 4;
+                    for (int v = from; v < to; v++)
+                    {
+                        target[v].Position.X += delta.X;
+                        target[v].Position.Y += delta.Y;
+                    }
                 }
             }
         }
@@ -1153,6 +1262,7 @@ internal static class EntityReplayPatch
         DustPlaces.Clear();
         _dustVertices = Array.Empty<VertexPositionColorTexture>();
         _dustTextures = Array.Empty<Texture2D>();
+        _dustTranslateRanges = Array.Empty<NativeRenderKernels.VertexTranslateRange>();
         _dustValid = false;
         _dustRecording = false;
         _dustBorn = false;
