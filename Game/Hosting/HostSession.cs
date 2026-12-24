@@ -48,14 +48,10 @@ internal static class HostSession
     internal static string LastError { get; private set; }
     internal static bool IsHosting => state is SessionState.Starting or SessionState.Playing;
     internal static bool IsAvailable => UnavailableReason == null;
-    internal static string Localize(string zh, string en) =>
-        string.Equals(Language.ActiveCulture?.CultureInfo?.TwoLetterISOLanguageName, "zh", StringComparison.OrdinalIgnoreCase) ? zh : en;
     internal static string ConnectionHint()
     {
         string address = GetLocalIpv4Addresses();
-        return Localize(
-            $"房间已创建。加入地址：{(address.Length == 0 ? "本机局域网 IP" : address)}，端口 {Netplay.ListenPort}。",
-            $"Room opened. Join address: {(address.Length == 0 ? "device LAN IP" : address)}, port {Netplay.ListenPort}.");
+        return PatchText.Get("RoomOpened", address.Length == 0 ? PatchText.Get("LanAddress") : address, Netplay.ListenPort);
     }
 
     internal static string GetLocalIpv4Addresses()
@@ -204,12 +200,12 @@ internal static class HostSession
         if (!IsAvailable || state != SessionState.Idle || Main.dedServ || Main.gameMenu ||
             Main.netMode != NetmodeID.SinglePlayer || Main.ActiveWorldFileData == null || Main.ActivePlayerFileData == null)
         {
-            LastError = UnavailableReason ?? Localize("请先进入单人世界，或从多人游戏的创建房间入口启动。", "Enter a singleplayer world first, or launch from Multiplayer Host & Play.");
+            LastError = UnavailableReason ?? PatchText.Get("EnterWorld");
             return false;
         }
         if (port < 1 || port > ushort.MaxValue || Main.myPlayer < 0 || Main.myPlayer >= 255)
         {
-            LastError = Localize("端口或本地玩家编号无效。", "Invalid port or local player slot.");
+            LastError = PatchText.Get("InvalidPort");
             return false;
         }
 
@@ -257,7 +253,7 @@ internal static class HostSession
         }
         catch (Exception ex)
         {
-            LastError = Localize($"创建房间失败：{ex.GetBaseException().Message}", $"Failed to open room: {ex.GetBaseException().Message}");
+            LastError = PatchText.Get("OpenFailed", ex.GetBaseException().Message);
             Patcher.Log("Integrated host startup failed.", ex);
             Shutdown(save: false);
             return false;
@@ -427,7 +423,7 @@ internal static class HostSession
         {
             Patcher.Log("Room networking failed; returning to singleplayer.", ex);
             Shutdown(save: false);
-            Main.NewText(Localize($"房间已关闭：{ex.GetBaseException().Message}", $"Room closed: {ex.GetBaseException().Message}"), Color.OrangeRed);
+            Main.NewText(PatchText.Get("RoomClosed", ex.GetBaseException().Message), Color.OrangeRed);
         }
     }
 

@@ -239,10 +239,15 @@ public static class HotLoopPoolingPatch
             }
 
             created.Insert(0, new StateResetDisposable());
+            string simdMode = !simdActive
+                ? "off"
+                : (NativeRenderKernels.IsAvailable
+                    ? "on:rust-neon"
+                    : (Vector128.IsHardwareAccelerated ? "on:vector128-hw" : "on:vector128-sw"));
             Console.WriteLine(
                 $"[MobilePerfHotLoop] Active: hotLoopPool={(config.HotLoopPooling ? "on" : "off")} " +
                 $"(controls={controlsOptimized}, il={ilOptimizations}), " +
-                $"simdLight={(simdActive ? (Vector128.IsHardwareAccelerated ? "on:vector128-hw" : "on:vector128-sw") : "off")}.");
+                $"simdLight={simdMode}.");
             return created;
         }
         catch
@@ -695,6 +700,36 @@ public static class HotLoopPoolingPatch
     private static void BlurColumnsRange(int start, int end, object context)
     {
         var work = (BlurPassWork)context;
+        if (NativeRenderKernels.IsAvailable)
+        {
+            unsafe
+            {
+                fixed (Vector3* pColors = work.Colors)
+                fixed (LightMaskMode* pMask = work.Mask)
+                {
+                    NativeRenderKernels.BlurColumns(
+                        pColors,
+                        pMask,
+                        work.Width,
+                        work.Height,
+                        work.NonVisiblePadding,
+                        start,
+                        end,
+                        work.AirDecayScalar,
+                        work.SolidDecayScalar,
+                        work.WaterDecayScalar.X,
+                        work.WaterDecayScalar.Y,
+                        work.WaterDecayScalar.Z,
+                        work.HoneyDecayScalar.X,
+                        work.HoneyDecayScalar.Y,
+                        work.HoneyDecayScalar.Z,
+                        work.Random.Seed);
+                }
+            }
+
+            return;
+        }
+
         int height = work.Height;
         int pad = work.NonVisiblePadding;
         int forwardEndOffset = height - 1 - pad;
@@ -856,6 +891,36 @@ public static class HotLoopPoolingPatch
     private static void BlurRowsRange(int start, int end, object context)
     {
         var work = (BlurPassWork)context;
+        if (NativeRenderKernels.IsAvailable)
+        {
+            unsafe
+            {
+                fixed (Vector3* pColors = work.Colors)
+                fixed (LightMaskMode* pMask = work.Mask)
+                {
+                    NativeRenderKernels.BlurRows(
+                        pColors,
+                        pMask,
+                        work.Width,
+                        work.Height,
+                        work.NonVisiblePadding,
+                        start,
+                        end,
+                        work.AirDecayScalar,
+                        work.SolidDecayScalar,
+                        work.WaterDecayScalar.X,
+                        work.WaterDecayScalar.Y,
+                        work.WaterDecayScalar.Z,
+                        work.HoneyDecayScalar.X,
+                        work.HoneyDecayScalar.Y,
+                        work.HoneyDecayScalar.Z,
+                        work.Random.Seed);
+                }
+            }
+
+            return;
+        }
+
         int width = work.Width;
         int height = work.Height;
         int pad = work.NonVisiblePadding;

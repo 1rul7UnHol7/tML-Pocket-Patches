@@ -31,7 +31,7 @@ internal static class HostCommandPatch
         if (caller.CommandType != CommandType.Chat || Main.netMode == NetmodeID.MultiplayerClient ||
             caller.Player == null || caller.Player.whoAmI != Main.myPlayer)
         {
-            caller.Reply(HostSession.Localize("只有本机房主可以创建或关闭房间。", "Only the local host can open or close the room."), Color.OrangeRed);
+            caller.Reply(PatchText.Get("LocalHostOnly"), Color.OrangeRed);
             return true;
         }
 
@@ -40,11 +40,11 @@ internal static class HostCommandPatch
         {
             if (password.Equals("stop", StringComparison.OrdinalIgnoreCase))
             {
-                if (!HostSession.IsHosting) caller.Reply(HostSession.Localize("当前没有创建房间。", "No room is currently open."));
+                if (!HostSession.IsHosting) caller.Reply(PatchText.Get("NoRoom"));
                 else
                 {
                     HostSession.Shutdown(save: true);
-                    caller.Reply(HostSession.Localize("房间已关闭并存档，已恢复单人游戏。", "Room closed and saved. Returned to singleplayer."));
+                    caller.Reply(PatchText.Get("RoomSaved"));
                 }
             }
             else if (HostSession.StartFromCurrentWorld(password)) caller.Reply(HostSession.ConnectionHint());
@@ -53,7 +53,7 @@ internal static class HostCommandPatch
         catch (Exception ex)
         {
             Patcher.Log("/mobilehost failed.", ex);
-            caller.Reply(HostSession.Localize($"房间操作失败：{ex.GetBaseException().Message}", $"Room command failed: {ex.GetBaseException().Message}"), Color.OrangeRed);
+            caller.Reply(PatchText.Get("CommandFailed", ex.GetBaseException().Message), Color.OrangeRed);
         }
         return true;
     }
@@ -62,7 +62,7 @@ internal static class HostCommandPatch
     {
         var help = orig(type);
         if ((type & CommandType.Chat) != 0)
-            help.Add(Tuple.Create("mobilehost", HostSession.Localize("同进程局域网开房：/mobilehost [密码|stop]", "Host LAN room in-process: /mobilehost [password|stop]")));
+            help.Add(Tuple.Create("mobilehost", PatchText.Get("CommandHelp")));
         return help;
     }
 }

@@ -957,6 +957,30 @@ public static class RenderTargetCachePatch
         bool hasLiquid = false;
         Tilemap tiles = Main.tile;
 
+        if (NativeRenderKernels.TryGetTileDataPointers(tiles.Width, tiles.Height, out NativeRenderKernels.TileDataPointers td))
+        {
+            unsafe
+            {
+                uint flags = NativeRenderKernels.ScanViewportTiles(
+                    td.TileStates,
+                    td.WallTypes,
+                    td.Liquids,
+                    tiles.Height,
+                    firstX,
+                    lastX,
+                    firstY,
+                    lastY,
+                    stopWhenAnyLiquid: 1);
+                if (flags != NativeRenderKernels.ViewportScanError)
+                {
+                    hasTiles = (flags & NativeRenderKernels.ViewportFlagHasTiles) != 0u;
+                    hasWalls = (flags & NativeRenderKernels.ViewportFlagHasWalls) != 0u;
+                    hasLiquid = (flags & (NativeRenderKernels.ViewportFlagHasNormalLiquid | NativeRenderKernels.ViewportFlagHasShimmerLiquid)) != 0u;
+                    goto ScanDone;
+                }
+            }
+        }
+
         for (int x = firstX; x <= lastX; x++)
         {
             for (int y = firstY; y <= lastY; y++)
