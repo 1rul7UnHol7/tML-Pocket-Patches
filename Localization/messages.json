@@ -89,7 +89,7 @@
     "CommandHelp": "Abrir sala LAN neste processo: /mobilehost [senha|stop]",
     "RoomOpened": "Sala aberta. Endereço: {0}, porta {1}.",
     "LanAddress": "IP local do dispositivo",
-    "EnterWorld": "Entre em um mundo individual ou crie uma partida multijugador.",
+    "EnterWorld": "Entre em um mundo individual ou crie uma partida multijogador.",
     "InvalidPort": "Porta ou espaço de jogador inválido.",
     "OpenFailed": "Não foi possível abrir a sala: {0}",
     "RoomClosed": "Sala fechada: {0}"

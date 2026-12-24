@@ -1932,9 +1932,23 @@ internal static class Program
         Assert(PatchText.Format("ru", "NoRoom") == "Нет открытой комнаты.", "Russian PatchText lookup failed.");
         Assert(PatchText.Format("es", "NoRoom") == "No hay salas abiertas.", "Spanish PatchText lookup failed.");
         Assert(PatchText.Format("pt", "NoRoom") == "Nenhuma sala aberta.", "Portuguese PatchText lookup failed.");
+        Assert(PatchText.Format("pt", "EnterWorld").Contains("multijogador", StringComparison.Ordinal),
+            "Portuguese EnterWorld spelling check failed.");
         Assert(PatchText.Format("fr", "NoRoom") == "No room is currently open.", "Unknown language must fall back to English.");
         Assert(PatchText.Format(null, "RoomOpened", "192.168.1.5", 7777) == "Room opened. Join address: 192.168.1.5, port 7777.",
             "Placeholder formatting in PatchText failed.");
+
+        // NativeRenderKernels must default to opt-in (off) and mark all hot P/Invokes SuppressGCTransition.
+        Assert(!NativeRenderKernels.IsAvailable,
+            "NativeRenderKernels must remain disabled by default unless TML_ENABLE_RUST_RENDER_KERNELS=1.");
+        foreach (MethodInfo m in typeof(NativeRenderKernels).GetMethods(BindingFlags.Static | BindingFlags.NonPublic))
+        {
+            if (m.Name != "NativeVersion" && m.IsDefined(typeof(DllImportAttribute), inherit: false))
+            {
+                Assert(m.IsDefined(typeof(SuppressGCTransitionAttribute), inherit: false),
+                    $"NativeRenderKernels.{m.Name} must carry [SuppressGCTransition].");
+            }
+        }
 
         // Verify FastRandom water-shimmer sequence matches Rust water_shimmer vector.
         var rng = new Terraria.Utilities.FastRandom(0x1234_5678_9ABCUL);

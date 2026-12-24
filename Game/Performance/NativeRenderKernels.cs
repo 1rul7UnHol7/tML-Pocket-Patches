@@ -12,10 +12,11 @@ using Terraria.Map;
 namespace MobileLauncher.Patches.Performance;
 
 /// <summary>
-/// Thin P/Invoke bridge to verified ARM64 NEON-accelerated hot rendering, lighting, viewport-scan,
-/// minimap, and vertex-replay kernels compiled into <c>libmain.so</c> (<c>tml-perf-core</c> Rust crate).
-/// Falls back cleanly to managed C# paths whenever running outside Android or against an
-/// older <c>libmain.so</c> binary.
+/// Opt-in P/Invoke bridge to ARM64 NEON rendering, lighting, viewport-scan, minimap, and
+/// vertex-replay kernels compiled into <c>libmain.so</c> (<c>tml-perf-core</c> Rust crate).
+/// Disabled by default because .NET 10 TieredPGO <c>AdvSimd.Arm64</c> + single-pass C# paths
+/// outperformed the cross-FFI kernels on Snapdragon 8 Gen 2 / Turnip benchmarks; opt in via
+/// <c>TML_ENABLE_RUST_RENDER_KERNELS=1</c> for A/B testing.
 /// </summary>
 internal static unsafe class NativeRenderKernels
 {
@@ -56,7 +57,11 @@ internal static unsafe class NativeRenderKernels
 
     private static uint ProbeVersion()
     {
-        if (string.Equals(
+        if (!string.Equals(
+                Environment.GetEnvironmentVariable("TML_ENABLE_RUST_RENDER_KERNELS"),
+                "1",
+                StringComparison.Ordinal) ||
+            string.Equals(
                 Environment.GetEnvironmentVariable("TML_DISABLE_RUST_RENDER_KERNELS"),
                 "1",
                 StringComparison.Ordinal))
@@ -283,6 +288,7 @@ internal static unsafe class NativeRenderKernels
     [DllImport("main", EntryPoint = "tml_perf_render_kernels_version", CallingConvention = CallingConvention.Cdecl)]
     private static extern uint NativeVersion();
 
+    [SuppressGCTransition]
     [DllImport("main", EntryPoint = "tml_perf_lightmap_blur_columns", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void BlurColumns(
         Vector3* colors,
@@ -302,6 +308,7 @@ internal static unsafe class NativeRenderKernels
         float honeyB,
         ulong randomSeed);
 
+    [SuppressGCTransition]
     [DllImport("main", EntryPoint = "tml_perf_lightmap_blur_rows", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void BlurRows(
         Vector3* colors,
@@ -321,6 +328,7 @@ internal static unsafe class NativeRenderKernels
         float honeyB,
         ulong randomSeed);
 
+    [SuppressGCTransition]
     [DllImport("main", EntryPoint = "tml_perf_minimap_scan_slice", CallingConvention = CallingConvention.Cdecl)]
     internal static extern int MinimapScanSlice(
         Vector3* colors,
@@ -336,6 +344,7 @@ internal static unsafe class NativeRenderKernels
         ulong* outItems,
         int outCapacity);
 
+    [SuppressGCTransition]
     [DllImport("main", EntryPoint = "tml_perf_copy_translate_vertices_xy", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void CopyTranslateVerticesXy(
         VertexPositionColorTexture* src,
@@ -344,6 +353,7 @@ internal static unsafe class NativeRenderKernels
         float dx,
         float dy);
 
+    [SuppressGCTransition]
     [DllImport("main", EntryPoint = "tml_perf_copy_vertices_max_dist_sq", CallingConvention = CallingConvention.Cdecl)]
     internal static extern float CopyVerticesMaxDistSq(
         VertexPositionColorTexture* src,
@@ -352,6 +362,7 @@ internal static unsafe class NativeRenderKernels
         float centerX,
         float centerY);
 
+    [SuppressGCTransition]
     [DllImport("main", EntryPoint = "tml_perf_translate_vertex_ranges_xy", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void TranslateVertexRangesXy(
         VertexPositionColorTexture* vertices,
@@ -359,6 +370,7 @@ internal static unsafe class NativeRenderKernels
         VertexTranslateRange* ranges,
         int rangeCount);
 
+    [SuppressGCTransition]
     [DllImport("main", EntryPoint = "tml_perf_scan_viewport_tiles", CallingConvention = CallingConvention.Cdecl)]
     internal static extern uint ScanViewportTiles(
         ulong* tileStates,
@@ -371,6 +383,7 @@ internal static unsafe class NativeRenderKernels
         int lastY,
         int stopWhenAnyLiquid);
 
+    [SuppressGCTransition]
     [DllImport("main", EntryPoint = "tml_perf_scan_viewport_liquids", CallingConvention = CallingConvention.Cdecl)]
     internal static extern uint ScanViewportLiquids(
         byte* liquids,
@@ -380,6 +393,7 @@ internal static unsafe class NativeRenderKernels
         int y0,
         int y1);
 
+    [SuppressGCTransition]
     [DllImport("main", EntryPoint = "tml_perf_copy_translate_vertex_ranges_xy", CallingConvention = CallingConvention.Cdecl)]
     internal static extern void CopyTranslateVertexRangesXy(
         VertexPositionColorTexture* src,
